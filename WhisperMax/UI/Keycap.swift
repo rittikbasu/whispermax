@@ -15,8 +15,22 @@ struct KeycapGroup: View {
     var body: some View {
         HStack(spacing: 5 * scale) {
             Keycap(
+                label: "⌃",
+                sublabel: "control",
+                width: 50 * scale,
+                isPressed: isPressed,
+                scale: scale
+            )
+            Keycap(
                 label: "\u{2325}",
                 sublabel: "option",
+                width: 50 * scale,
+                isPressed: isPressed,
+                scale: scale
+            )
+            Keycap(
+                label: "⇧",
+                sublabel: "shift",
                 width: 50 * scale,
                 isPressed: isPressed,
                 scale: scale

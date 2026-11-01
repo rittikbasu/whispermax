@@ -35,10 +35,10 @@ private struct StyledAppName: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text("whisper")
-                .foregroundStyle(.white.opacity(0.50))
-            Text("max")
+            Text("Fluid Speech")
                 .foregroundStyle(.white.opacity(0.90))
+            Text(" Pro Trial")
+                .foregroundStyle(.white.opacity(0.50))
         }
         .font(.system(size: size, weight: .medium))
         .tracking(-0.2)
@@ -220,13 +220,13 @@ private struct StepIndicator: View {
     }
 }
 
-// MARK: - Card 1: Download
+// MARK: - Card 1: Local Model
 
 private struct DownloadCard: View {
     @Environment(AppController.self) private var controller
 
     @State private var headlineVisible = false
-    @State private var progressVisible = false
+    @State private var detailsVisible = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -245,13 +245,13 @@ private struct DownloadCard: View {
                 }
 
                 VStack(spacing: 12) {
-                    Text("whisper, pushed to the max")
+                    Text("Fluid Speech Pro Trial")
                         .font(.system(size: 28, weight: .semibold))
                         .tracking(-0.8)
                         .multilineTextAlignment(.center)
                         .foregroundStyle(OnboardingTheme.headlineText)
 
-                    Text("One model. On your Mac. No subscription.")
+                    Text("An isolated, local speech model trial.")
                         .font(.system(size: 15, weight: .regular))
                         .multilineTextAlignment(.center)
                         .lineSpacing(3)
@@ -264,39 +264,46 @@ private struct DownloadCard: View {
             Spacer()
 
             VStack(spacing: 16) {
-                DownloadProgressBar(progress: controller.downloadProgress)
+                Text(downloadStatusText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(
+                        controller.downloadError != nil || controller.modelPreparationError != nil
+                            ? Color(red: 0.95, green: 0.40, blue: 0.40)
+                            : OnboardingTheme.mutedText
+                    )
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                HStack {
-                    Text(downloadStatusText)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(
-                            controller.downloadError != nil || controller.modelPreparationError != nil
-                                ? Color(red: 0.95, green: 0.40, blue: 0.40)
-                                : OnboardingTheme.mutedText
-                        )
-
-                    Spacer()
-
-                    Text(downloadSizeText)
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .foregroundStyle(OnboardingTheme.mutedText)
-                }
+                Text(ModelLocator.fluidSpeechProModelURL.path)
+                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                    .foregroundStyle(OnboardingTheme.mutedText)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .opacity(progressVisible ? 1 : 0)
-            .offset(y: progressVisible ? 0 : 8)
+            .opacity(detailsVisible ? 1 : 0)
+            .offset(y: detailsVisible ? 0 : 8)
 
             Spacer().frame(height: 32)
 
             if controller.downloadError != nil {
                 OnboardingButton(
-                    title: "Retry Download",
+                    title: "Check Again",
                     isPrimary: true,
                     isEnabled: true,
-                    action: controller.retryDownload
+                    action: controller.checkForModelAgain
+                )
+            } else if controller.modelPreparationError != nil {
+                OnboardingButton(
+                    title: "Retry Preparation",
+                    isPrimary: true,
+                    isEnabled: true,
+                    action: controller.retryModelPreparation
                 )
             } else {
                 OnboardingButton(
-                    title: controller.isDownloadComplete ? "Continue" : "Downloading\u{2026}",
+                    title: controller.isDownloadComplete ? "Continue" : "Checking Model\u{2026}",
                     isPrimary: controller.isDownloadComplete,
                     isEnabled: controller.isDownloadComplete,
                     action: controller.advanceOnboarding
@@ -309,57 +316,17 @@ private struct DownloadCard: View {
                 headlineVisible = true
             }
             withAnimation(OnboardingTheme.contentAppear.delay(0.3)) {
-                progressVisible = true
+                detailsVisible = true
             }
         }
     }
 
     private var downloadStatusText: String {
-        if controller.downloadError != nil { return "Download failed" }
-        if controller.modelPreparationError != nil { return "Speech model setup failed" }
-        if controller.isModelPrepared { return "Speech model ready" }
-        if controller.isDownloadComplete { return "Preparing speech model on this Mac\u{2026}" }
-        return "Downloading speech model\u{2026}"
-    }
-
-    private var downloadSizeText: String {
-        let total = PhononModelPackage.totalByteCount
-        let downloaded = Int64(controller.downloadProgress * Double(total))
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useMB, .useGB]
-        formatter.countStyle = .file
-        return controller.isDownloadComplete
-            ? formatter.string(fromByteCount: total)
-            : "\(formatter.string(fromByteCount: downloaded)) / \(formatter.string(fromByteCount: total))"
-    }
-}
-
-private struct DownloadProgressBar: View {
-    let progress: Double
-
-    var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(OnboardingTheme.progressTrack)
-
-                Capsule(style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                OnboardingTheme.progressFill,
-                                OnboardingTheme.progressFill.opacity(0.7),
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: max(4, geo.size.width * CGFloat(progress)))
-                    .animation(.easeOut(duration: 0.15), value: progress)
-            }
-        }
-        .frame(height: 6)
-        .clipShape(Capsule(style: .continuous))
+        if let error = controller.downloadError { return error }
+        if controller.modelPreparationError != nil { return "Speech model setup failed. Retry preparation." }
+        if controller.isModelPrepared { return "Fluid Speech Pro is ready." }
+        if controller.isDownloadComplete { return "Preparing Fluid Speech Pro on this Mac…" }
+        return "Checking for the local Fluid Speech Pro pack…"
     }
 }
 
@@ -605,7 +572,7 @@ private struct ReadyCard: View {
                     HStack(spacing: 6) {
                         Text("Press")
                             .foregroundStyle(OnboardingTheme.headlineText)
-                        Text("\u{2325} Space")
+                        Text("⌃⌥⇧ Space")
                             .foregroundStyle(.white)
                     }
                     .font(.system(size: 26, weight: .semibold))
@@ -619,7 +586,7 @@ private struct ReadyCard: View {
                 .opacity(instructionVisible ? 1 : 0)
                 .offset(y: instructionVisible ? 0 : 10)
 
-                Text("whispermax lives in your menu bar")
+                Text("Fluid Speech Pro Trial lives in your menu bar")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.30))
                     .opacity(instructionVisible ? 1 : 0)
@@ -649,11 +616,11 @@ private struct ReadyCard: View {
                     .controlSize(.large)
                     .tint(OnboardingTheme.progressFill)
 
-                Text("Preparing Phonon on this Mac")
+                Text("Preparing Fluid Speech Pro on this Mac")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(OnboardingTheme.headlineText)
 
-                Text("First-time setup can take a few minutes. WhisperMax will be ready when preparation finishes.")
+                Text("First-time setup can take a few minutes. The trial will be ready when preparation finishes.")
                     .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(OnboardingTheme.bodyText)
                     .multilineTextAlignment(.center)

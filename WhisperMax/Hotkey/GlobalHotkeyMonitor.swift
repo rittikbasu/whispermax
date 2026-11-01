@@ -17,8 +17,25 @@ final class GlobalHotkeyMonitor {
 
     func start() {
         stop()
-        installHotKeyHandler()
-        registerPrimaryHotKey()
+        let handlerStatus = installHotKeyHandler()
+        guard handlerStatus == noErr else {
+            controller?.setGlobalHotkeyRegistrationFailure(status: Int32(handlerStatus))
+            installLocalMonitor()
+            return
+        }
+
+        let registrationStatus = registerPrimaryHotKey()
+        guard registrationStatus == noErr else {
+            if let hotKeyHandler {
+                RemoveEventHandler(hotKeyHandler)
+                self.hotKeyHandler = nil
+            }
+            controller?.setGlobalHotkeyRegistrationFailure(status: Int32(registrationStatus))
+            installLocalMonitor()
+            return
+        }
+
+        controller?.setGlobalHotkeyRegistrationFailure(status: nil)
         installLocalMonitor()
     }
 
@@ -39,13 +56,13 @@ final class GlobalHotkeyMonitor {
         }
     }
 
-    private func installHotKeyHandler() {
+    private func installHotKeyHandler() -> OSStatus {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
 
-        InstallEventHandler(
+        return InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, userData in
                 guard let userData else {
@@ -65,12 +82,12 @@ final class GlobalHotkeyMonitor {
         )
     }
 
-    private func registerPrimaryHotKey() {
+    private func registerPrimaryHotKey() -> OSStatus {
         let hotKeyID = EventHotKeyID(signature: hotKeySignature, id: hotKeyIdentifier)
 
-        RegisterEventHotKey(
+        return RegisterEventHotKey(
             UInt32(kVK_Space),
-            UInt32(optionKey),
+            UInt32(optionKey | controlKey | shiftKey),
             hotKeyID,
             GetApplicationEventTarget(),
             0,
@@ -136,7 +153,7 @@ final class GlobalHotkeyMonitor {
         }
 
         let relevantFlags = event.modifierFlags.intersection([.command, .option, .control, .shift, .function])
-        return event.keyCode == 49 && relevantFlags == [.function]
+        return event.keyCode == 49 && relevantFlags == [.control, .option, .shift]
     }
 
     private func matchesCancel(_ event: NSEvent) -> Bool {

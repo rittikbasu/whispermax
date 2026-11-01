@@ -458,7 +458,7 @@ private struct PermissionSetupPanel: View {
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.9))
 
-                Text("whispermax records locally and can still copy transcripts without Direct Insert.")
+                Text("Fluid Speech Pro Trial records locally and can still copy text without Direct Insert.")
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(.white.opacity(0.42))
             }
@@ -762,6 +762,10 @@ private struct EmptyHistoryState: View {
 
         if !trimmedQuery.isEmpty {
             return "Try a different search term."
+        }
+
+        if let hotkeyFailure = controller.hotkeyRegistrationFailure {
+            return hotkeyFailure
         }
 
         if controller.needsSetup {
@@ -1248,13 +1252,13 @@ private struct DictionaryEmptyHero: View {
     var body: some View {
         VStack(spacing: 28) {
             VStack(spacing: 12) {
-                Text("Start with the words whispermax misses")
+                Text("Start with words the model misses")
                     .font(.system(size: 27, weight: .medium))
                     .tracking(-0.8)
                     .foregroundStyle(.white.opacity(0.90))
                     .multilineTextAlignment(.center)
 
-                Text("When Phonon recognizes a term, whispermax keeps the capitalization you entered.")
+                Text("When Fluid Speech Pro recognizes a term, the trial keeps the capitalization you entered.")
                     .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(.white.opacity(0.42))
                     .multilineTextAlignment(.center)

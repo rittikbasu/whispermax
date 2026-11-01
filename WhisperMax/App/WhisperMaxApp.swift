@@ -5,7 +5,7 @@ struct WhisperMaxApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        Window("whispermax", id: "main") {
+        Window("Fluid Speech Pro Trial", id: "main") {
             MainWindowView()
                 .environment(appDelegate.controller)
                 .preferredColorScheme(.dark)
@@ -13,7 +13,7 @@ struct WhisperMaxApp: App {
         .defaultSize(width: 1120, height: 840)
         .windowStyle(.hiddenTitleBar)
 
-        MenuBarExtra("whispermax", image: "WhisperMaxMenuBarMark") {
+        MenuBarExtra("Fluid Speech Pro Trial", image: "WhisperMaxMenuBarMark") {
             MenuBarView()
                 .environment(appDelegate.controller)
         }

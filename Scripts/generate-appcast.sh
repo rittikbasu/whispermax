@@ -8,6 +8,12 @@ RELEASE_NOTES_DIR="$DOCS_DIR/releases"
 
 PRODUCT_NAME="$(sed -n 's/^    PRODUCT_NAME: //p' "$ROOT_DIR/project.yml" | head -n 1)"
 VERSION="$(sed -n 's/^    MARKETING_VERSION: //p' "$ROOT_DIR/project.yml" | head -n 1)"
+PRODUCT_BUNDLE_IDENTIFIER="$(sed -n 's/^    PRODUCT_BUNDLE_IDENTIFIER: //p' "$ROOT_DIR/project.yml" | head -n 1)"
+
+if [[ "$PRODUCT_NAME" != "whispermax" || "$PRODUCT_BUNDLE_IDENTIFIER" != "com.whispermax.app" ]]; then
+  echo "Refusing to update the production appcast from an experimental or separately identified build." >&2
+  exit 1
+fi
 
 if [[ -z "$PRODUCT_NAME" || -z "$VERSION" ]]; then
   echo "Failed to read PRODUCT_NAME or MARKETING_VERSION from project.yml" >&2

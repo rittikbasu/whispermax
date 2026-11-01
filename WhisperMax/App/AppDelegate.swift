@@ -44,9 +44,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isRecordingCancellationCheck || isPhaseResetCheck {
             Task { @MainActor [weak self] in
                 guard let self else { exit(EXIT_FAILURE) }
-                if isRecordingCancellationCheck && !ModelLocator.hasInstalledPhononModel {
-                    let modelPath = ModelLocator.phononModelURL.path
-                    let message = "WhisperMax recording cancellation smoke requires the installed Phonon-2 Core ML model at \(modelPath). Install the model in WhisperMax, then rerun the harness.\n"
+                if isRecordingCancellationCheck && !ModelLocator.hasInstalledFluidSpeechProModel {
+                    let modelPath = ModelLocator.fluidSpeechProModelURL.path
+                    let message = "WhisperMax Fluid Speech Pro Trial recording cancellation smoke requires the local Fluid Speech Pro model at \(modelPath).\n"
                     FileHandle.standardError.write(Data(message.utf8))
                     exit(EXIT_FAILURE)
                 }
@@ -119,7 +119,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard terminationTask == nil else { return .terminateLater }
         let controller = controller
         terminationTask = Task { @MainActor [weak self] in
-            await controller.pauseModelDownload()
             await controller.shutdownTranscriptionEngineAndWait()
             self?.terminationTask = nil
             NSApp.reply(toApplicationShouldTerminate: true)

@@ -74,6 +74,7 @@ private struct SettingsCard<Content: View>: View {
 // MARK: - Trigger
 
 private struct TriggerSettingsCard: View {
+    @Environment(AppController.self) private var controller
     @State private var isHovering = false
 
     var body: some View {
@@ -83,16 +84,19 @@ private struct TriggerSettingsCard: View {
                     Text("Hotkey")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(SettingsTheme.primaryText)
-                    Text("Press anywhere to start and stop dictation.")
+                    Text(controller.hotkeyRegistrationFailure
+                         ?? "Control + Option + Shift + Space starts and stops dictation.")
                         .font(.system(size: 12.5, weight: .regular))
-                        .foregroundStyle(SettingsTheme.secondaryText)
+                        .foregroundStyle(controller.hotkeyRegistrationFailure == nil
+                                         ? SettingsTheme.secondaryText
+                                         : Color(red: 0.95, green: 0.40, blue: 0.40))
                 }
 
                 Spacer(minLength: 16)
 
                 KeycapGroup(isPressed: isHovering, scale: 0.78)
                     .onHover { isHovering = $0 }
-                    .help("\u{2325} Space \u{2014} global dictation hotkey")
+                    .help("⌃⌥⇧ Space — global dictation hotkey")
             }
         }
     }
@@ -676,7 +680,6 @@ private struct PermissionStatusRow: View {
 private struct AboutSettingsCard: View {
     @Environment(AppController.self) private var controller
 
-    private static let releaseNotesURL = URL(string: "https://github.com/rittikbasu/whispermax/releases")!
     private static let repoURL = URL(string: "https://github.com/rittikbasu/whispermax")!
 
     var body: some View {
@@ -684,7 +687,7 @@ private struct AboutSettingsCard: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center, spacing: 18) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("whispermax \(controller.appVersionDisplay)")
+                        Text("Fluid Speech Pro Trial \(controller.appVersionDisplay)")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(SettingsTheme.primaryText)
                             .monospacedDigit()
@@ -696,15 +699,6 @@ private struct AboutSettingsCard: View {
 
                     Spacer(minLength: 16)
 
-                    Button(controller.updateActionTitle) {
-                        if controller.availableUpdate != nil {
-                            controller.openAvailableUpdate()
-                        } else {
-                            controller.checkForUpdates()
-                        }
-                    }
-                    .buttonStyle(SettingsPillButtonStyle(prominent: controller.availableUpdate != nil))
-                    .disabled(controller.availableUpdate == nil && !controller.canCheckForUpdates)
                 }
 
                 Rectangle()
@@ -712,7 +706,6 @@ private struct AboutSettingsCard: View {
                     .frame(height: 0.5)
 
                 HStack(spacing: 18) {
-                    ExternalLinkButton(title: "Release notes", url: Self.releaseNotesURL)
                     ExternalLinkButton(title: "GitHub", url: Self.repoURL)
                     Spacer()
                 }
@@ -721,10 +714,7 @@ private struct AboutSettingsCard: View {
     }
 
     private var secondaryLine: String {
-        if let update = controller.availableUpdate {
-            return "Update \(update.version) is ready."
-        }
-        return "Checks for updates automatically."
+        "Experimental local ASR trial. Updates are disabled."
     }
 }
 

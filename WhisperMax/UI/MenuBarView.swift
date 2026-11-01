@@ -43,11 +43,6 @@ struct MenuBarView: View {
                     openMainWindow()
                 }
 
-                Button("Check for Updates…") {
-                    controller.checkForUpdates()
-                }
-                .disabled(!controller.canCheckForUpdates)
-
                 Menu {
                     if controller.inputDevices.isEmpty {
                         Text("No input devices available")
@@ -87,7 +82,7 @@ struct MenuBarView: View {
 
                 Divider()
 
-                Button("Quit whispermax") {
+                Button("Quit Fluid Speech Pro Trial") {
                     NSApp.terminate(nil)
                 }
             } else {
@@ -97,7 +92,7 @@ struct MenuBarView: View {
 
                 Divider()
 
-                Button("Quit whispermax") {
+                Button("Quit Fluid Speech Pro Trial") {
                     NSApp.terminate(nil)
                 }
             }

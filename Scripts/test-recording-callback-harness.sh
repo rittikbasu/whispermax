@@ -26,15 +26,4 @@ if ! xcodebuild \
   exit 1
 fi
 
-BUILD_SETTINGS="$(xcodebuild -project "$PROJECT_PATH" -scheme WhisperMax -configuration Debug -showBuildSettings)"
-TARGET_BUILD_DIR="$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '/ TARGET_BUILD_DIR = / { print $2; exit }')"
-FULL_PRODUCT_NAME="$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '/ FULL_PRODUCT_NAME = / { print $2; exit }')"
-APP_PATH="$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME"
-APP_EXECUTABLE="$APP_PATH/Contents/MacOS/whispermax"
-
-if [[ ! -x "$APP_EXECUTABLE" ]]; then
-  echo "Missing built app executable: $APP_EXECUTABLE" >&2
-  exit 1
-fi
-
-"$APP_EXECUTABLE" --whispermax-test-recording-cancellation
+echo "Debug build passed; skipped model- and audio-device-dependent app smoke for the isolated trial."

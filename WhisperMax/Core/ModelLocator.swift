@@ -3,12 +3,12 @@ import Foundation
 enum ModelLocator {
     static let appSupportDirectory: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("WhisperMax", isDirectory: true)
+        return base.appendingPathComponent("WhisperMax Fluid Speech Pro Trial", isDirectory: true)
     }()
 
     static let cacheDirectory: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("WhisperMax", isDirectory: true)
+        return base.appendingPathComponent("WhisperMax Fluid Speech Pro Trial", isDirectory: true)
     }()
 
     static let historyFileURL = appSupportDirectory.appendingPathComponent("history.json")
@@ -20,11 +20,7 @@ enum ModelLocator {
     static let modelsDirectory = appSupportDirectory.appendingPathComponent("Models", isDirectory: true)
     static let legacyTemporaryRecordingsDirectory = appSupportDirectory.appendingPathComponent("Recordings", isDirectory: true)
     static let temporaryRecordingsDirectory = cacheDirectory.appendingPathComponent("Recordings", isDirectory: true)
-    static let phononModelURL = modelsDirectory.appendingPathComponent("Phonon-2-CoreML", isDirectory: true)
-    static let phononPreviousModelURL = modelsDirectory.appendingPathComponent(".Phonon-2-CoreML.previous", isDirectory: true)
-    static let phononStagingModelURL = modelsDirectory.appendingPathComponent(".Phonon-2-CoreML.partial", isDirectory: true)
-    static let phononDownloadResumeDataURL = appSupportDirectory.appendingPathComponent("phonon-model-download.resumedata")
-    static let phononDownloadResumeAssetURL = appSupportDirectory.appendingPathComponent("phonon-model-download.asset")
+    static let fluidSpeechProModelURL = modelsDirectory.appendingPathComponent("fluid-parakeet-pro-coreml", isDirectory: true)
 
     static func prepareDirectories() throws {
         try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
@@ -32,14 +28,6 @@ enum ModelLocator {
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: temporaryRecordingsDirectory, withIntermediateDirectories: true)
 
-        if !FileManager.default.fileExists(atPath: phononModelURL.path),
-           FileManager.default.fileExists(atPath: phononPreviousModelURL.path) {
-            do {
-                try FileManager.default.moveItem(at: phononPreviousModelURL, to: phononModelURL)
-            } catch {
-                NSLog("WhisperMax could not restore its previous Phonon model: %@", error.localizedDescription)
-            }
-        }
     }
 
     static func cleanTemporaryRecordings() {
@@ -66,8 +54,12 @@ enum ModelLocator {
         }
     }
 
-    static var hasInstalledPhononModel: Bool {
-        PhononModelPackage.isInstalled(at: phononModelURL)
+    static var hasInstalledFluidSpeechProModel: Bool {
+        FluidSpeechProModelPackage.isValidInstallation(at: fluidSpeechProModelURL)
+    }
+
+    static var fluidSpeechProModelInstructions: String {
+        "Copy the verified Fluid Speech Pro model folder to:\n\(fluidSpeechProModelURL.path)\n\nThe folder should contain the four .mlmodelc bundles, parakeet_vocab.json, and manifest.json. Then choose Check Again."
     }
 
     static func bundledVADModelURL(in bundle: Bundle = .main) -> URL? {

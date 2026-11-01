@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>whispermax</string>
+	<string>WhisperMax Fluid Speech Pro Trial</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -25,18 +25,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>whispermax uses Accessibility access to insert transcriptions into other apps when Direct Insert is enabled.</string>
+	<string>WhisperMax Fluid Speech Pro Trial uses Accessibility access to insert transcriptions into other apps when Direct Insert is enabled.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>whispermax records your voice for local transcription.</string>
-	<key>SUAllowsAutomaticUpdates</key>
-	<false/>
-	<key>SUEnableAutomaticChecks</key>
-	<true/>
-	<key>SUFeedURL</key>
-	<string>https://raw.githubusercontent.com/rittikbasu/whispermax/master/docs/appcast.xml</string>
-	<key>SUPublicEDKey</key>
-	<string>N1I1sIymz/8YSMemTJ3wKHt/FDjl3UW0SFt7trC/QaE=</string>
-	<key>SUScheduledCheckInterval</key>
-	<integer>21600</integer>
+	<string>WhisperMax Fluid Speech Pro Trial records your voice for local Fluid Speech Pro transcription.</string>
 </dict>
 </plist>

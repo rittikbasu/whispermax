@@ -143,9 +143,8 @@ final class AppController {
     private let speechActivityService = SpeechActivityService()
     private let debugRecordingStore = DebugRecordingStore()
 
-    private var transcriptionEngine: PhononCoreMLEngine?
+    private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
-    private var requiresModelDownloadRepair = false
     private var transcriptionTask: Task<Void, Never>?
     private var transcriptionShutdown: (id: UUID, task: Task<Void, Never>)?
     private var isStartingRecording = false
@@ -191,7 +190,6 @@ final class AppController {
 
     private enum ModelSetupState: Equatable {
         case idle
-        case downloading(Double)
         case ready
         case failed(String)
     }
@@ -205,8 +203,6 @@ final class AppController {
     var onboardingStep: OnboardingStep = .download
     private var modelSetupState: ModelSetupState = .idle
 
-    private var modelDownloader: PhononModelDownloader?
-
     var onboardingSteps: [OnboardingStep] {
         guard onboardingMode == .modelRepair, !shouldResumePermissionsStep else {
             return OnboardingStep.allCases
@@ -217,8 +213,6 @@ final class AppController {
 
     var downloadProgress: Double {
         switch modelSetupState {
-        case .downloading(let progress):
-            return progress
         case .ready:
             return 1.0
         case .idle, .failed:
@@ -227,10 +221,7 @@ final class AppController {
     }
 
     var isDownloading: Bool {
-        if case .downloading = modelSetupState {
-            return true
-        }
-        return false
+        false
     }
 
     var downloadError: String? {
@@ -251,52 +242,18 @@ final class AppController {
         phase == .ready && transcriptionEngine != nil
     }
 
-    func startModelSetup(forceDownload: Bool = false) {
-        if case .downloading = modelSetupState {
+    func startModelSetup() {
+        guard ModelLocator.hasInstalledFluidSpeechProModel else {
+            modelSetupState = .failed(ModelLocator.fluidSpeechProModelInstructions)
             return
         }
 
-        let shouldForceDownload = forceDownload || requiresModelDownloadRepair
-        if !shouldForceDownload {
-            if case .ready = modelSetupState, hasUsableModelAvailable {
-                startModelPreparation()
-                return
-            }
-
-            if ModelLocator.hasInstalledPhononModel {
-                markModelSetupReady()
-                return
-            }
-        }
-
-        beginModelDownload()
-
-        let downloader = PhononModelDownloader()
-        modelDownloader = downloader
-
-        downloader.onProgress = { [weak self] progress in
-            self?.modelSetupState = .downloading(progress)
-        }
-        downloader.onComplete = { [weak self] in
-            self?.modelDownloader = nil
-            self?.markModelSetupReady()
-        }
-        downloader.onError = { [weak self] message in
-            self?.modelDownloader = nil
-            self?.modelSetupState = .failed(message)
-        }
-
-        downloader.start()
+        markModelSetupReady()
     }
 
-    func retryDownload() {
-        modelDownloader = nil
+    func checkForModelAgain() {
         modelSetupState = .idle
-        startModelSetup(forceDownload: requiresModelDownloadRepair)
-    }
-
-    func pauseModelDownload() async {
-        await modelDownloader?.pause()
+        startModelSetup()
     }
 
     func advanceOnboarding() {
@@ -340,13 +297,13 @@ final class AppController {
         let hasSentinel = FileManager.default.fileExists(
             atPath: ModelLocator.onboardingCompleteFileURL.path
         )
-        let hasModel = ModelLocator.hasInstalledPhononModel
+        let hasModel = ModelLocator.hasInstalledFluidSpeechProModel
         hasCompletedOnboarding = hasSentinel && hasModel
 
         if hasSentinel && !hasModel {
             onboardingMode = .modelRepair
             onboardingStep = .download
-            modelSetupState = .idle
+            modelSetupState = .failed(ModelLocator.fluidSpeechProModelInstructions)
             return
         }
 
@@ -356,7 +313,7 @@ final class AppController {
             modelSetupState = .ready
             onboardingStep = shouldResumePermissionsStep ? .permissions : .ready
         } else {
-            modelSetupState = .idle
+            modelSetupState = .failed(ModelLocator.fluidSpeechProModelInstructions)
             onboardingStep = .download
         }
     }
@@ -380,11 +337,16 @@ final class AppController {
     var inputDevices: [AudioInputDevice] = []
     var statusText: String = "Loading local model..."
     var modelPreparationError: String?
-    var modelDisplayName: String = "Phonon-2"
+    var modelDisplayName: String = "Fluid Speech Pro"
     var modelPath: String = ""
     var historyRetentionLimit: HistoryRetentionLimit = .defaultLimit
-    var hotkeyDisplay: String = "⌥ Space"
-    var hotkeyInstructionText: String = "Option + Space"
+    var hotkeyRegistrationFailure: String?
+    var hotkeyDisplay: String {
+        hotkeyRegistrationFailure == nil ? "⌃⌥⇧ Space" : "Menu Bar"
+    }
+    var hotkeyInstructionText: String {
+        hotkeyRegistrationFailure == nil ? "Control + Option + Shift + Space" : "the menu bar"
+    }
     var accessibilityGranted = false
     var microphoneGranted = false
     var microphonePermissionState: MicrophonePermissionState = .notDetermined
@@ -396,6 +358,12 @@ final class AppController {
     var availableUpdate: AvailableAppUpdate?
     var insertionTargetName: String?
     var insertionTargetIcon: NSImage?
+
+    func setGlobalHotkeyRegistrationFailure(status: Int32?) {
+        hotkeyRegistrationFailure = status.map {
+            "Global shortcut unavailable (system error \($0)). Start recording from the menu bar."
+        }
+    }
 
     init(updateController: AppUpdateController = AppUpdateController()) {
         self.updateController = updateController
@@ -605,7 +573,7 @@ final class AppController {
             try ModelLocator.prepareDirectories()
             ModelLocator.cleanTemporaryRecordings()
         } catch {
-            setError("Could not prepare whispermax storage.")
+            setError("Could not prepare Fluid Speech Pro Trial storage.")
             return
         }
 
@@ -830,7 +798,7 @@ final class AppController {
 
 #if DEBUG
     func runRecordingStartCancellationIntegrationCheck() async -> Bool {
-        guard ModelLocator.hasInstalledPhononModel else { return false }
+        guard ModelLocator.hasInstalledFluidSpeechProModel else { return false }
 
         if transcriptionEngine == nil {
             phase = .loadingModel
@@ -1405,15 +1373,15 @@ final class AppController {
     }
 
     private func preloadModel() async {
-        guard ModelLocator.hasInstalledPhononModel else {
+        guard ModelLocator.hasInstalledFluidSpeechProModel else {
             enterModelRepairMode()
             startModelSetup()
             return
         }
 
-        modelPath = ModelLocator.phononModelURL.path
-        modelDisplayName = "Phonon-2"
-        let engine = PhononCoreMLEngine(modelURL: ModelLocator.phononModelURL)
+        modelPath = ModelLocator.fluidSpeechProModelURL.path
+        modelDisplayName = "Fluid Speech Pro"
+        let engine = FluidSpeechProEngine(modelURL: ModelLocator.fluidSpeechProModelURL)
         transcriptionEngine = engine
 
         do {
@@ -1434,7 +1402,7 @@ final class AppController {
             await engine.shutdown()
             transcriptionEngine = nil
             guard !Task.isCancelled else { return }
-            showModelPreparationError("Failed to prepare the local Phonon model: \(error.localizedDescription)")
+            showModelPreparationError("Failed to prepare the local Fluid Speech Pro model: \(error.localizedDescription)")
         }
     }
 
@@ -1443,20 +1411,19 @@ final class AppController {
         modelPreparationError = nil
         phase = .loadingModel
         statusText = "Checking local model…"
-        let modelURL = ModelLocator.phononModelURL
+        let modelURL = ModelLocator.fluidSpeechProModelURL
         modelPreparationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.modelPreparationTask = nil }
 
             let isValid = await Task.detached(priority: .userInitiated) {
-                PhononModelPackage.isValidInstallation(at: modelURL)
+                FluidSpeechProModelPackage.isValidInstallation(at: modelURL)
             }.value
             guard !Task.isCancelled else { return }
 
             guard isValid else {
-                requiresModelDownloadRepair = true
                 enterModelRepairMode()
-                startModelSetup(forceDownload: true)
+                startModelSetup()
                 return
             }
 
@@ -1819,18 +1786,10 @@ final class AppController {
     }
 
     private var hasUsableModelAvailable: Bool {
-        ModelLocator.hasInstalledPhononModel
-    }
-
-    private func beginModelDownload() {
-        modelSetupState = .downloading(0)
+        ModelLocator.hasInstalledFluidSpeechProModel
     }
 
     private func markModelSetupReady() {
-        modelDownloader = nil
-        requiresModelDownloadRepair = false
-        try? FileManager.default.removeItem(at: ModelLocator.phononDownloadResumeDataURL)
-        try? FileManager.default.removeItem(at: ModelLocator.phononDownloadResumeAssetURL)
         modelSetupState = .ready
         startModelPreparation()
     }
