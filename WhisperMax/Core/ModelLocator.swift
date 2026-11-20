@@ -6,12 +6,11 @@ enum ModelLocator {
         return base.appendingPathComponent("WhisperMax Fluid Speech Pro Trial", isDirectory: true)
     }()
 
-    static let historyFileURL = appSupportDirectory.appendingPathComponent("history.json")
     static let wordDictionaryFileURL = appSupportDirectory.appendingPathComponent("word-dictionary.json")
     static let audioInputPreferenceFileURL = appSupportDirectory.appendingPathComponent("audio-input-preference.json")
     static let insertionPolicyFileURL = appSupportDirectory.appendingPathComponent("insertion-policy.json")
     static let onboardingCompleteFileURL = appSupportDirectory.appendingPathComponent("onboarding-complete")
-    static let debugRecordingsDirectory = appSupportDirectory.appendingPathComponent("DebugRecordings", isDirectory: true)
+    static let debugRecordingsDirectory = appSupportDirectory.appendingPathComponent("Recordings", isDirectory: true)
     static let modelsDirectory = appSupportDirectory.appendingPathComponent("Models", isDirectory: true)
     static let fluidSpeechProModelURL = modelsDirectory.appendingPathComponent("fluid-parakeet-pro-coreml", isDirectory: true)
 

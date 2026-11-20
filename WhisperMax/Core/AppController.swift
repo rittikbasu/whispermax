@@ -1,6 +1,6 @@
 import AppKit
 import CoreAudio
-import Engine
+@_exported import Engine
 import Foundation
 import Observation
 
@@ -8,12 +8,6 @@ private enum WaveformHistory {
     static let sampleCount = 40
     static let activeFloor: CGFloat = 0.0012
     static let idleFloor: CGFloat = 0.0008
-}
-
-enum InsertionMethod: String, Codable, Equatable {
-    case accessibility = "Direct Insert"
-    case clipboard = "Clipboard Fallback"
-    case copied = "Copied to Clipboard"
 }
 
 enum RecordingPhase: Equatable {
@@ -99,17 +93,6 @@ enum SidebarSelection: String, CaseIterable {
     case settings
 }
 
-struct TranscriptEntry: Identifiable, Codable, Hashable {
-    let id: UUID
-    let text: String
-    let createdAt: Date
-    let duration: TimeInterval
-    let insertionMethod: InsertionMethod
-    let insertionTargetName: String?
-    let insertionTargetBundleIdentifier: String?
-    let modelName: String
-}
-
 struct PendingTranscriptDeletion: Equatable {
     let token = UUID()
     let entries: [TranscriptEntry]
@@ -126,14 +109,13 @@ struct PendingTranscriptDeletion: Equatable {
 @MainActor
 @Observable
 final class AppController {
-    private let historyStore = HistoryStore()
+    private let library = Library(directory: ModelLocator.appSupportDirectory)
     private let wordDictionaryStore = WordDictionaryStore()
     private let inputDeviceService = AudioInputDeviceService()
     private let inputPreferenceStore = AudioInputPreferenceStore()
     private let updateController: AppUpdateController
     let permissionsManager = PermissionsManager()
     private let insertionService = TextInsertionService()
-    private let debugRecordingStore = DebugRecordingStore()
 
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
@@ -743,29 +725,26 @@ final class AppController {
                 insert: { try await self.insertionService.insert($0, target: self.pendingInsertionTarget) },
                 save: { samples, _, text, insertionMethod in
                     self.lastTranscript = text
-                    let audioDuration = Double(samples.count) / AudioRecorderService.targetSampleRate
+                    let id = UUID()
                     if let insertionMethod {
                         let storesInsertionTarget = insertionMethod != .copied
                         let entry = TranscriptEntry(
-                            id: UUID(),
+                            id: id,
                             text: text,
                             createdAt: Date(),
-                            duration: audioDuration,
+                            duration: Double(samples.count) / AudioRecorderService.targetSampleRate,
                             insertionMethod: insertionMethod,
                             insertionTargetName: storesInsertionTarget ? self.pendingInsertionTarget?.displayName : nil,
                             insertionTargetBundleIdentifier: storesInsertionTarget ? self.pendingInsertionTarget?.bundleIdentifier : nil,
                             modelName: self.modelDisplayName
                         )
+                        self.library.append(entry)
                         self.history.insert(entry, at: 0)
-                        self.saveHistory()
+                        if self.history.count > self.historyRetentionLimit.rawValue {
+                            self.history.removeLast()
+                        }
                     }
-                    self.debugRecordingStore.capture(
-                        samples: samples,
-                        recordingDuration: audioDuration,
-                        result: insertionMethod.map(self.debugCaptureResult(for:)) ?? .noSpeech,
-                        transcript: text.isEmpty ? nil : text,
-                        insertionMethod: insertionMethod
-                    )
+                    self.library.keepRecording(samples, id: id)
                 }
             )
 
@@ -835,7 +814,7 @@ final class AppController {
 
     func clearHistory() {
         history.removeAll()
-        saveHistory()
+        library.replace(with: history)
     }
 
     func setHistoryRetentionLimit(_ limit: HistoryRetentionLimit) {
@@ -844,23 +823,14 @@ final class AppController {
         }
 
         historyRetentionLimit = limit
-        historyStore.saveRetentionLimit(limit)
-        saveHistory()
+        HistoryRetentionLimit.saveRetentionLimit(limit)
+        history = Array(history.prefix(limit.rawValue))
+        library.replace(with: history)
     }
 
     private func loadHistory() {
-        historyRetentionLimit = historyStore.loadRetentionLimit()
-        let loadedHistory = historyStore.load()
-        history = historyStore.pruned(loadedHistory, limit: historyRetentionLimit)
-
-        if loadedHistory.count != history.count {
-            historyStore.save(history)
-        }
-    }
-
-    private func saveHistory() {
-        history = historyStore.pruned(history, limit: historyRetentionLimit)
-        historyStore.save(history)
+        historyRetentionLimit = HistoryRetentionLimit.loadRetentionLimit()
+        history = library.load(limit: historyRetentionLimit.rawValue)
     }
 
     func filteredWordDictionary(matching query: String) -> [WordDictionaryEntry] {
@@ -917,7 +887,7 @@ final class AppController {
 
     func deleteEntry(_ entry: TranscriptEntry) {
         history.removeAll { $0.id == entry.id }
-        saveHistory()
+        library.replace(with: history)
 
         if let pendingTranscriptDeletion {
             self.pendingTranscriptDeletion = PendingTranscriptDeletion(
@@ -941,7 +911,8 @@ final class AppController {
 
         history.append(contentsOf: pendingTranscriptDeletion.entries)
         history.sort { $0.createdAt > $1.createdAt }
-        saveHistory()
+        history = Array(history.prefix(historyRetentionLimit.rawValue))
+        library.replace(with: history)
     }
 
     func copy(_ entry: TranscriptEntry) {
@@ -1415,16 +1386,5 @@ final class AppController {
         }
 
         return history.first?.text
-    }
-
-    private func debugCaptureResult(for insertionMethod: InsertionMethod) -> DebugRecordingCaptureResult {
-        switch insertionMethod {
-        case .accessibility:
-            return .inserted
-        case .clipboard:
-            return .clipboard
-        case .copied:
-            return .copied
-        }
     }
 }
