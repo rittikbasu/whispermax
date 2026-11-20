@@ -1054,12 +1054,11 @@ final class AppController {
         try Task.checkCancellation()
         guard microphoneGranted else { throw RecorderIssue.microphonePermissionRequired }
 
-        let deviceID = prepareInputDeviceForRecording()
         recordingDuration = 0
         lastTranscript = ""
         pendingInsertionTarget = insertionService.captureTargetContext()
         resetWaveform(active: true)
-        let recorder = try await startRecorderWithRecovery(deviceID: deviceID)
+        let recorder = try await startRecorderWithRecovery()
 
         statusText = "Listening…"
         phase = .recording
@@ -1074,13 +1073,13 @@ final class AppController {
         return recorder.stop()
     }
 
-    private func startRecorderWithRecovery(deviceID: AudioObjectID?) async throws -> AudioRecorderService {
+    private func startRecorderWithRecovery() async throws -> AudioRecorderService {
         var attempt = 0
         var retryDelayMilliseconds = 120
 
         while true {
             try Task.checkCancellation()
-            let recorder = AudioRecorderService(deviceID: deviceID) { [weak self] level, duration in
+            let recorder = AudioRecorderService(deviceID: prepareInputDeviceForRecording()) { [weak self] level, duration in
                 guard let self else { return }
                 self.recordingDuration = duration
                 self.pushWaveform(level: CGFloat(level))

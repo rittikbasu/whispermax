@@ -227,7 +227,10 @@ final class AudioRecorderService: @unchecked Sendable {
                     outStatus.pointee = .haveData
                     return buffer
                 }
-                if status == .error { break }
+                if status == .error {
+                    stateLock.unlock()
+                    return
+                }
                 samples.append(contentsOf: UnsafeBufferPointer(
                     start: output.floatChannelData![0], count: Int(output.frameLength)
                 ))
