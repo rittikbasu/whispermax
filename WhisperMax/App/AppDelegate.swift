@@ -87,6 +87,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 #endif
 
         controller.phaseDidChange = { [weak self] phase in
+            // Called synchronously from the main-actor phase setter, so Escape is released immediately.
+            MainActor.assumeIsolated {
+                self?.hotkeyMonitor?.updateCancelHotKey(for: phase)
+            }
             Task { @MainActor [weak self] in
                 self?.recorderPanelController?.update(for: phase)
             }
@@ -110,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         controller.refreshPermissions()
         controller.refreshUpdateState()
+        hotkeyMonitor?.refreshOptionTapMonitoring()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

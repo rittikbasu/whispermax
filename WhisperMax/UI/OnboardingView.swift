@@ -564,21 +564,23 @@ private struct ReadyCard: View {
     private var readyContent: some View {
         if controller.isModelPrepared {
             VStack(spacing: 28) {
-                KeycapGroup(isPressed: keycapPressed)
+                KeycapGroup(isPressed: keycapPressed, optionTap: controller.usesOptionTapShortcut)
                     .opacity(keycapVisible ? 1 : 0)
                     .scaleEffect(keycapVisible ? 1 : 0.90)
 
                 VStack(spacing: 10) {
                     HStack(spacing: 6) {
-                        Text("Press")
+                        Text(controller.usesOptionTapShortcut ? "Double-tap" : "Press")
                             .foregroundStyle(OnboardingTheme.headlineText)
-                        Text("⌃⌥⇧ Space")
+                        Text(controller.usesOptionTapShortcut ? "⌥ Option" : "⌃⌥⇧ Space")
                             .foregroundStyle(.white)
                     }
                     .font(.system(size: 26, weight: .semibold))
                     .tracking(-0.5)
 
-                    Text("to start dictating. Press it again to stop and transcribe.")
+                    Text(controller.usesOptionTapShortcut
+                         ? "to start dictating. Tap Option once to stop and transcribe."
+                         : "to start dictating. Press it again to stop and transcribe.")
                         .font(.system(size: 15, weight: .regular))
                         .foregroundStyle(OnboardingTheme.bodyText)
                         .multilineTextAlignment(.center)

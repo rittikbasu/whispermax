@@ -84,8 +84,10 @@ private struct TriggerSettingsCard: View {
                     Text("Hotkey")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(SettingsTheme.primaryText)
-                    Text(controller.hotkeyRegistrationFailure
-                         ?? "Control + Option + Shift + Space starts and stops dictation.")
+                    Text(controller.usesOptionTapShortcut
+                         ? "Double-tap Option to start dictation, tap Option once to stop. Control + Option + Shift + Space also works."
+                         : controller.hotkeyRegistrationFailure
+                         ?? "Control + Option + Shift + Space starts and stops dictation. Grant Accessibility to use double-tap Option.")
                         .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(controller.hotkeyRegistrationFailure == nil
                                          ? SettingsTheme.secondaryText
@@ -94,9 +96,11 @@ private struct TriggerSettingsCard: View {
 
                 Spacer(minLength: 16)
 
-                KeycapGroup(isPressed: isHovering, scale: 0.78)
+                KeycapGroup(isPressed: isHovering, scale: 0.78, optionTap: controller.usesOptionTapShortcut)
                     .onHover { isHovering = $0 }
-                    .help("⌃⌥⇧ Space — global dictation hotkey")
+                    .help(controller.usesOptionTapShortcut
+                          ? "⌥ ⌥ — double-tap Option to dictate"
+                          : "⌃⌥⇧ Space — global dictation hotkey")
             }
         }
     }

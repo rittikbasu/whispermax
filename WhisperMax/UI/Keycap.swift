@@ -11,8 +11,28 @@ enum KeycapTheme {
 struct KeycapGroup: View {
     var isPressed: Bool = false
     var scale: CGFloat = 1.0
+    /// Shows the double-tap Option shortcut instead of Control + Option + Shift + Space.
+    var optionTap: Bool = false
 
     var body: some View {
+        if optionTap {
+            HStack(spacing: 5 * scale) {
+                ForEach(0..<2, id: \.self) { _ in
+                    Keycap(
+                        label: "\u{2325}",
+                        sublabel: "option",
+                        width: 50 * scale,
+                        isPressed: isPressed,
+                        scale: scale
+                    )
+                }
+            }
+        } else {
+            modifierSpaceGroup
+        }
+    }
+
+    private var modifierSpaceGroup: some View {
         HStack(spacing: 5 * scale) {
             Keycap(
                 label: "⌃",

@@ -341,11 +341,20 @@ final class AppController {
     var modelPath: String = ""
     var historyRetentionLimit: HistoryRetentionLimit = .defaultLimit
     var hotkeyRegistrationFailure: String?
+    /// Double-tap Option needs Accessibility (global key monitoring); otherwise the Carbon hotkey is the shortcut.
+    var usesOptionTapShortcut: Bool { accessibilityGranted }
+    /// The key that stops dictation, shown next to "Stop" in the recorder panel.
     var hotkeyDisplay: String {
-        hotkeyRegistrationFailure == nil ? "⌃⌥⇧ Space" : "Menu Bar"
+        if usesOptionTapShortcut {
+            return GlobalHotkeyMonitor.OptionTapBehavior.stopsOnSingleTap ? "⌥" : "⌥⌥"
+        }
+        return hotkeyRegistrationFailure == nil ? "⌃⌥⇧ Space" : "Menu Bar"
     }
     var hotkeyInstructionText: String {
-        hotkeyRegistrationFailure == nil ? "Control + Option + Shift + Space" : "the menu bar"
+        if usesOptionTapShortcut {
+            return "Option twice"
+        }
+        return hotkeyRegistrationFailure == nil ? "Control + Option + Shift + Space" : "the menu bar"
     }
     var accessibilityGranted = false
     var microphoneGranted = false
@@ -1076,6 +1085,20 @@ final class AppController {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(transcriptToCopy, forType: .string)
         setMenuFeedback("Copied last transcript")
+    }
+
+    /// Pastes the last transcript into the focused app again (Control + Command + V).
+    func pasteLastTranscript() {
+        switch phase {
+        case .starting, .cancellingStart, .recording, .transcribing:
+            return
+        default:
+            break
+        }
+        guard let transcriptToCopy else { return }
+        Task { @MainActor in
+            _ = try? await insertionService.insert(transcriptToCopy)
+        }
     }
 
     func reinsert(_ entry: TranscriptEntry) {
