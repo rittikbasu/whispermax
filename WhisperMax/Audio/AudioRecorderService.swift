@@ -99,8 +99,8 @@ final class AudioRecorderService: @unchecked Sendable {
         }
         let hardwareFormat = AVAudioFormat(
             standardFormatWithSampleRate: hardwareDescription.mSampleRate,
-            channels: hardwareDescription.mChannelsPerFrame
-        )!
+            channelLayout: AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | hardwareDescription.mChannelsPerFrame)!
+        )
         var clientDescription = hardwareFormat.streamDescription.pointee
         try Self.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientDescription, size), "set client format")
 
@@ -124,10 +124,7 @@ final class AudioRecorderService: @unchecked Sendable {
         }
 
         var callback = AURenderCallbackStruct(
-            inputProc: { refCon, flags, timeStamp, bus, frameCount, _ in
-                Unmanaged<AudioRecorderService>.fromOpaque(refCon).takeUnretainedValue()
-                    .renderInput(flags: flags, timeStamp: timeStamp, bus: bus, frameCount: frameCount)
-            },
+            inputProc: Self.inputCallback,
             inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
         )
         try Self.check(AudioUnitSetProperty(
@@ -211,6 +208,11 @@ final class AudioRecorderService: @unchecked Sendable {
         )
         AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
         return deviceID
+    }
+
+    private static let inputCallback: AURenderCallback = { refCon, flags, timeStamp, bus, frameCount, _ in
+        Unmanaged<AudioRecorderService>.fromOpaque(refCon).takeUnretainedValue()
+            .renderInput(flags: flags, timeStamp: timeStamp, bus: bus, frameCount: frameCount)
     }
 
     private func renderInput(
