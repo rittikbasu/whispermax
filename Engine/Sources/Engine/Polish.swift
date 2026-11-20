@@ -1,0 +1,75 @@
+import Foundation
+
+public struct WordDictionaryEntry: Identifiable, Codable, Hashable {
+    public let id: UUID
+    public let text: String
+    public let createdAt: Date
+    public var heardAs: [String]?
+
+    public init(id: UUID, text: String, createdAt: Date, heardAs: [String]? = nil) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+        self.heardAs = heardAs
+    }
+}
+
+public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String {
+    let replaced = replaceVariants(in: text, dictionary: dictionary)
+    let withoutCaptions = replaced.replacingOccurrences(
+        of: #"\*[^*\n]{1,48}\*"#, with: " ", options: .regularExpression
+    )
+    var result = collapseWhitespace(in: withoutCaptions)
+
+    for term in dictionary.map({ collapseWhitespace(in: $0.text) })
+        .filter({ !$0.isEmpty }).sorted(by: { $0.count > $1.count }) {
+        result = result.replacingOccurrences(
+            of: wholeWordPattern(NSRegularExpression.escapedPattern(for: term)),
+            with: NSRegularExpression.escapedTemplate(for: term),
+            options: [.regularExpression, .caseInsensitive]
+        )
+    }
+    return result
+}
+
+private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry]) -> String {
+    let variants = dictionary.flatMap { entry in
+        (entry.heardAs ?? []).map { (phrase: collapseWhitespace(in: $0), term: entry.text) }
+    }.filter { !$0.phrase.isEmpty }.sorted { $0.phrase.count > $1.phrase.count }
+    guard !variants.isEmpty else { return text }
+
+    let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+    var occupied = IndexSet()
+    var replacements: [(range: NSRange, term: String)] = []
+
+    for (phrase, term) in variants {
+        let escaped = phrase.split(separator: " ")
+            .map { NSRegularExpression.escapedPattern(for: String($0)) }
+            .joined(separator: #"\s+"#)
+        let expression = try! NSRegularExpression(
+            pattern: "(?=(\(wholeWordPattern(escaped))))", options: .caseInsensitive
+        )
+        for match in expression.matches(in: text, range: fullRange) {
+            let range = match.range(at: 1)
+            let indices = range.lowerBound..<range.upperBound
+            guard !occupied.intersects(integersIn: indices) else { continue }
+            occupied.insert(integersIn: indices)
+            replacements.append((range, term))
+        }
+    }
+
+    let result = NSMutableString(string: text)
+    for (range, term) in replacements.sorted(by: { $0.range.location > $1.range.location }) {
+        result.replaceCharacters(in: range, with: term)
+    }
+    return result as String
+}
+
+private func wholeWordPattern(_ escaped: String) -> String {
+    #"(?<![\p{L}\p{N}])\#(escaped)(?![\p{L}\p{N}])"#
+}
+
+private func collapseWhitespace(in text: String) -> String {
+    text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}

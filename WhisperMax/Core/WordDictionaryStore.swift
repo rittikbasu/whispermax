@@ -1,10 +1,5 @@
+import Engine
 import Foundation
-
-struct WordDictionaryEntry: Identifiable, Codable, Hashable {
-    let id: UUID
-    let text: String
-    let createdAt: Date
-}
 
 final class WordDictionaryStore {
     private let encoder: JSONEncoder = {

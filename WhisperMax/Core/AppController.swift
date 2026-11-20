@@ -721,7 +721,7 @@ final class AppController {
             let dictation = Dictation<InsertionMethod>(
                 record: { try await self.record(until: $0) },
                 transcribe: { try await self.transcribe(samples: $0, using: transcriptionEngine) },
-                polish: { TranscriptFormatter.normalize($0, preferredTerms: self.preferredTranscriptionTerms) },
+                polish: { polish($0, dictionary: self.wordDictionary) },
                 insert: { try await self.insertionService.insert($0, target: self.pendingInsertionTarget) },
                 save: { samples, _, text, insertionMethod in
                     self.lastTranscript = text
@@ -1029,10 +1029,6 @@ final class AppController {
             options: .regularExpression
         )
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var preferredTranscriptionTerms: [String] {
-        wordDictionary.map(\.text)
     }
 
     private func prepareInputDeviceForRecording() -> AudioObjectID? {
