@@ -113,12 +113,11 @@ final class AudioRecorderService: @unchecked Sendable {
             if !started { cancel() }
         }
 
-        let outputFormat = engine.outputNode.inputFormat(forBus: 0)
         do {
             engine.prepare()
             try engine.start()
         } catch {
-            let detail = "\(Self.diagnosticDescription(for: error)); input \(Self.formatDescription(hardwareFormat)), output \(Self.formatDescription(outputFormat))"
+            let detail = "\(Self.diagnosticDescription(for: error)); input \(Self.formatDescription(hardwareFormat))"
             throw RecorderError.engineStartFailed(detail)
         }
 
