@@ -36,7 +36,8 @@ final class AudioRecorderService: @unchecked Sendable {
     private let onMeter: @MainActor @Sendable (Float, TimeInterval) -> Void
     private let stateLock = NSLock()
 
-    @MainActor private var engine: AVAudioEngine?
+    private var unit: AudioUnit?
+    private var inputFormat: AVAudioFormat?
     private var monoFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
     private var samples: [Float] = []
@@ -54,33 +55,54 @@ final class AudioRecorderService: @unchecked Sendable {
 
     @MainActor
     func start() async throws {
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-
-        if var deviceID {
-            guard let audioUnit = inputNode.audioUnit else {
-                throw RecorderError.engineStartFailed("input audio unit unavailable")
-            }
-            let status = AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &deviceID,
-                UInt32(MemoryLayout<AudioObjectID>.size)
-            )
-            guard status == noErr else {
-                throw RecorderError.engineStartFailed("could not select input device (\(status))")
-            }
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        var newUnit: AudioUnit?
+        guard let component = AudioComponentFindNext(nil, &description),
+              AudioComponentInstanceNew(component, &newUnit) == noErr,
+              let unit = newUnit else {
+            throw RecorderError.engineStartFailed("input audio unit unavailable")
+        }
+        self.unit = unit
+        var started = false
+        defer {
+            if !started { cancel() }
         }
 
-        let hardwareFormat = inputNode.inputFormat(forBus: 0)
-        guard hardwareFormat.channelCount > 0, hardwareFormat.sampleRate > 0 else {
+        var enable: UInt32 = 1
+        var disable: UInt32 = 0
+        var deviceID = deviceID ?? Self.defaultInputDeviceID()
+        try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enable, 4), "enable input")
+        try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disable, 4), "disable output")
+        try Self.check(AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &deviceID,
+            UInt32(MemoryLayout<AudioObjectID>.size)
+        ), "select input device")
+
+        var hardwareDescription = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        try Self.check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardwareDescription, &size), "read input format")
+        guard hardwareDescription.mChannelsPerFrame > 0, hardwareDescription.mSampleRate > 0 else {
             throw RecorderError.inputUnavailable(
-                sampleRate: hardwareFormat.sampleRate,
-                channelCount: hardwareFormat.channelCount
+                sampleRate: hardwareDescription.mSampleRate,
+                channelCount: hardwareDescription.mChannelsPerFrame
             )
         }
+        let hardwareFormat = AVAudioFormat(
+            standardFormatWithSampleRate: hardwareDescription.mSampleRate,
+            channels: hardwareDescription.mChannelsPerFrame
+        )!
+        var clientDescription = hardwareFormat.streamDescription.pointee
+        try Self.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientDescription, size), "set client format")
 
         let monoFormat = AVAudioFormat(standardFormatWithSampleRate: hardwareFormat.sampleRate, channels: 1)!
         let converter: AVAudioConverter?
@@ -96,34 +118,32 @@ final class AudioRecorderService: @unchecked Sendable {
         }
 
         stateLock.withLock {
+            self.inputFormat = hardwareFormat
             self.monoFormat = monoFormat
             self.converter = converter
         }
-        inputNode.installTap(
-            onBus: 0,
-            bufferSize: 1_024,
-            format: hardwareFormat
-        ) { @Sendable [weak self] buffer, _ in
-            self?.handleInputBuffer(buffer)
-        }
 
-        self.engine = engine
-        var started = false
-        defer {
-            if !started { cancel() }
-        }
-
-        do {
-            engine.prepare()
-            try engine.start()
-        } catch {
-            let detail = "\(Self.diagnosticDescription(for: error)); input \(Self.formatDescription(hardwareFormat))"
-            throw RecorderError.engineStartFailed(detail)
-        }
+        var callback = AURenderCallbackStruct(
+            inputProc: { refCon, flags, timeStamp, bus, frameCount, _ in
+                Unmanaged<AudioRecorderService>.fromOpaque(refCon).takeUnretainedValue()
+                    .renderInput(flags: flags, timeStamp: timeStamp, bus: bus, frameCount: frameCount)
+            },
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        try Self.check(AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_SetInputCallback,
+            kAudioUnitScope_Global,
+            0,
+            &callback,
+            UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+        ), "set input callback")
+        try Self.check(AudioUnitInitialize(unit), "initialize input")
+        try Self.check(AudioOutputUnitStart(unit), "start input")
 
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(2)
-        while self.engine != nil {
+        while self.unit != nil {
             try Task.checkCancellation()
             if stateLock.withLock({ hasReceivedInput }) {
                 started = true
@@ -139,12 +159,16 @@ final class AudioRecorderService: @unchecked Sendable {
 
     @MainActor
     func stop() -> [Float] {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
+        if let unit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            self.unit = nil
+        }
 
         return stateLock.withLock {
             monoFormat = nil
+            inputFormat = nil
             if let converter, hasReceivedInput {
                 let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: 4_096)!
                 var status: AVAudioConverterOutputStatus
@@ -171,13 +195,38 @@ final class AudioRecorderService: @unchecked Sendable {
         _ = stop()
     }
 
-    private static func diagnosticDescription(for error: Error) -> String {
-        let error = error as NSError
-        return "\(error.domain) (\(error.code)): \(error.localizedDescription)"
+    private static func check(_ status: OSStatus, _ step: String) throws {
+        guard status == noErr else {
+            throw RecorderError.engineStartFailed("\(step) (\(status))")
+        }
     }
 
-    private static func formatDescription(_ format: AVAudioFormat) -> String {
-        "\(format.sampleRate) Hz / \(format.channelCount) ch"
+    private static func defaultInputDeviceID() -> AudioObjectID {
+        var deviceID = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
+        return deviceID
+    }
+
+    private func renderInput(
+        flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+        timeStamp: UnsafePointer<AudioTimeStamp>,
+        bus: UInt32,
+        frameCount: UInt32
+    ) -> OSStatus {
+        guard let unit, let inputFormat,
+              let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else { return noErr }
+        buffer.frameLength = frameCount
+        let status = AudioUnitRender(unit, flags, timeStamp, bus, frameCount, buffer.mutableAudioBufferList)
+        if status == noErr {
+            handleInputBuffer(buffer)
+        }
+        return status
     }
 
     private func handleInputBuffer(_ buffer: AVAudioPCMBuffer) {
@@ -259,7 +308,7 @@ final class AudioRecorderService: @unchecked Sendable {
         }
 
         Task { @MainActor [weak self] in
-            guard let self, self.engine != nil else { return }
+            guard let self, self.unit != nil else { return }
             self.onMeter(emittedLevel, duration)
         }
     }
