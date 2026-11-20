@@ -74,7 +74,7 @@ final class AudioRecorderService: @unchecked Sendable {
             }
         }
 
-        let hardwareFormat = inputNode.outputFormat(forBus: 0)
+        let hardwareFormat = inputNode.inputFormat(forBus: 0)
         guard hardwareFormat.channelCount > 0, hardwareFormat.sampleRate > 0 else {
             throw RecorderError.inputUnavailable(
                 sampleRate: hardwareFormat.sampleRate,
