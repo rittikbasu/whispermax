@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 enum DebugRecordingCaptureResult: String, Codable, Sendable {
@@ -56,7 +57,6 @@ struct DebugRecordingMetadata: Codable, Sendable {
     let issueMessage: String?
     let errorMessage: String?
     let audioFilename: String
-    let audioConfiguration: AudioCaptureConfiguration?
     let diagnostics: DebugRecordingDiagnostics?
     let chunks: [DebugRecordingChunkPlan]
     let transcriptionPasses: [DebugRecordingTranscriptionPass]
@@ -90,14 +90,13 @@ final class DebugRecordingStore {
     }
 
     func capture(
-        audioURL: URL,
+        samples: [Float],
         recordingDuration: TimeInterval?,
         result: DebugRecordingCaptureResult,
         transcript: String?,
         insertionMethod: InsertionMethod? = nil,
         issueMessage: String? = nil,
         errorMessage: String? = nil,
-        audioConfiguration: AudioCaptureConfiguration? = nil,
         diagnostics: SpeechActivityDiagnostics? = nil,
         chunks: [DebugRecordingChunkPlan] = [],
         transcriptionPasses: [DebugRecordingTranscriptionPass] = []
@@ -118,9 +117,26 @@ final class DebugRecordingStore {
                 .appendingPathComponent("\(stamp)-\(id.uuidString.prefix(8))", isDirectory: true)
             try fileManager.createDirectory(at: captureDirectory, withIntermediateDirectories: true)
 
-            let audioFilename = "recording\(audioURL.pathExtension.isEmpty ? ".caf" : ".\(audioURL.pathExtension)")"
+            let audioFilename = "recording.caf"
             let retainedAudioURL = captureDirectory.appendingPathComponent(audioFilename)
-            try fileManager.copyItem(at: audioURL, to: retainedAudioURL)
+            let format = AVAudioFormat(
+                standardFormatWithSampleRate: AudioSampleDecoder.targetSampleRate,
+                channels: 1
+            )!
+            let audioFile = try AVAudioFile(
+                forWriting: retainedAudioURL,
+                settings: format.settings,
+                commonFormat: format.commonFormat,
+                interleaved: format.isInterleaved
+            )
+            if !samples.isEmpty {
+                let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))!
+                buffer.frameLength = buffer.frameCapacity
+                samples.withUnsafeBufferPointer {
+                    buffer.floatChannelData![0].update(from: $0.baseAddress!, count: $0.count)
+                }
+                try audioFile.write(from: buffer)
+            }
 
             let metadata = DebugRecordingMetadata(
                 id: id,
@@ -135,7 +151,6 @@ final class DebugRecordingStore {
                 issueMessage: issueMessage,
                 errorMessage: errorMessage,
                 audioFilename: audioFilename,
-                audioConfiguration: audioConfiguration,
                 diagnostics: diagnostics.map(Self.makeDiagnostics),
                 chunks: chunks,
                 transcriptionPasses: transcriptionPasses
@@ -241,14 +256,13 @@ final class DebugRecordingStore {
     var retentionLimit: Int { 0 }
 
     func capture(
-        audioURL: URL,
+        samples: [Float],
         recordingDuration: TimeInterval?,
         result: DebugRecordingCaptureResult,
         transcript: String?,
         insertionMethod: InsertionMethod? = nil,
         issueMessage: String? = nil,
         errorMessage: String? = nil,
-        audioConfiguration: AudioCaptureConfiguration? = nil,
         diagnostics: SpeechActivityDiagnostics? = nil,
         chunks: [DebugRecordingChunkPlan] = [],
         transcriptionPasses: [DebugRecordingTranscriptionPass] = []

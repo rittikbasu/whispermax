@@ -138,7 +138,7 @@ final class AppController {
     private let updateController: AppUpdateController
     let permissionsManager = PermissionsManager()
     private let insertionService = TextInsertionService()
-    private let recorder = AudioRecorderService()
+    private var recorder: AudioRecorderService?
     private var recordingCallbackCoordinator = RecordingCallbackCoordinator()
     private let speechActivityService = SpeechActivityService()
     private let debugRecordingStore = DebugRecordingStore()
@@ -149,8 +149,6 @@ final class AppController {
     private var transcriptionShutdown: (id: UUID, task: Task<Void, Never>)?
     private var isStartingRecording = false
     private var shouldCancelRecordingStart = false
-    private var preRecordingSystemDefaultInputDeviceID: AudioObjectID?
-    private var recordingPinnedDeviceID: AudioObjectID?
     private var permissionMonitorTask: Task<Void, Never>?
     private var permissionMonitorBoostUntil: Date?
     private var accessibilityNotificationObserver: NSObjectProtocol?
@@ -376,7 +374,6 @@ final class AppController {
 
     init(updateController: AppUpdateController = AppUpdateController()) {
         self.updateController = updateController
-        configureRecorderCallbacks()
         configureInputDeviceObservation()
         configurePermissionObservation()
         configureUpdateObservation()
@@ -580,7 +577,6 @@ final class AppController {
     func launch() {
         do {
             try ModelLocator.prepareDirectories()
-            ModelLocator.cleanTemporaryRecordings()
         } catch {
             setError("Could not prepare Fluid Speech Pro Trial storage.")
             return
@@ -764,36 +760,22 @@ final class AppController {
         }
 
         var recordingID: UUID?
-        var recorderStarted = false
         do {
             try checkRecordingStartCancellation()
-            let switchedInputDevice = prepareInputDeviceForRecording()
+            let deviceID = prepareInputDeviceForRecording()
             recordingDuration = 0
             lastTranscript = ""
             pendingInsertionTarget = insertionService.captureTargetContext()
             resetWaveform(active: true)
             let nextRecordingID = UUID()
             recordingID = nextRecordingID
-            guard recordingCallbackCoordinator.beginRecording(nextRecordingID) else {
-                throw AudioRecorderService.RecorderError.alreadyRecording
-            }
+            recordingCallbackCoordinator.beginRecording(nextRecordingID)
 
-            try await startRecorderWithRecovery(
-                afterSwitchingInputDevice: switchedInputDevice,
-                recordingID: nextRecordingID
-            )
-            recorderStarted = true
+            try await startRecorderWithRecovery(deviceID: deviceID, recordingID: nextRecordingID)
             try checkRecordingStartCancellation()
-            guard recordingCallbackCoordinator.acceptsMeter(for: nextRecordingID) else {
-                recorder.cancel()
-                recorderStarted = false
-                if phase.isErrorPhase { return }
-                throw AudioRecorderService.RecorderError.couldNotStartRecording
-            }
             statusText = "Listening…"
             phase = .recording
         } catch is CancellationError {
-            if recorderStarted { recorder.cancel() }
             if let recordingID { recordingCallbackCoordinator.abandonRecording(recordingID) }
             finishCancelledRecordingStart()
         } catch {
@@ -843,6 +825,7 @@ final class AppController {
         return cancellationStateSurvivedOldReset
             && phase == .ready
             && recordingCallbackCoordinator.activeRecordingID == nil
+            && recorder == nil
     }
 
     func runDelayedPhaseResetIntegrationCheck() async -> Bool {
@@ -858,58 +841,6 @@ final class AppController {
         try? await Task.sleep(for: .milliseconds(180))
         return currentErrorWasPreserved && phase == .ready
     }
-
-    func runPendingFinishCancellationIntegrationCheck() -> Bool {
-        let recordingID = UUID()
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("whispermax-cancelled-finish-\(recordingID.uuidString).caf")
-        do {
-            try Data([0x01]).write(to: fileURL)
-        } catch {
-            return false
-        }
-
-        guard recordingCallbackCoordinator.beginRecording(recordingID),
-              recordingCallbackCoordinator.stopRecording(recordingID) else {
-            try? FileManager.default.removeItem(at: fileURL)
-            return false
-        }
-
-        pendingInsertionTarget = nil
-        phase = .transcribing
-        cancelRecording()
-        handleRecordingFinished(
-            from: fileURL,
-            configuration: AudioCaptureConfiguration(
-                recordingID: recordingID,
-                sampleRate: 16_000,
-                channelCount: 1
-            )
-        )
-
-        return !FileManager.default.fileExists(atPath: fileURL.path)
-            && phase == (transcriptionEngine == nil ? .loadingModel : .ready)
-            && recordingCallbackCoordinator.activeRecordingID == nil
-    }
-
-    func runEarlyRecorderErrorIntegrationCheck() -> Bool {
-        let recordingID = UUID()
-        guard recordingCallbackCoordinator.beginRecording(recordingID) else { return false }
-
-        phase = .starting
-        let message = "Synthetic immediate recorder error"
-        handleRecordingError(recordingID: recordingID, message: message)
-        let errorWasHandled = phase == .error(.generic(message))
-            && recordingCallbackCoordinator.activeRecordingID == nil
-
-        phase = transcriptionEngine == nil ? .loadingModel : .ready
-        statusText = idleStatusText
-        return errorWasHandled
-    }
-
-    func runStaleTapBufferIntegrationCheck() -> Bool {
-        recorder.runStaleTapBufferIntegrationCheck()
-    }
 #endif
 
     func stopRecording() {
@@ -917,17 +848,17 @@ final class AppController {
             return
         }
 
-        guard let recordingID = recordingCallbackCoordinator.activeRecordingID,
-              recordingCallbackCoordinator.stopRecording(recordingID) else {
-            recorder.cancel()
-            handleRecordingStartFailure()
-            setRecorderIssue(.recordingStartFailed("Recording could not be stopped. Try again."))
-            return
+        if let recordingID = recordingCallbackCoordinator.activeRecordingID {
+            recordingCallbackCoordinator.abandonRecording(recordingID)
         }
 
         statusText = "Transcribing locally…"
         phase = .transcribing
-        recorder.stop()
+        let samples = recorder!.stop()
+        recorder = nil
+        transcriptionTask = Task { @MainActor [weak self] in
+            await self?.transcribeAndInsert(samples: samples)
+        }
     }
 
     func cancelRecording() {
@@ -936,26 +867,23 @@ final class AppController {
             shouldCancelRecordingStart = true
             phase = .cancellingStart
             statusText = "Cancelling…"
+            recorder?.cancel()
+            recorder = nil
         case .cancellingStart:
             return
         case .recording:
             if let recordingID = recordingCallbackCoordinator.activeRecordingID {
                 recordingCallbackCoordinator.abandonRecording(recordingID)
             }
-            recorder.cancel()
-            restoreSystemInputAfterRecordingIfNeeded()
+            recorder?.cancel()
+            recorder = nil
             pendingInsertionTarget = nil
             recordingDuration = 0
             resetWaveform(active: false)
             phase = transcriptionEngine == nil ? .loadingModel : .ready
             statusText = idleStatusText
         case .transcribing:
-            if let transcriptionTask {
-                transcriptionTask.cancel()
-            } else if let recordingID = recordingCallbackCoordinator.activeRecordingID,
-                      recordingCallbackCoordinator.cancelPendingFinish(recordingID) {
-                statusText = "Cancelling…"
-            }
+            transcriptionTask?.cancel()
         default:
             return
         }
@@ -1107,61 +1035,6 @@ final class AppController {
         }
     }
 
-    private func configureRecorderCallbacks() {
-        recorder.onMeter = { [weak self] recordingID, level, duration in
-            guard let self,
-                  self.recordingCallbackCoordinator.acceptsMeter(for: recordingID) else { return }
-            self.recordingDuration = duration
-            self.pushWaveform(level: CGFloat(level))
-        }
-
-        recorder.onFinish = { [weak self] url, configuration in
-            guard let self else { return }
-            self.handleRecordingFinished(from: url, configuration: configuration)
-        }
-
-        recorder.onError = { [weak self] recordingID, message in
-            self?.handleRecordingError(recordingID: recordingID, message: message)
-        }
-    }
-
-    private func handleRecordingFinished(from url: URL, configuration: AudioCaptureConfiguration) {
-        let recordingID = configuration.recordingID
-        switch recordingCallbackCoordinator.finishRecording(recordingID) {
-        case .stale:
-            try? FileManager.default.removeItem(at: url)
-        case .discard:
-            try? FileManager.default.removeItem(at: url)
-            finishCancelledPendingRecording()
-        case .transcribe:
-            transcriptionTask = Task { @MainActor [weak self] in
-                await self?.transcribeAndInsert(from: url, audioConfiguration: configuration)
-            }
-        }
-    }
-
-    private func handleRecordingError(recordingID: UUID, message: String) {
-        switch recordingCallbackCoordinator.failRecording(recordingID) {
-        case .stale:
-            return
-        case .cancelled:
-            finishCancelledPendingRecording()
-        case .present:
-            pendingInsertionTarget = nil
-            restoreSystemInputAfterRecordingIfNeeded()
-            setError(message)
-        }
-    }
-
-    private func finishCancelledPendingRecording() {
-        restoreSystemInputAfterRecordingIfNeeded()
-        pendingInsertionTarget = nil
-        recordingDuration = 0
-        resetWaveform(active: false)
-        phase = transcriptionEngine == nil ? .loadingModel : .ready
-        statusText = idleStatusText
-    }
-
     private func configureInputDeviceObservation() {
         inputDeviceService.startObserving { [weak self] in
             Task { @MainActor [weak self] in
@@ -1247,95 +1120,56 @@ final class AppController {
         wordDictionary.map(\.text)
     }
 
-    private func prepareInputDeviceForRecording() -> Bool {
+    private func prepareInputDeviceForRecording() -> AudioObjectID? {
         refreshInputDevices()
-        preRecordingSystemDefaultInputDeviceID = nil
-        recordingPinnedDeviceID = nil
 
-        guard let preferredPinnedInput else {
-            return false
-        }
-
-        guard let pinnedDevice = preferredPinnedInput.resolvedDevice(in: inputDevices) else {
+        if let preferredPinnedInput {
+            if let pinnedDevice = preferredPinnedInput.resolvedDevice(in: inputDevices) {
+                return pinnedDevice.audioObjectID
+            }
             setMenuFeedback("\(preferredPinnedInput.name) unavailable. Using System Default")
-            return false
         }
 
-        let pinnedDeviceID = pinnedDevice.audioObjectID
-
-        recordingPinnedDeviceID = pinnedDeviceID
-
-        guard defaultInputDeviceID != pinnedDeviceID else {
-            return false
+        let defaultTransport = inputDevices.first { $0.audioObjectID == defaultInputDeviceID }?.transportType
+        if defaultTransport == kAudioDeviceTransportTypeBluetooth
+            || defaultTransport == kAudioDeviceTransportTypeBluetoothLE {
+            return inputDevices.first { $0.transportType == kAudioDeviceTransportTypeBuiltIn }?.audioObjectID
         }
-
-        let originalDefaultInputDeviceID = defaultInputDeviceID
-
-        do {
-            try inputDeviceService.setDefaultInputDevice(pinnedDeviceID)
-            preRecordingSystemDefaultInputDeviceID = originalDefaultInputDeviceID
-            refreshInputDevices()
-            return true
-        } catch {
-            recordingPinnedDeviceID = nil
-            setMenuFeedback("Couldn’t switch to \(preferredPinnedInput.name). Using System Default")
-            return false
-        }
+        return nil
     }
 
-    private func startRecorderWithRecovery(
-        afterSwitchingInputDevice switchedInputDevice: Bool,
-        recordingID: UUID
-    ) async throws {
-        try checkRecordingStartCancellation()
-        if switchedInputDevice {
-            try await Task.sleep(for: .milliseconds(220))
-            try checkRecordingStartCancellation()
-            refreshInputDevices()
-        }
-
-        var retryDelayMilliseconds = switchedInputDevice ? 180 : 120
-        var lastError: Error?
+    private func startRecorderWithRecovery(deviceID: AudioObjectID?, recordingID: UUID) async throws {
+        var retryDelayMilliseconds = 120
 
         for attempt in 0..<3 {
             try checkRecordingStartCancellation()
+            let recorder = AudioRecorderService(deviceID: deviceID) { [weak self] level, duration in
+                guard let self,
+                      self.recordingCallbackCoordinator.acceptsMeter(for: recordingID) else { return }
+                self.recordingDuration = duration
+                self.pushWaveform(level: CGFloat(level))
+            }
+            self.recorder = recorder
             do {
-                try recorder.start(recordingID: recordingID)
+                try await recorder.start()
                 return
-            } catch let recorderError as AudioRecorderService.RecorderError {
-                lastError = recorderError
-                NSLog("Recorder start attempt %d failed: %@", attempt + 1, recorderError.logDescription)
-
-                if case .alreadyRecording = recorderError {
-                    throw recorderError
-                }
-
-                guard attempt < 2 else {
-                    throw recorderError
-                }
-
-                refreshInputDevices()
-                try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
-                try checkRecordingStartCancellation()
-                retryDelayMilliseconds *= 2
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
-                lastError = error
-                NSLog("Recorder start attempt %d failed with unexpected error: %@", attempt + 1, error.localizedDescription)
+                self.recorder = nil
+                if error is CancellationError { throw error }
 
-                guard attempt < 2 else {
-                    throw error
+                if let recorderError = error as? AudioRecorderService.RecorderError {
+                    NSLog("Recorder start attempt %d failed: %@", attempt + 1, recorderError.logDescription)
+                } else {
+                    NSLog("Recorder start attempt %d failed with unexpected error: %@", attempt + 1, error.localizedDescription)
                 }
+
+                guard attempt < 2 else { throw error }
 
                 refreshInputDevices()
                 try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
-                try checkRecordingStartCancellation()
                 retryDelayMilliseconds *= 2
             }
         }
-
-        throw lastError ?? AudioRecorderService.RecorderError.couldNotStartRecording
     }
 
     private func checkRecordingStartCancellation() throws {
@@ -1346,6 +1180,8 @@ final class AppController {
     }
 
     private func finishCancelledRecordingStart() {
+        recorder?.cancel()
+        recorder = nil
         handleRecordingStartFailure()
         recordingDuration = 0
         resetWaveform(active: false)
@@ -1360,39 +1196,6 @@ final class AppController {
         }
 #endif
         return await permissionsManager.requestMicrophoneAccess()
-    }
-
-    private func restoreSystemInputAfterRecordingIfNeeded() {
-        guard let preRecordingSystemDefaultInputDeviceID else {
-            recordingPinnedDeviceID = nil
-            return
-        }
-
-        defer {
-            self.preRecordingSystemDefaultInputDeviceID = nil
-            self.recordingPinnedDeviceID = nil
-        }
-
-        refreshInputDevices()
-
-        guard let recordingPinnedDeviceID else {
-            return
-        }
-
-        guard defaultInputDeviceID == recordingPinnedDeviceID else {
-            return
-        }
-
-        guard inputDevices.contains(where: { $0.audioObjectID == preRecordingSystemDefaultInputDeviceID }) else {
-            return
-        }
-
-        do {
-            try inputDeviceService.setDefaultInputDevice(preRecordingSystemDefaultInputDeviceID)
-            refreshInputDevices()
-        } catch {
-            // If restoration fails, preserve recording behavior rather than surfacing a blocking error.
-        }
     }
 
     private func preloadModel() async {
@@ -1520,14 +1323,9 @@ final class AppController {
         refreshPermissions()
     }
 
-    private func transcribeAndInsert(
-        from url: URL,
-        audioConfiguration: AudioCaptureConfiguration
-    ) async {
+    private func transcribeAndInsert(samples: [Float]) async {
         defer {
             let wasCancelled = Task.isCancelled
-            try? FileManager.default.removeItem(at: url)
-            restoreSystemInputAfterRecordingIfNeeded()
             pendingInsertionTarget = nil
             transcriptionTask = nil
             if wasCancelled {
@@ -1538,10 +1336,11 @@ final class AppController {
             }
         }
 
+        guard !Task.isCancelled else { return }
+
         guard let transcriptionEngine else {
             captureDebugRecording(
-                from: url,
-                audioConfiguration: audioConfiguration,
+                samples: samples,
                 result: .error,
                 transcript: nil,
                 insertionMethod: nil,
@@ -1556,15 +1355,14 @@ final class AppController {
         }
 
         do {
-            let diagnostics = try await speechActivityService.analyzeSpeech(from: url)
+            let diagnostics = await speechActivityService.analyzeSpeech(in: samples)
             try Task.checkCancellation()
             let debugChunkPlans: [DebugRecordingChunkPlan] = []
 
             guard diagnostics.mode != .bypass else {
                 let issue = RecorderIssue.speechDetectionUnavailable
                 captureDebugRecording(
-                    from: url,
-                    audioConfiguration: audioConfiguration,
+                    samples: samples,
                     result: .error,
                     transcript: nil,
                     insertionMethod: nil,
@@ -1583,8 +1381,7 @@ final class AppController {
             })
             guard hasDetectedSpeech else {
                 captureDebugRecording(
-                    from: url,
-                    audioConfiguration: audioConfiguration,
+                    samples: samples,
                     result: .noSpeech,
                     transcript: nil,
                     insertionMethod: nil,
@@ -1598,7 +1395,7 @@ final class AppController {
                 return
             }
 
-            let output = try await transcriptionEngine.transcribe(url: url)
+            let output = try await transcriptionEngine.transcribe(samples: samples)
             NSLog("WhisperMax ASR warm inference: %@ %.0f ms", modelDisplayName, output.inferenceDuration * 1_000)
 
             let cleanedTranscript = TranscriptFormatter.normalize(
@@ -1607,8 +1404,7 @@ final class AppController {
             )
             guard !cleanedTranscript.isEmpty else {
                 captureDebugRecording(
-                    from: url,
-                    audioConfiguration: audioConfiguration,
+                    samples: samples,
                     result: .noSpeech,
                     transcript: nil,
                     insertionMethod: nil,
@@ -1662,8 +1458,7 @@ final class AppController {
                 statusText = "Copied to clipboard."
             }
             captureDebugRecording(
-                from: url,
-                audioConfiguration: audioConfiguration,
+                samples: samples,
                 result: debugCaptureResult(for: insertionMethod),
                 transcript: cleanedTranscript,
                 insertionMethod: insertionMethod,
@@ -1680,8 +1475,7 @@ final class AppController {
         } catch {
             guard !Task.isCancelled else { return }
             captureDebugRecording(
-                from: url,
-                audioConfiguration: audioConfiguration,
+                samples: samples,
                 result: .error,
                 transcript: nil,
                 insertionMethod: nil,
@@ -1723,7 +1517,6 @@ final class AppController {
     }
 
     private func handleRecordingStartFailure() {
-        restoreSystemInputAfterRecordingIfNeeded()
         pendingInsertionTarget = nil
     }
 
@@ -1863,8 +1656,7 @@ final class AppController {
     }
 
     private func captureDebugRecording(
-        from audioURL: URL,
-        audioConfiguration: AudioCaptureConfiguration,
+        samples: [Float],
         result: DebugRecordingCaptureResult,
         transcript: String?,
         insertionMethod: InsertionMethod?,
@@ -1875,14 +1667,13 @@ final class AppController {
         transcriptionPasses: [DebugRecordingTranscriptionPass]
     ) {
         debugRecordingStore.capture(
-            audioURL: audioURL,
+            samples: samples,
             recordingDuration: diagnostics?.originalDuration ?? recordingDuration,
             result: result,
             transcript: transcript,
             insertionMethod: insertionMethod,
             issueMessage: issueMessage,
             errorMessage: errorMessage,
-            audioConfiguration: audioConfiguration,
             diagnostics: diagnostics,
             chunks: chunks,
             transcriptionPasses: transcriptionPasses

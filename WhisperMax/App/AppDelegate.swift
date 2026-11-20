@@ -59,12 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
 
                 let startupPassed = await controller.runRecordingStartCancellationIntegrationCheck()
-                let errorPassed = controller.runEarlyRecorderErrorIntegrationCheck()
-                let finishPassed = controller.runPendingFinishCancellationIntegrationCheck()
-                let tapPassed = controller.runStaleTapBufferIntegrationCheck()
-                let passed = resetPassed && startupPassed && errorPassed && finishPassed && tapPassed
+                let passed = resetPassed && startupPassed
                 let result = passed ? "passed" : "failed"
-                let output = "WhisperMax recording cancellation smoke \(result) (reset=\(resetPassed), start=\(startupPassed), error=\(errorPassed), finish=\(finishPassed), tap=\(tapPassed))\n"
+                let output = "WhisperMax recording cancellation smoke \(result) (reset=\(resetPassed), start=\(startupPassed))\n"
                 FileHandle.standardOutput.write(Data(output.utf8))
                 exit(passed ? EXIT_SUCCESS : EXIT_FAILURE)
             }

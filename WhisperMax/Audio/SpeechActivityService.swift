@@ -121,12 +121,7 @@ actor SpeechActivityService {
         return loadContextIfPossible() != nil
     }
 
-    func analyzeSpeech(from audioURL: URL) throws -> SpeechActivityDiagnostics {
-        let samples = try AudioSampleDecoder.decodeWhisperSamples(from: audioURL)
-        return analyzeSpeech(in: samples)
-    }
-
-    private func analyzeSpeech(in samples: [Float]) -> SpeechActivityDiagnostics {
+    func analyzeSpeech(in samples: [Float]) -> SpeechActivityDiagnostics {
         guard !samples.isEmpty else {
             return diagnostics(
                 mode: .noSpeech,

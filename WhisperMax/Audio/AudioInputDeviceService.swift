@@ -5,6 +5,7 @@ struct AudioInputDevice: Identifiable, Hashable {
     let audioObjectID: AudioObjectID
     let uid: String
     let name: String
+    let transportType: UInt32
 
     var id: AudioObjectID { audioObjectID }
 }
@@ -20,7 +21,6 @@ enum AudioInputDeviceServiceError: LocalizedError {
     case unableToReadDefaultInput
     case unableToReadDeviceName
     case unableToReadDeviceUID
-    case unableToSwitchDefaultInput
 
     var errorDescription: String? {
         switch self {
@@ -34,8 +34,6 @@ enum AudioInputDeviceServiceError: LocalizedError {
             return "Could not read the selected input device name."
         case .unableToReadDeviceUID:
             return "Could not read the selected input device identifier."
-        case .unableToSwitchDefaultInput:
-            return "Could not switch the default input device."
         }
     }
 }
@@ -63,7 +61,16 @@ final class AudioInputDeviceService {
                 return nil
             }
 
-            return AudioInputDevice(audioObjectID: deviceID, uid: uid, name: name)
+            var propertyAddress = makePropertyAddress(selector: kAudioDevicePropertyTransportType)
+            var transportType = kAudioDeviceTransportTypeUnknown
+            var dataSize = UInt32(MemoryLayout<UInt32>.size)
+            let status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nil, &dataSize, &transportType)
+            return AudioInputDevice(
+                audioObjectID: deviceID,
+                uid: uid,
+                name: name,
+                transportType: status == noErr ? transportType : kAudioDeviceTransportTypeUnknown
+            )
         }
 
         guard !devices.isEmpty else {
@@ -161,24 +168,6 @@ final class AudioInputDeviceService {
         }
 
         self.propertyListener = nil
-    }
-
-    func setDefaultInputDevice(_ deviceID: AudioObjectID) throws {
-        var mutableDeviceID = deviceID
-        var propertyAddress = makePropertyAddress(selector: kAudioHardwarePropertyDefaultInputDevice)
-
-        let status = AudioObjectSetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &propertyAddress,
-            0,
-            nil,
-            UInt32(MemoryLayout<AudioObjectID>.size),
-            &mutableDeviceID
-        )
-
-        guard status == noErr else {
-            throw AudioInputDeviceServiceError.unableToSwitchDefaultInput
-        }
     }
 
     private func makePropertyAddress(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {

@@ -46,12 +46,12 @@ actor FluidSpeechProEngine {
         manager = asrManager
     }
 
-    func transcribe(url: URL) async throws -> (text: String, inferenceDuration: TimeInterval) {
+    func transcribe(samples: [Float]) async throws -> (text: String, inferenceDuration: TimeInterval) {
         try Task.checkCancellation()
         guard let manager else { throw EngineError.notPrepared }
 
         let startedAt = DispatchTime.now().uptimeNanoseconds
-        let result = try await manager.transcribe(url, source: .microphone)
+        let result = try await manager.transcribe(samples, source: .microphone)
         try Task.checkCancellation()
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000_000
         return (text: result.text, inferenceDuration: elapsed)
