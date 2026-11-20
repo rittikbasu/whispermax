@@ -10,40 +10,6 @@ enum DebugRecordingCaptureResult: String, Codable, Sendable {
 }
 
 #if DEBUG
-struct DebugRecordingChunkPlan: Codable, Sendable {
-    let startSample: Int
-    let endSample: Int
-    let overlapLeadSamples: Int
-    let overlapTrailSamples: Int
-
-    var duration: TimeInterval {
-        Double(endSample - startSample) / AudioSampleDecoder.targetSampleRate
-    }
-}
-
-struct DebugRecordingTranscriptionPass: Codable, Sendable {
-    let index: Int
-    let accepted: Bool
-    let transcript: String
-    let selectedDuration: TimeInterval?
-}
-
-struct DebugRecordingSpeechRegion: Codable, Sendable {
-    let startSample: Int
-    let endSample: Int
-    let maxProbability: Float
-    let meanProbability: Float
-    let duration: TimeInterval
-}
-
-struct DebugRecordingDiagnostics: Codable, Sendable {
-    let mode: String
-    let originalDuration: TimeInterval
-    let totalSpeechDuration: TimeInterval
-    let selectedDuration: TimeInterval
-    let speechRegions: [DebugRecordingSpeechRegion]
-}
-
 struct DebugRecordingMetadata: Codable, Sendable {
     let id: UUID
     let capturedAt: Date
@@ -51,15 +17,10 @@ struct DebugRecordingMetadata: Codable, Sendable {
     let appBuild: String
     let bundleIdentifier: String
     let result: DebugRecordingCaptureResult
-    let recordingDuration: TimeInterval?
+    let recordingDuration: TimeInterval
     let transcript: String?
     let insertionMethod: String?
-    let issueMessage: String?
-    let errorMessage: String?
     let audioFilename: String
-    let diagnostics: DebugRecordingDiagnostics?
-    let chunks: [DebugRecordingChunkPlan]
-    let transcriptionPasses: [DebugRecordingTranscriptionPass]
 }
 
 final class DebugRecordingStore {
@@ -91,15 +52,10 @@ final class DebugRecordingStore {
 
     func capture(
         samples: [Float],
-        recordingDuration: TimeInterval?,
+        recordingDuration: TimeInterval,
         result: DebugRecordingCaptureResult,
         transcript: String?,
-        insertionMethod: InsertionMethod? = nil,
-        issueMessage: String? = nil,
-        errorMessage: String? = nil,
-        diagnostics: SpeechActivityDiagnostics? = nil,
-        chunks: [DebugRecordingChunkPlan] = [],
-        transcriptionPasses: [DebugRecordingTranscriptionPass] = []
+        insertionMethod: InsertionMethod?
     ) {
         guard isEnabled else {
             return
@@ -148,12 +104,7 @@ final class DebugRecordingStore {
                 recordingDuration: recordingDuration,
                 transcript: transcript,
                 insertionMethod: insertionMethod?.rawValue,
-                issueMessage: issueMessage,
-                errorMessage: errorMessage,
-                audioFilename: audioFilename,
-                diagnostics: diagnostics.map(Self.makeDiagnostics),
-                chunks: chunks,
-                transcriptionPasses: transcriptionPasses
+                audioFilename: audioFilename
             )
 
             let metadataURL = captureDirectory.appendingPathComponent("metadata.json")
@@ -201,24 +152,6 @@ final class DebugRecordingStore {
         }
     }
 
-    private static func makeDiagnostics(_ diagnostics: SpeechActivityDiagnostics) -> DebugRecordingDiagnostics {
-        DebugRecordingDiagnostics(
-            mode: diagnostics.mode.rawValue,
-            originalDuration: diagnostics.originalDuration,
-            totalSpeechDuration: diagnostics.totalSpeechDuration,
-            selectedDuration: diagnostics.selectedDuration,
-            speechRegions: diagnostics.speechRegions.map {
-                DebugRecordingSpeechRegion(
-                    startSample: $0.startSample,
-                    endSample: $0.endSample,
-                    maxProbability: $0.maxProbability,
-                    meanProbability: $0.meanProbability,
-                    duration: $0.duration
-                )
-            }
-        )
-    }
-
     private static let directoryStampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
@@ -237,35 +170,16 @@ final class DebugRecordingStore {
     }
 }
 #else
-struct DebugRecordingChunkPlan: Sendable {
-    let startSample: Int
-    let endSample: Int
-    let overlapLeadSamples: Int
-    let overlapTrailSamples: Int
-}
-
-struct DebugRecordingTranscriptionPass: Sendable {
-    let index: Int
-    let accepted: Bool
-    let transcript: String
-    let selectedDuration: TimeInterval?
-}
-
 final class DebugRecordingStore {
     var isEnabled: Bool { false }
     var retentionLimit: Int { 0 }
 
     func capture(
         samples: [Float],
-        recordingDuration: TimeInterval?,
+        recordingDuration: TimeInterval,
         result: DebugRecordingCaptureResult,
         transcript: String?,
-        insertionMethod: InsertionMethod? = nil,
-        issueMessage: String? = nil,
-        errorMessage: String? = nil,
-        diagnostics: SpeechActivityDiagnostics? = nil,
-        chunks: [DebugRecordingChunkPlan] = [],
-        transcriptionPasses: [DebugRecordingTranscriptionPass] = []
+        insertionMethod: InsertionMethod?
     ) {
     }
 }

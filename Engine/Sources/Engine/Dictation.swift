@@ -1,0 +1,66 @@
+@MainActor
+public final class StopSignal {
+    private var fired = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    public init() {}
+
+    public func fire() {
+        fired = true
+        continuation?.resume()
+        continuation = nil
+    }
+
+    public func wait() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if fired || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    self.continuation = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.fire() }
+        }
+    }
+}
+
+@MainActor
+public struct Dictation<Insertion> {
+    public var record: (StopSignal) async throws -> [Float]
+    public var transcribe: ([Float]) async throws -> String
+    public var polish: (String) -> String
+    public var insert: (String) async throws -> Insertion
+    public var save: (_ audio: [Float], _ raw: String, _ text: String, _ insertion: Insertion?) -> Void
+
+    public init(
+        record: @escaping (StopSignal) async throws -> [Float],
+        transcribe: @escaping ([Float]) async throws -> String,
+        polish: @escaping (String) -> String,
+        insert: @escaping (String) async throws -> Insertion,
+        save: @escaping (_ audio: [Float], _ raw: String, _ text: String, _ insertion: Insertion?) -> Void
+    ) {
+        self.record = record
+        self.transcribe = transcribe
+        self.polish = polish
+        self.insert = insert
+        self.save = save
+    }
+
+    public func run(until stop: StopSignal) async throws -> Insertion? {
+        let audio = try await record(stop)
+        try Task.checkCancellation()
+        let raw = try await transcribe(audio)
+        try Task.checkCancellation()
+        let text = polish(raw)
+        guard !text.isEmpty else {
+            save(audio, raw, text, nil)
+            return nil
+        }
+
+        let insertion = try await insert(text)
+        save(audio, raw, text, insertion)
+        return insertion
+    }
+}

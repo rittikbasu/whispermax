@@ -16,3 +16,4 @@ dist/
 .vadlab/
 .vad-fixtures/
 .private-bench/
+.build/

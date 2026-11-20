@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import Engine
 import Foundation
 import Observation
 
@@ -87,6 +88,8 @@ enum RecorderIssue: Equatable {
     var autoDismissDelay: TimeInterval { presentation.autoDismissDelay }
 }
 
+extension RecorderIssue: Error {}
+
 enum OnboardingStep: Int, CaseIterable {
     case download
     case permissions
@@ -138,17 +141,14 @@ final class AppController {
     private let updateController: AppUpdateController
     let permissionsManager = PermissionsManager()
     private let insertionService = TextInsertionService()
-    private var recorder: AudioRecorderService?
-    private var recordingCallbackCoordinator = RecordingCallbackCoordinator()
     private let speechActivityService = SpeechActivityService()
     private let debugRecordingStore = DebugRecordingStore()
 
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
-    private var transcriptionTask: Task<Void, Never>?
+    private var dictationTask: Task<Void, Never>?
+    private var stopSignal: StopSignal?
     private var transcriptionShutdown: (id: UUID, task: Task<Void, Never>)?
-    private var isStartingRecording = false
-    private var shouldCancelRecordingStart = false
     private var permissionMonitorTask: Task<Void, Never>?
     private var permissionMonitorBoostUntil: Date?
     private var accessibilityNotificationObserver: NSObjectProtocol?
@@ -159,7 +159,6 @@ final class AppController {
     private(set) var transcribingAnimationStartTime: TimeInterval?
 
 #if DEBUG
-    var microphoneAccessRequestOverrideForTesting: (@MainActor () async -> Bool)?
     var debugCapturedInsertionTargetBundleIdentifier: String? {
         guard phase == .recording else { return nil }
         return pendingInsertionTarget?.bundleIdentifier
@@ -719,7 +718,7 @@ final class AppController {
     }
 
     func startRecording() async {
-        guard !isStartingRecording else { return }
+        guard dictationTask == nil else { return }
 
         guard phase != .loadingModel else {
             statusText = "Still loading the local model…"
@@ -731,103 +730,93 @@ final class AppController {
               phase != .recording,
               phase != .transcribing else { return }
 
-        guard transcriptionEngine != nil else {
+        guard let transcriptionEngine else {
             phase = .loadingModel
             statusText = "The model is still loading."
             startModelPreparation()
             return
         }
 
-        isStartingRecording = true
-        shouldCancelRecordingStart = false
         phase = .starting
         statusText = "Starting…"
-        defer {
-            isStartingRecording = false
-            shouldCancelRecordingStart = false
-        }
+        let stop = StopSignal()
+        stopSignal = stop
+        dictationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                pendingInsertionTarget = nil
+                dictationTask = nil
+                stopSignal = nil
+            }
 
-        microphoneGranted = await requestMicrophoneAccessForRecording()
-        do {
-            try checkRecordingStartCancellation()
-        } catch {
-            finishCancelledRecordingStart()
-            return
-        }
-        guard microphoneGranted else {
-            setRecorderIssue(.microphonePermissionRequired)
-            return
-        }
+            let dictation = Dictation<InsertionMethod>(
+                record: { try await self.record(until: $0) },
+                transcribe: { try await self.transcribe(samples: $0, using: transcriptionEngine) },
+                polish: { TranscriptFormatter.normalize($0, preferredTerms: self.preferredTranscriptionTerms) },
+                insert: { try await self.insertionService.insert($0, target: self.pendingInsertionTarget) },
+                save: { samples, _, text, insertionMethod in
+                    self.lastTranscript = text
+                    let audioDuration = Double(samples.count) / AudioSampleDecoder.targetSampleRate
+                    if let insertionMethod {
+                        let storesInsertionTarget = insertionMethod != .copied
+                        let entry = TranscriptEntry(
+                            id: UUID(),
+                            text: text,
+                            createdAt: Date(),
+                            duration: audioDuration,
+                            insertionMethod: insertionMethod,
+                            insertionTargetName: storesInsertionTarget ? self.pendingInsertionTarget?.displayName : nil,
+                            insertionTargetBundleIdentifier: storesInsertionTarget ? self.pendingInsertionTarget?.bundleIdentifier : nil,
+                            modelName: self.modelDisplayName
+                        )
+                        self.history.insert(entry, at: 0)
+                        self.saveHistory()
+                    }
+                    self.debugRecordingStore.capture(
+                        samples: samples,
+                        recordingDuration: audioDuration,
+                        result: insertionMethod.map(self.debugCaptureResult(for:)) ?? .noSpeech,
+                        transcript: text.isEmpty ? nil : text,
+                        insertionMethod: insertionMethod
+                    )
+                }
+            )
 
-        var recordingID: UUID?
-        do {
-            try checkRecordingStartCancellation()
-            let deviceID = prepareInputDeviceForRecording()
-            recordingDuration = 0
-            lastTranscript = ""
-            pendingInsertionTarget = insertionService.captureTargetContext()
-            resetWaveform(active: true)
-            let nextRecordingID = UUID()
-            recordingID = nextRecordingID
-            recordingCallbackCoordinator.beginRecording(nextRecordingID)
+            do {
+                guard let insertionMethod = try await dictation.run(until: stop) else {
+                    setNoSpeechDetected()
+                    return
+                }
 
-            try await startRecorderWithRecovery(deviceID: deviceID, recordingID: nextRecordingID)
-            try checkRecordingStartCancellation()
-            statusText = "Listening…"
-            phase = .recording
-        } catch is CancellationError {
-            if let recordingID { recordingCallbackCoordinator.abandonRecording(recordingID) }
-            finishCancelledRecordingStart()
-        } catch {
-            if let recordingID { recordingCallbackCoordinator.abandonRecording(recordingID) }
-            handleRecordingStartFailure()
-            let message = (error as? AudioRecorderService.RecorderError)?.errorDescription
-                ?? "Failed to start recording."
-            setRecorderIssue(.recordingStartFailed(message))
+                if let startedAt = transcribingAnimationStartTime {
+                    let elapsedMilliseconds = (Date.timeIntervalSinceReferenceDate - startedAt) * 1_000
+                    NSLog("WhisperMax ASR stop-to-insert: %@ %.0f ms", modelDisplayName, elapsedMilliseconds)
+                }
+
+                switch insertionMethod {
+                case .accessibility, .clipboard:
+                    statusText = insertionStatusText(verb: "Pasted", target: pendingInsertionTarget)
+                case .copied:
+                    statusText = "Copied to clipboard."
+                }
+                insertionTargetName = insertionMethod == .copied ? nil : pendingInsertionTarget?.displayName
+                insertionTargetIcon = insertionMethod == .copied ? nil : pendingInsertionTarget?.icon
+                phase = .inserted(insertionMethod)
+                transitionToReady(after: 0.9)
+            } catch is CancellationError {
+                recordingDuration = 0
+                resetWaveform(active: false)
+                phase = self.transcriptionEngine == nil ? .loadingModel : .ready
+                statusText = idleStatusText
+            } catch let issue as RecorderIssue {
+                setRecorderIssue(issue)
+            } catch {
+                setError(error.localizedDescription)
+            }
         }
     }
 
 #if DEBUG
-    func runRecordingStartCancellationIntegrationCheck() async -> Bool {
-        guard ModelLocator.hasInstalledFluidSpeechProModel else { return false }
-
-        if transcriptionEngine == nil {
-            phase = .loadingModel
-            startModelPreparation()
-            await modelPreparationTask?.value
-        }
-
-        guard transcriptionEngine != nil else { return false }
-
-        microphoneAccessRequestOverrideForTesting = {
-            try? await Task.sleep(for: .milliseconds(500))
-            return true
-        }
-        defer { microphoneAccessRequestOverrideForTesting = nil }
-
-        phase = .error(.generic("Earlier test state"))
-        transitionToReady(after: 0.02)
-        let startTask = Task { @MainActor in
-            await self.startRecording()
-        }
-        for _ in 0..<100 where phase != .starting {
-            await Task.yield()
-        }
-        guard phase == .starting else {
-            await startTask.value
-            return false
-        }
-
-        await toggleRecording()
-        try? await Task.sleep(for: .milliseconds(50))
-        let cancellationStateSurvivedOldReset = phase == .cancellingStart
-        await startTask.value
-        return cancellationStateSurvivedOldReset
-            && phase == .ready
-            && recordingCallbackCoordinator.activeRecordingID == nil
-            && recorder == nil
-    }
-
     func runDelayedPhaseResetIntegrationCheck() async -> Bool {
         let oldError = RecorderIssue.generic("Earlier test state")
         let currentError = RecorderIssue.generic("Current test state")
@@ -844,46 +833,14 @@ final class AppController {
 #endif
 
     func stopRecording() {
-        guard phase == .recording else {
-            return
-        }
-
-        if let recordingID = recordingCallbackCoordinator.activeRecordingID {
-            recordingCallbackCoordinator.abandonRecording(recordingID)
-        }
-
-        statusText = "Transcribing locally…"
-        phase = .transcribing
-        let samples = recorder!.stop()
-        recorder = nil
-        transcriptionTask = Task { @MainActor [weak self] in
-            await self?.transcribeAndInsert(samples: samples)
-        }
+        guard phase == .recording else { return }
+        stopSignal?.fire()
     }
 
     func cancelRecording() {
         switch phase {
-        case .starting:
-            shouldCancelRecordingStart = true
-            phase = .cancellingStart
-            statusText = "Cancelling…"
-            recorder?.cancel()
-            recorder = nil
-        case .cancellingStart:
-            return
-        case .recording:
-            if let recordingID = recordingCallbackCoordinator.activeRecordingID {
-                recordingCallbackCoordinator.abandonRecording(recordingID)
-            }
-            recorder?.cancel()
-            recorder = nil
-            pendingInsertionTarget = nil
-            recordingDuration = 0
-            resetWaveform(active: false)
-            phase = transcriptionEngine == nil ? .loadingModel : .ready
-            statusText = idleStatusText
-        case .transcribing:
-            transcriptionTask?.cancel()
+        case .starting, .recording, .transcribing:
+            dictationTask?.cancel()
         default:
             return
         }
@@ -1138,23 +1095,46 @@ final class AppController {
         return nil
     }
 
-    private func startRecorderWithRecovery(deviceID: AudioObjectID?, recordingID: UUID) async throws {
+    private func record(until stop: StopSignal) async throws -> [Float] {
+        microphoneGranted = await permissionsManager.requestMicrophoneAccess()
+        try Task.checkCancellation()
+        guard microphoneGranted else { throw RecorderIssue.microphonePermissionRequired }
+
+        let deviceID = prepareInputDeviceForRecording()
+        recordingDuration = 0
+        lastTranscript = ""
+        pendingInsertionTarget = insertionService.captureTargetContext()
+        resetWaveform(active: true)
+        let recorder = try await startRecorderWithRecovery(deviceID: deviceID)
+
+        statusText = "Listening…"
+        phase = .recording
+        await stop.wait()
+        if Task.isCancelled {
+            recorder.cancel()
+            throw CancellationError()
+        }
+
+        statusText = "Transcribing locally…"
+        phase = .transcribing
+        return recorder.stop()
+    }
+
+    private func startRecorderWithRecovery(deviceID: AudioObjectID?) async throws -> AudioRecorderService {
+        var attempt = 0
         var retryDelayMilliseconds = 120
 
-        for attempt in 0..<3 {
-            try checkRecordingStartCancellation()
+        while true {
+            try Task.checkCancellation()
             let recorder = AudioRecorderService(deviceID: deviceID) { [weak self] level, duration in
-                guard let self,
-                      self.recordingCallbackCoordinator.acceptsMeter(for: recordingID) else { return }
+                guard let self else { return }
                 self.recordingDuration = duration
                 self.pushWaveform(level: CGFloat(level))
             }
-            self.recorder = recorder
             do {
                 try await recorder.start()
-                return
+                return recorder
             } catch {
-                self.recorder = nil
                 if error is CancellationError { throw error }
 
                 if let recorderError = error as? AudioRecorderService.RecorderError {
@@ -1163,39 +1143,18 @@ final class AppController {
                     NSLog("Recorder start attempt %d failed with unexpected error: %@", attempt + 1, error.localizedDescription)
                 }
 
-                guard attempt < 2 else { throw error }
+                guard attempt < 2 else {
+                    let message = (error as? AudioRecorderService.RecorderError)?.errorDescription
+                        ?? "Failed to start recording."
+                    throw RecorderIssue.recordingStartFailed(message)
+                }
 
                 refreshInputDevices()
                 try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
                 retryDelayMilliseconds *= 2
+                attempt += 1
             }
         }
-    }
-
-    private func checkRecordingStartCancellation() throws {
-        try Task.checkCancellation()
-        if shouldCancelRecordingStart {
-            throw CancellationError()
-        }
-    }
-
-    private func finishCancelledRecordingStart() {
-        recorder?.cancel()
-        recorder = nil
-        handleRecordingStartFailure()
-        recordingDuration = 0
-        resetWaveform(active: false)
-        phase = transcriptionEngine == nil ? .loadingModel : .ready
-        statusText = idleStatusText
-    }
-
-    private func requestMicrophoneAccessForRecording() async -> Bool {
-#if DEBUG
-        if let microphoneAccessRequestOverrideForTesting {
-            return await microphoneAccessRequestOverrideForTesting()
-        }
-#endif
-        return await permissionsManager.requestMicrophoneAccess()
     }
 
     private func preloadModel() async {
@@ -1274,13 +1233,13 @@ final class AppController {
 
     func shutdownTranscriptionEngine() {
         guard let engine = transcriptionEngine else { return }
-        transcriptionTask?.cancel()
+        dictationTask?.cancel()
         transcriptionEngine = nil
-        let activeTranscription = transcriptionTask
+        let activeDictation = dictationTask
         let shutdownID = UUID()
         let shutdownTask = Task { @MainActor in
-            if let activeTranscription {
-                await activeTranscription.value
+            if let activeDictation {
+                await activeDictation.value
             }
             await engine.shutdown()
         }
@@ -1295,11 +1254,8 @@ final class AppController {
             self.modelPreparationTask = nil
         }
 
-        transcriptionTask?.cancel()
-        if let transcriptionTask {
-            await transcriptionTask.value
-            self.transcriptionTask = nil
-        }
+        dictationTask?.cancel()
+        await dictationTask?.value
 
         if let shutdown = transcriptionShutdown {
             await shutdown.task.value
@@ -1323,170 +1279,19 @@ final class AppController {
         refreshPermissions()
     }
 
-    private func transcribeAndInsert(samples: [Float]) async {
-        defer {
-            let wasCancelled = Task.isCancelled
-            pendingInsertionTarget = nil
-            transcriptionTask = nil
-            if wasCancelled {
-                phase = transcriptionEngine == nil ? .loadingModel : .ready
-                statusText = idleStatusText
-                recordingDuration = 0
-                resetWaveform(active: false)
-            }
-        }
+    private func transcribe(samples: [Float], using transcriptionEngine: FluidSpeechProEngine) async throws -> String {
+        let diagnostics = await speechActivityService.analyzeSpeech(in: samples)
+        try Task.checkCancellation()
+        guard diagnostics.mode != .bypass else { throw RecorderIssue.speechDetectionUnavailable }
 
-        guard !Task.isCancelled else { return }
+        let hasDetectedSpeech = diagnostics.speechRegions.contains(where: {
+            $0.maxProbability >= SpeechGate.minimumPeakProbability
+        })
+        guard hasDetectedSpeech else { return "" }
 
-        guard let transcriptionEngine else {
-            captureDebugRecording(
-                samples: samples,
-                result: .error,
-                transcript: nil,
-                insertionMethod: nil,
-                issueMessage: nil,
-                errorMessage: "The local speech model is not ready.",
-                diagnostics: nil,
-                chunks: [],
-                transcriptionPasses: []
-            )
-            setError("The local speech model is not ready.")
-            return
-        }
-
-        do {
-            let diagnostics = await speechActivityService.analyzeSpeech(in: samples)
-            try Task.checkCancellation()
-            let debugChunkPlans: [DebugRecordingChunkPlan] = []
-
-            guard diagnostics.mode != .bypass else {
-                let issue = RecorderIssue.speechDetectionUnavailable
-                captureDebugRecording(
-                    samples: samples,
-                    result: .error,
-                    transcript: nil,
-                    insertionMethod: nil,
-                    issueMessage: issue.statusMessage,
-                    errorMessage: nil,
-                    diagnostics: diagnostics,
-                    chunks: debugChunkPlans,
-                    transcriptionPasses: []
-                )
-                setRecorderIssue(issue)
-                return
-            }
-
-            let hasDetectedSpeech = diagnostics.speechRegions.contains(where: {
-                $0.maxProbability >= SpeechGate.minimumPeakProbability
-            })
-            guard hasDetectedSpeech else {
-                captureDebugRecording(
-                    samples: samples,
-                    result: .noSpeech,
-                    transcript: nil,
-                    insertionMethod: nil,
-                    issueMessage: RecorderIssue.noSpeechDetected.statusMessage,
-                    errorMessage: nil,
-                    diagnostics: diagnostics,
-                    chunks: debugChunkPlans,
-                    transcriptionPasses: []
-                )
-                setNoSpeechDetected()
-                return
-            }
-
-            let output = try await transcriptionEngine.transcribe(samples: samples)
-            NSLog("WhisperMax ASR warm inference: %@ %.0f ms", modelDisplayName, output.inferenceDuration * 1_000)
-
-            let cleanedTranscript = TranscriptFormatter.normalize(
-                output.text,
-                preferredTerms: preferredTranscriptionTerms
-            )
-            guard !cleanedTranscript.isEmpty else {
-                captureDebugRecording(
-                    samples: samples,
-                    result: .noSpeech,
-                    transcript: nil,
-                    insertionMethod: nil,
-                    issueMessage: RecorderIssue.noSpeechDetected.statusMessage,
-                    errorMessage: nil,
-                    diagnostics: diagnostics,
-                    chunks: debugChunkPlans,
-                    transcriptionPasses: []
-                )
-                setNoSpeechDetected()
-                return
-            }
-
-            let transcriptionPasses = [DebugRecordingTranscriptionPass(
-                index: 0,
-                accepted: true,
-                transcript: cleanedTranscript,
-                selectedDuration: diagnostics.originalDuration
-            )]
-
-            try Task.checkCancellation()
-            let insertionMethod = try await insertionService.insert(cleanedTranscript, target: pendingInsertionTarget)
-            try Task.checkCancellation()
-            lastTranscript = cleanedTranscript
-            let storesInsertionTarget = insertionMethod != .copied
-            let audioDuration = diagnostics.originalDuration
-
-            let entry = TranscriptEntry(
-                id: UUID(),
-                text: cleanedTranscript,
-                createdAt: Date(),
-                duration: audioDuration,
-                insertionMethod: insertionMethod,
-                insertionTargetName: storesInsertionTarget ? pendingInsertionTarget?.displayName : nil,
-                insertionTargetBundleIdentifier: storesInsertionTarget ? pendingInsertionTarget?.bundleIdentifier : nil,
-                modelName: modelDisplayName
-            )
-
-            history.insert(entry, at: 0)
-            saveHistory()
-
-            if let startedAt = transcribingAnimationStartTime {
-                let elapsedMilliseconds = (Date.timeIntervalSinceReferenceDate - startedAt) * 1_000
-                NSLog("WhisperMax ASR stop-to-insert: %@ %.0f ms", modelDisplayName, elapsedMilliseconds)
-            }
-
-            switch insertionMethod {
-            case .accessibility, .clipboard:
-                statusText = insertionStatusText(verb: "Pasted", target: pendingInsertionTarget)
-            case .copied:
-                statusText = "Copied to clipboard."
-            }
-            captureDebugRecording(
-                samples: samples,
-                result: debugCaptureResult(for: insertionMethod),
-                transcript: cleanedTranscript,
-                insertionMethod: insertionMethod,
-                issueMessage: nil,
-                errorMessage: nil,
-                diagnostics: diagnostics,
-                chunks: debugChunkPlans,
-                transcriptionPasses: transcriptionPasses
-            )
-            insertionTargetName = insertionMethod == .copied ? nil : pendingInsertionTarget?.displayName
-            insertionTargetIcon = insertionMethod == .copied ? nil : pendingInsertionTarget?.icon
-            phase = .inserted(insertionMethod)
-            transitionToReady(after: 0.9)
-        } catch {
-            guard !Task.isCancelled else { return }
-            captureDebugRecording(
-                samples: samples,
-                result: .error,
-                transcript: nil,
-                insertionMethod: nil,
-                issueMessage: nil,
-                errorMessage: error.localizedDescription,
-                diagnostics: nil,
-                chunks: [],
-                transcriptionPasses: []
-            )
-            setError(error.localizedDescription)
-        }
+        let output = try await transcriptionEngine.transcribe(samples: samples)
+        NSLog("WhisperMax ASR warm inference: %@ %.0f ms", modelDisplayName, output.inferenceDuration * 1_000)
+        return output.text
     }
 
     private func pushWaveform(level: CGFloat) {
@@ -1514,10 +1319,6 @@ final class AppController {
 
     private func setNoSpeechDetected() {
         setRecorderIssue(.noSpeechDetected)
-    }
-
-    private func handleRecordingStartFailure() {
-        pendingInsertionTarget = nil
     }
 
     private func setRecorderIssue(_ issue: RecorderIssue) {
@@ -1654,30 +1455,4 @@ final class AppController {
             return .copied
         }
     }
-
-    private func captureDebugRecording(
-        samples: [Float],
-        result: DebugRecordingCaptureResult,
-        transcript: String?,
-        insertionMethod: InsertionMethod?,
-        issueMessage: String?,
-        errorMessage: String?,
-        diagnostics: SpeechActivityDiagnostics?,
-        chunks: [DebugRecordingChunkPlan],
-        transcriptionPasses: [DebugRecordingTranscriptionPass]
-    ) {
-        debugRecordingStore.capture(
-            samples: samples,
-            recordingDuration: diagnostics?.originalDuration ?? recordingDuration,
-            result: result,
-            transcript: transcript,
-            insertionMethod: insertionMethod,
-            issueMessage: issueMessage,
-            errorMessage: errorMessage,
-            diagnostics: diagnostics,
-            chunks: chunks,
-            transcriptionPasses: transcriptionPasses
-        )
-    }
-
 }

@@ -23,7 +23,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
-        let isRecordingCancellationCheck = arguments.contains("--whispermax-test-recording-cancellation")
         let isPhaseResetCheck = arguments.contains("--whispermax-test-phase-reset")
         let isLiveCaptureControlCheck = arguments.contains("--whispermax-test-live-capture-control")
         if isLiveCaptureControlCheck {
@@ -41,28 +40,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        if isRecordingCancellationCheck || isPhaseResetCheck {
+        if isPhaseResetCheck {
             Task { @MainActor [weak self] in
                 guard let self else { exit(EXIT_FAILURE) }
-                if isRecordingCancellationCheck && !ModelLocator.hasInstalledFluidSpeechProModel {
-                    let modelPath = ModelLocator.fluidSpeechProModelURL.path
-                    let message = "WhisperMax Fluid Speech Pro Trial recording cancellation smoke requires the local Fluid Speech Pro model at \(modelPath).\n"
-                    FileHandle.standardError.write(Data(message.utf8))
-                    exit(EXIT_FAILURE)
-                }
-
-                let resetPassed = await controller.runDelayedPhaseResetIntegrationCheck()
-                if isPhaseResetCheck {
-                    let result = resetPassed ? "passed" : "failed"
-                    FileHandle.standardOutput.write(Data("WhisperMax phase reset smoke \(result)\n".utf8))
-                    exit(resetPassed ? EXIT_SUCCESS : EXIT_FAILURE)
-                }
-
-                let startupPassed = await controller.runRecordingStartCancellationIntegrationCheck()
-                let passed = resetPassed && startupPassed
+                let passed = await controller.runDelayedPhaseResetIntegrationCheck()
                 let result = passed ? "passed" : "failed"
-                let output = "WhisperMax recording cancellation smoke \(result) (reset=\(resetPassed), start=\(startupPassed))\n"
-                FileHandle.standardOutput.write(Data(output.utf8))
+                FileHandle.standardOutput.write(Data("WhisperMax phase reset smoke \(result)\n".utf8))
                 exit(passed ? EXIT_SUCCESS : EXIT_FAILURE)
             }
             return
