@@ -40,7 +40,6 @@ enum RecordingPhase: Equatable {
 enum RecorderIssue: Equatable {
     case microphonePermissionRequired
     case noSpeechDetected
-    case speechDetectionUnavailable
     case recordingStartFailed(String)
     case generic(String)
 
@@ -59,13 +58,6 @@ enum RecorderIssue: Equatable {
                 "No speech detected",
                 "Try speaking a little louder or closer to the mic",
                 2.2
-            )
-        case .speechDetectionUnavailable:
-            return (
-                "Speech detection is unavailable. Restart WhisperMax and try again.",
-                "Couldn’t analyze speech",
-                "Restart WhisperMax and try again",
-                3.5
             )
         case .recordingStartFailed(let message):
             return (
@@ -141,7 +133,6 @@ final class AppController {
     private let updateController: AppUpdateController
     let permissionsManager = PermissionsManager()
     private let insertionService = TextInsertionService()
-    private let speechActivityService = SpeechActivityService()
     private let debugRecordingStore = DebugRecordingStore()
 
     private var transcriptionEngine: FluidSpeechProEngine?
@@ -189,10 +180,6 @@ final class AppController {
         case idle
         case ready
         case failed(String)
-    }
-
-    private enum SpeechGate {
-        static let minimumPeakProbability: Float = 0.5
     }
 
     var hasCompletedOnboarding: Bool = false
@@ -756,7 +743,7 @@ final class AppController {
                 insert: { try await self.insertionService.insert($0, target: self.pendingInsertionTarget) },
                 save: { samples, _, text, insertionMethod in
                     self.lastTranscript = text
-                    let audioDuration = Double(samples.count) / AudioSampleDecoder.targetSampleRate
+                    let audioDuration = Double(samples.count) / AudioRecorderService.targetSampleRate
                     if let insertionMethod {
                         let storesInsertionTarget = insertionMethod != .copied
                         let entry = TranscriptEntry(
@@ -1172,12 +1159,6 @@ final class AppController {
         do {
             let startedAt = Date.timeIntervalSinceReferenceDate
             try await engine.prepare()
-            guard await speechActivityService.prepare() else {
-                await engine.shutdown()
-                transcriptionEngine = nil
-                showModelPreparationError(RecorderIssue.speechDetectionUnavailable.statusMessage)
-                return
-            }
             let elapsedMilliseconds = (Date.timeIntervalSinceReferenceDate - startedAt) * 1_000
             NSLog("WhisperMax ASR model ready: %@ %.0f ms", modelDisplayName, elapsedMilliseconds)
             modelPreparationError = nil
@@ -1280,15 +1261,6 @@ final class AppController {
     }
 
     private func transcribe(samples: [Float], using transcriptionEngine: FluidSpeechProEngine) async throws -> String {
-        let diagnostics = await speechActivityService.analyzeSpeech(in: samples)
-        try Task.checkCancellation()
-        guard diagnostics.mode != .bypass else { throw RecorderIssue.speechDetectionUnavailable }
-
-        let hasDetectedSpeech = diagnostics.speechRegions.contains(where: {
-            $0.maxProbability >= SpeechGate.minimumPeakProbability
-        })
-        guard hasDetectedSpeech else { return "" }
-
         let output = try await transcriptionEngine.transcribe(samples: samples)
         NSLog("WhisperMax ASR warm inference: %@ %.0f ms", modelDisplayName, output.inferenceDuration * 1_000)
         return output.text

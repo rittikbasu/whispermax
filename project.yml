@@ -30,15 +30,6 @@ targets:
     platform: macOS
     sources:
       - path: WhisperMax
-        excludes:
-          - "**/__pycache__/**"
-          - "Core/TranscriptionChunkPolicy.swift"
-          - "Core/PhononModelDownloader.swift"
-          - "Core/PhononModelPackage.swift"
-          - "Transcription/PhononCoreMLEngine.swift"
-          - "Transcription/WhisperEngine.swift"
     dependencies:
       - package: Engine
       - package: FluidAudio
-      - framework: Vendor/whisper.xcframework
-        embed: true

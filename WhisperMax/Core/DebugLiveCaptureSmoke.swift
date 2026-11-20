@@ -302,8 +302,6 @@ final class DebugLiveCaptureSmoke {
             return "microphonePermissionRequired"
         case .noSpeechDetected:
             return "noSpeechDetected"
-        case .speechDetectionUnavailable:
-            return "speechDetectionUnavailable"
         case .recordingStartFailed:
             return "recordingStartFailed"
         case .generic:

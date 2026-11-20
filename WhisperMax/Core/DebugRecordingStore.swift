@@ -76,7 +76,7 @@ final class DebugRecordingStore {
             let audioFilename = "recording.caf"
             let retainedAudioURL = captureDirectory.appendingPathComponent(audioFilename)
             let format = AVAudioFormat(
-                standardFormatWithSampleRate: AudioSampleDecoder.targetSampleRate,
+                standardFormatWithSampleRate: AudioRecorderService.targetSampleRate,
                 channels: 1
             )!
             let audioFile = try AVAudioFile(

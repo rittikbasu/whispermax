@@ -6,7 +6,6 @@ PROJECT_PATH="$ROOT_DIR/WhisperMax.xcodeproj"
 SCHEME="WhisperMax"
 CONFIGURATION="Release"
 DIST_DIR="$ROOT_DIR/dist"
-FRAMEWORK_DIR="$ROOT_DIR/Vendor/whisper.xcframework"
 SIGNING_IDENTITY="${WHISPERMAX_RELEASE_SIGNING_IDENTITY:-${WHISPERMAX_SIGNING_IDENTITY:-}}"
 
 require_command() {
@@ -44,10 +43,6 @@ if [[ -z "$SIGNING_IDENTITY" ]]; then
 fi
 
 xcodegen generate >/dev/null
-
-if [[ ! -d "$FRAMEWORK_DIR" ]]; then
-  "$ROOT_DIR/Scripts/install-whisper-framework.sh"
-fi
 
 xcodebuild \
   -project "$PROJECT_PATH" \

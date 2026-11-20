@@ -27,8 +27,4 @@ enum ModelLocator {
     static var fluidSpeechProModelInstructions: String {
         "Copy the verified Fluid Speech Pro model folder to:\n\(fluidSpeechProModelURL.path)\n\nThe folder should contain the four .mlmodelc bundles, parakeet_vocab.json, and manifest.json. Then choose Check Again."
     }
-
-    static func bundledVADModelURL(in bundle: Bundle = .main) -> URL? {
-        bundle.url(forResource: "ggml-silero-v6.2.0", withExtension: "bin")
-    }
 }

@@ -31,6 +31,7 @@ final class AudioRecorderService: @unchecked Sendable {
         }
     }
 
+    static let targetSampleRate: Double = 16_000
     private let deviceID: AudioObjectID?
     private let onMeter: @MainActor @Sendable (Float, TimeInterval) -> Void
     private let stateLock = NSLock()
@@ -81,13 +82,12 @@ final class AudioRecorderService: @unchecked Sendable {
             )
         }
 
-        let targetSampleRate = AudioSampleDecoder.targetSampleRate
         let monoFormat = AVAudioFormat(standardFormatWithSampleRate: hardwareFormat.sampleRate, channels: 1)!
         let converter: AVAudioConverter?
-        if hardwareFormat.sampleRate == targetSampleRate {
+        if hardwareFormat.sampleRate == Self.targetSampleRate {
             converter = nil
         } else {
-            let targetFormat = AVAudioFormat(standardFormatWithSampleRate: targetSampleRate, channels: 1)!
+            let targetFormat = AVAudioFormat(standardFormatWithSampleRate: Self.targetSampleRate, channels: 1)!
             guard let resampler = AVAudioConverter(from: monoFormat, to: targetFormat) else {
                 throw RecorderError.engineStartFailed("could not create sample rate converter")
             }

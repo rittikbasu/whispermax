@@ -50,8 +50,11 @@ actor FluidSpeechProEngine {
         try Task.checkCancellation()
         guard let manager else { throw EngineError.notPrepared }
 
+        let paddedSamples = samples.count < 16_000
+            ? samples + Array(repeating: 0, count: 16_000 - samples.count)
+            : samples
         let startedAt = DispatchTime.now().uptimeNanoseconds
-        let result = try await manager.transcribe(samples, source: .microphone)
+        let result = try await manager.transcribe(paddedSamples, source: .microphone)
         try Task.checkCancellation()
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000_000
         return (text: result.text, inferenceDuration: elapsed)

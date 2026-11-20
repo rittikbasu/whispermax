@@ -86,19 +86,13 @@ because this app is currently **not notarized**, macos may block it on first lau
    cd whispermax
    ```
 
-2. install the audio and speech activity framework:
-
-   ```bash
-   ./Scripts/install-whisper-framework.sh
-   ```
-
-3. generate the xcode project:
+2. generate the xcode project:
 
    ```bash
    xcodegen generate
    ```
 
-4. open the project in xcode and run it, or use the local dev script:
+3. open the project in xcode and run it, or use the local dev script:
 
    ```bash
    ./Scripts/build-debug.sh
@@ -119,7 +113,6 @@ The model is stored locally in Application Support. First launch may take a litt
 ## how it works
 
 - Phonon-2 performs local speech recognition on the Neural Engine through Core ML
-- Silero VAD rejects recordings without speech before recognition
 - the audio and transcript stay on your Mac
 - insertion tries the most reliable path for the current app surface
 - browser-family apps use a paste-first path
