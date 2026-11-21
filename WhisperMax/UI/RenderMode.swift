@@ -256,19 +256,33 @@ enum RenderMode {
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
         chrome.checkGeometry(window: window, settings: scene.page == .settings, searching: scene.search != nil)
         if scene.name == "history-hovered", CommandLine.arguments.contains("--whispermax-deletion-timing") {
+            func captureNotice(_ name: String) throws {
+                let normal = window.frame
+                for width in [normal.width, MainWindowChrome.minimumSize.width] {
+                    var resized = normal
+                    resized.size.width = width
+                    window.setFrame(resized, display: false)
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+                    frame.layoutSubtreeIfNeeded()
+                    let suffix = width == normal.width ? "" : "-narrow"
+                    try recorderBitmap(frame).representation(using: .png, properties: [:])!.write(
+                        to: directory.appendingPathComponent(name + suffix + ".png"))
+                }
+                window.setFrame(normal, display: false)
+            }
             let original = Library(directory: scratch).load()
             controller.deleteEntry(original[0])
             controller.holdDeletionNotice(true)
+            try captureNotice("history-undo-single")
             controller.deleteEntry(original[1])
             RunLoop.main.run(until: Date().addingTimeInterval(8.25))
             precondition(controller.pendingTranscriptDeletion?.count == 2)
-            frame.layoutSubtreeIfNeeded()
-            frame.cacheDisplay(in: frame.bounds, to: bitmap)
-            try bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("history-undo.png"))
+            try captureNotice("history-undo")
             let database = scratch.appendingPathComponent("history.sqlite3")
             try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
             controller.undoPendingDeletion()
             precondition(controller.pendingTranscriptDeletion?.restoreFailed == true && controller.historyCount == original.count - 2)
+            try captureNotice("history-undo-retry")
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
             controller.undoPendingDeletion()
             precondition(controller.pendingTranscriptDeletion == nil && Library(directory: scratch).load() == original)

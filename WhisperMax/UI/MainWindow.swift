@@ -178,20 +178,27 @@ private struct DeletionNotice: View {
     @AccessibilityFocusState private var reading: Element?
 
     var body: some View {
+        let shell = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let edge = contrast == .increased ? WindowStyle.tertiary : Color(white: 0.22)
         HStack(spacing: 0) {
             Text(deletion.title)
                 .font(.system(size: size))
-                .foregroundStyle(WindowStyle.primary)
+                .foregroundStyle(contrast == .increased ? WindowStyle.primary : Color(white: 0.74))
+                .padding(.leading, 14)
+                .padding(.trailing, 11)
                 .accessibilityFocused($reading, equals: .message)
-            Spacer(minLength: 14)
             Button(action: undo) {
-                Label(deletion.restoreFailed ? "Try again" : "Undo", systemImage: "arrow.uturn.backward")
-                    .labelStyle(.titleAndIcon)
-                    .font(.system(size: size, weight: .medium))
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 28)
-                    .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 7))
-                    .contentShape(Rectangle())
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.uturn.backward")
+                    Text(deletion.restoreFailed ? "Try again" : "Undo")
+                }
+                .font(.system(size: size, weight: .medium))
+                .foregroundStyle(WindowStyle.primary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: max(36, size + 16))
+                .background(Color(white: 0.15), in: UnevenRoundedRectangle(bottomTrailingRadius: 12, topTrailingRadius: 12))
+                .overlay(alignment: .leading) { Rectangle().fill(edge).frame(width: 1).accessibilityHidden(true) }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .focused($focused)
@@ -200,16 +207,14 @@ private struct DeletionNotice: View {
             .accessibilityLabel(deletion.restoreFailed ? "Retry restoring transcripts" : "Undo deletion")
             .accessibilityFocused($reading, equals: .action)
         }
-        .padding(.vertical, 8)
-        .overlay(alignment: .top) {
-            Rectangle().fill(contrast == .increased ? WindowStyle.tertiary : WindowStyle.future)
-                .frame(height: 1).allowsHitTesting(false).accessibilityHidden(true)
-        }
-        .frame(maxWidth: WindowStyle.width)
-        .padding(.horizontal, 24)
+        .background(Color(white: 0.095), in: shell)
+        .overlay { shell.strokeBorder(edge, lineWidth: 1).allowsHitTesting(false).accessibilityHidden(true) }
+        .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
+        .onHover { hovered = $0 }
+        .padding(.top, 8)
+        .padding(.bottom, 16)
         .frame(maxWidth: .infinity)
         .background(WindowStyle.background)
-        .onHover { hovered = $0 }
         .onChange(of: hovered || focused || reading != nil) { _, active in interaction(active) }
         .onDisappear { interaction(false) }
     }
