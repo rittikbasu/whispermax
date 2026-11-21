@@ -50,7 +50,7 @@ extension WhisperMaxApp {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = Library(directory: directory)
-        let controller = AppController(library: library)
+        let controller = AppController(libraryDirectory: directory)
         var prefilledField: AXUIElement?
         if let expectedPrefix {
             var focused: CFTypeRef?

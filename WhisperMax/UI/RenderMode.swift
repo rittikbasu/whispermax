@@ -1,0 +1,188 @@
+#if DEBUG
+import AppKit
+import SwiftUI
+
+@MainActor
+enum RenderMode {
+    static var outputDirectory: URL? {
+        let arguments = CommandLine.arguments
+        guard let index = arguments.firstIndex(of: "--whispermax-render") else { return nil }
+        guard index + 1 < arguments.count else {
+            FileHandle.standardError.write(Data("Usage: --whispermax-render <output-dir>\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+        return URL(filePath: arguments[index + 1], directoryHint: .isDirectory)
+    }
+
+    private static let fixText = "Add a test that feeds a ninety second clip through the pipeline. Run it with cloud code before every model change."
+
+    private struct Scene {
+        let name: String
+        var page: SidebarSelection = .home
+        var days = 400
+        var entryCount = 14
+        var dictionary = false
+        var openDictionary = false
+        var history = HistoryScene()
+    }
+
+    static func run(in directory: URL) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.appearance = NSAppearance(named: .darkAqua)
+        let calendar = Calendar.current
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 12))!
+        let first = id(1)
+        let selection = (fixText as NSString).range(of: "cloud code")
+        let scenes: [Scene] = [
+            .init(name: "history-50000", entryCount: 50_000),
+            .init(name: "history-empty", days: 0, entryCount: 0),
+            .init(name: "history-first-day", days: 1, entryCount: 1),
+            .init(name: "history-first-week", days: 4, entryCount: 3),
+            .init(name: "history-under-a-year", days: 255),
+            .init(name: "history-over-a-year"),
+            .init(name: "history-more", history: HistoryScene(more: true)),
+            .init(name: "history-hovered", history: HistoryScene(hovered: first)),
+            .init(name: "history-fix-word", history: HistoryScene(hovered: id(2), correction: selection, replacement: "Claude Code")),
+            .init(name: "dictionary-empty", page: .dictionary, days: 0, entryCount: 0),
+            .init(name: "dictionary-full", page: .dictionary, dictionary: true),
+            .init(name: "dictionary-open", page: .dictionary, dictionary: true, openDictionary: true),
+            .init(name: "settings", page: .settings)
+        ]
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for scene in scenes {
+                try autoreleasepool {
+                    try render(scene, now: now, in: directory)
+                }
+            }
+        } catch {
+            FileHandle.standardError.write(Data("Render failed: \(error)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func render(_ scene: Scene, now: Date, in directory: URL) throws {
+        let controller = AppController(libraryDirectory: directory, isRender: true)
+        controller.hasCompletedOnboarding = true
+        controller.microphoneGranted = true
+        controller.accessibilityGranted = true
+        controller.dailyTotals = totals(scene.days, now: now)
+        controller.sidebarSelection = scene.page
+        controller.history = entries(for: scene, now: now)
+        if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
+        let start = ContinuousClock.now
+        let size = MainWindowChrome.initialSize
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let chrome = MainWindowChrome(controller: controller)
+        chrome.attach(to: window, onboarded: true)
+        window.setFrame(NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: size), display: false)
+        let hosting = NSHostingView(rootView: MainWindow(
+            fixedDate: now, scene: scene.history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
+            connectsWindow: false
+        ).environment(controller).environment(\.locale, Locale(identifier: "en_US")))
+        hosting.sizingOptions = []
+        window.contentView = hosting
+        let frame = window.contentView!.superview!
+        frame.layoutSubtreeIfNeeded()
+        let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(frame.bounds.width * 2), pixelsHigh: Int(frame.bounds.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        bitmap.size = frame.bounds.size
+        frame.cacheDisplay(in: frame.bounds, to: bitmap)
+        let firstDraw = ContinuousClock.now - start
+        if scene.entryCount == 50_000 {
+            let parts = firstDraw.components
+            let milliseconds = Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
+            print(String(format: "50,000 entries: %.1f ms from window creation to first draw", milliseconds))
+        }
+        let png = bitmap.representation(using: .png, properties: [:])!
+        try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
+        window.close()
+    }
+
+    private static func totals(_ days: Int, now: Date) -> [String: DailyTotal] {
+        let calendar = Calendar.current
+        let format = Date.VerbatimFormatStyle(
+            format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits)",
+            locale: Locale(identifier: "en_US_POSIX"), timeZone: calendar.timeZone, calendar: calendar
+        )
+        let small = days == 1 ? [38] : [522, 413, 670, 307]
+        var values: [(offset: Int, weight: Int)] = []
+        for offset in 0..<days {
+            let weight = (offset * 7727 % 697 + offset * offset * 13 % 509) % 1200
+            if days <= 4 { values.append((offset, small[offset])) }
+            else if offset == 37 { values.append((offset, 1900)) }
+            else if offset < 2 || offset == days - 1 || (12...34).contains(offset)
+                        || (offset != 11 && offset != 35 && offset % 15 != 0 && weight > 112) {
+                values.append((offset, max(weight, 75)))
+            }
+        }
+        let samples = days > 365 ? values.filter { $0.offset < 365 } : values
+        let desired = days > 365 ? 412_330 : days > 4 ? 86_400 : samples.reduce(0) { $0 + $1.weight }
+        let scale = Double(desired) / Double(max(1, samples.reduce(0) { $0 + $1.weight }))
+        let pace = days > 365 ? 150.0 : 144.0
+        let rounded = samples.reduce(0) { $0 + Int((Double($1.weight) * scale).rounded()) }
+        return Dictionary(uniqueKeysWithValues: values.map { offset, weight in
+            let date = calendar.date(byAdding: .day, value: -offset, to: now)!
+            let words = Int((Double(weight) * scale).rounded()) + (offset == 0 ? desired - rounded : 0)
+            return (date.formatted(format), DailyTotal(words: words, seconds: Double(words) * 60 / pace, dictations: 1))
+        })
+    }
+
+    private static func entries(for scene: Scene, now: Date) -> [TranscriptEntry] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        let texts = [
+            "Recording now goes straight into memory, so nothing is written to disk until you ask to keep it.",
+            "Add a test that feeds a ninety second clip through the pipeline and fails if the transcript comes back short.",
+            "The whole pipeline is now one function, so cancelling it is just cancelling the task.",
+            "I sent the new version over. Let me know if you see anything that looks different from the original notes.",
+            "I made a list of everything that should happen after the recording stops. First, we hand the audio to the speech model. Once we have a transcript, the dictionary should restore all the names and spellings we already know. Then the app can put that text into the same place I was typing before. If I change my mind and cancel, it should clear the waveform right away. We should also take another look at the older recordings. Some of them go on for several minutes and are useful for testing. Keep them until we have a shorter set of examples that still covers the same cases. After that, I want to try the same flow with the laptop closed and the external display connected."
+        ]
+        let apps = [("Notes", "com.apple.Notes"), ("Cursor", "com.todesktop.230313mzl4w4u92"),
+                    ("Cursor", "com.todesktop.230313mzl4w4u92"), ("Messages", "com.apple.MobileSMS")]
+        return (0..<scene.entryCount).map { index in
+            let early = scene.days <= 4
+            let app = early ? apps[3] : apps[index % apps.count]
+            let text = early && index == 0 ? "Sounds good, I'll have the notch build ready by this afternoon."
+                : scene.history.correction != nil && index == 1
+                ? fixText
+                : texts[index % texts.count]
+            let day = calendar.date(byAdding: .day, value: -(index / (scene.entryCount == 50_000 ? 140 : 3)), to: today)!
+            let time = [9 * 3600 + 41 * 60, 9 * 3600 + 12 * 60, 8 * 3600 + 54 * 60]
+            let seconds = scene.entryCount == 50_000 ? (9 * 3600 + 41 * 60) - index % 140 * 30 : time[index % 3]
+            return TranscriptEntry(
+                id: id(index + 1), text: text, createdAt: day.addingTimeInterval(Double(seconds)), duration: 12.7,
+                outcome: index == 3 ? .notLanded : .pasted,
+                insertionTargetName: app.0, insertionTargetBundleIdentifier: app.1, modelName: "Fluid Speech Pro"
+            )
+        }
+    }
+
+    private static func dictionary(now: Date) -> [WordDictionaryEntry] {
+        let words: [(String, [String], Date?)] = [
+            ("Claude Code", ["cloud code", "clawed code"], now),
+            ("Quorra", ["Kworra", "Cora"], nil),
+            ("Kubernetes", ["cube and eighties"], now.addingTimeInterval(-17 * 86_400)),
+            ("whispermax", [], nil), ("Supabase", ["super base"], now.addingTimeInterval(-19 * 86_400)),
+            ("Parakeet", [], nil), ("San Francisco", [], nil), ("SwiftUI", [], nil), ("Core ML", [], nil),
+            ("Basel", [], nil), ("Vercel", [], nil), ("PostgreSQL", [], nil), ("Saoirse", [], nil), ("GitHub", [], nil)
+        ]
+        return words.enumerated().map { index, word in
+            WordDictionaryEntry(id: id(101 + index), text: word.0, createdAt: now, heardAs: word.1, learnedAt: word.2)
+        }
+    }
+
+    private static func id(_ value: Int) -> UUID {
+        UUID(uuidString: String(format: "10380000-2921-4213-8831-%012d", value))!
+    }
+}
+#endif

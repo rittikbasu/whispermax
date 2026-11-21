@@ -5,12 +5,36 @@ public struct WordDictionaryEntry: Identifiable, Codable, Hashable {
     public let text: String
     public let createdAt: Date
     public var heardAs: [String]?
+    public let learnedAt: Date?
 
-    public init(id: UUID, text: String, createdAt: Date, heardAs: [String]? = nil) {
+    public init(id: UUID, text: String, createdAt: Date, heardAs: [String]? = nil, learnedAt: Date? = nil) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
         self.heardAs = heardAs
+        self.learnedAt = learnedAt
+    }
+}
+
+public func recordCorrection(
+    _ replacement: String, for selection: String, in dictionary: inout [WordDictionaryEntry], at date: Date
+) {
+    let word = collapseWhitespace(in: replacement)
+    let variant = collapseWhitespace(in: selection)
+    guard !word.isEmpty, !variant.isEmpty else { return }
+    let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+    for index in dictionary.indices {
+        dictionary[index].heardAs?.removeAll { collapseWhitespace(in: $0).compare(variant, options: options) == .orderedSame }
+    }
+    let forms = variant.compare(word, options: options) == .orderedSame ? [] : [variant]
+    if let index = dictionary.firstIndex(where: { $0.text.compare(word, options: options) == .orderedSame }) {
+        let entry = dictionary[index]
+        dictionary[index] = WordDictionaryEntry(
+            id: entry.id, text: word, createdAt: entry.createdAt,
+            heardAs: (entry.heardAs ?? []) + forms, learnedAt: entry.learnedAt ?? date
+        )
+    } else {
+        dictionary.append(WordDictionaryEntry(id: UUID(), text: word, createdAt: date, heardAs: forms, learnedAt: date))
     }
 }
 

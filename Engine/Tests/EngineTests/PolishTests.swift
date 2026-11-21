@@ -75,6 +75,7 @@ func supportsDictionaryJSONWithoutHeardAs() throws {
 
     #expect(entry.text == "FluidAudio")
     #expect(entry.heardAs == nil)
+    #expect(entry.learnedAt == nil)
 
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
@@ -129,4 +130,35 @@ func leavesTranscriptUnchangedWithMissingContextOrAnEmptyField() {
     #expect(adjustForInsertion("The test.", before: "Run", after: nil, dictionary: []) == "The test.")
     #expect(adjustForInsertion("The test.", before: nil, after: " again", dictionary: []) == "The test.")
     #expect(adjustForInsertion("The test.", before: "", after: "", dictionary: []) == "The test.")
+}
+
+@Test
+func manualCorrectionsReusePreferredWordsAndKeepOnlyOneMeaningPerVariant() {
+    let created = Date(timeIntervalSince1970: 1)
+    let learned = Date(timeIntervalSince1970: 2)
+    let existing = UUID()
+    var dictionary = [
+        WordDictionaryEntry(id: existing, text: "claude code", createdAt: created, heardAs: ["clawed code"]),
+        WordDictionaryEntry(id: UUID(), text: "Cloud", createdAt: created, heardAs: ["Cloud Code", "c loud"])
+    ]
+    recordCorrection(" Claude Code ", for: "cloud  code", in: &dictionary, at: learned)
+    recordCorrection("Claude Code", for: "CLOUD CODE", in: &dictionary, at: Date())
+
+    #expect(dictionary.count == 2)
+    #expect(dictionary[0].id == existing)
+    #expect(dictionary[0].createdAt == created)
+    #expect(dictionary[0].learnedAt == learned)
+    #expect(dictionary[0].heardAs?.map { $0.lowercased() } == ["clawed code", "cloud code"])
+    #expect(dictionary[1].heardAs == ["c loud"])
+    #expect(polish("Try cloud code and c loud", dictionary: dictionary) == "Try Claude Code and Cloud")
+}
+
+@Test
+func aManualCapitalizationCorrectionDoesNotAddAVariantOfItself() {
+    var dictionary: [WordDictionaryEntry] = []
+    let now = Date()
+    recordCorrection("SwiftUI", for: "swiftui", in: &dictionary, at: now)
+    #expect(dictionary.first?.learnedAt == now)
+    #expect(dictionary.first?.heardAs == [])
+    #expect(polish("swiftui", dictionary: dictionary) == "SwiftUI")
 }

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreAudio
 @_exported import Engine
 import Foundation
@@ -109,7 +110,10 @@ struct PendingTranscriptDeletion: Equatable {
 @MainActor
 @Observable
 final class AppController {
-    private let library: Library
+    @ObservationIgnored private lazy var library = Library(directory: libraryDirectory)
+    private let libraryDirectory: URL
+    private let isRender: Bool
+    private var recordingPlayer: AVAudioPlayer?
     private let wordDictionaryStore = WordDictionaryStore()
     private let inputDeviceService = AudioInputDeviceService()
     private let inputPreferenceStore = AudioInputPreferenceStore()
@@ -282,15 +286,20 @@ final class AppController {
 
     // MARK: - Main State
 
-    var sidebarSelection: SidebarSelection = .home
+    var sidebarSelection: SidebarSelection = .home {
+        didSet {
+            if sidebarSelection != .settings { previousPage = sidebarSelection }
+        }
+    }
+    private(set) var previousPage: SidebarSelection = .home
     var waveformLevels: [CGFloat] = Array(
         repeating: WaveformHistory.idleFloor,
         count: WaveformHistory.sampleCount
     )
     var recordingDuration: TimeInterval = 0
     var lastTranscript: String = ""
-    var searchText: String = ""
     var history: [TranscriptEntry] = []
+    var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
     var inputDevices: [AudioInputDevice] = []
     var statusText: String = "Loading local model..."
@@ -307,12 +316,6 @@ final class AppController {
             return GlobalHotkeyMonitor.OptionTapBehavior.stopsOnSingleTap ? "⌥" : "⌥⌥"
         }
         return hotkeyRegistrationFailure == nil ? "⌃⌥⇧ Space" : "Menu Bar"
-    }
-    var hotkeyInstructionText: String {
-        if usesOptionTapShortcut {
-            return "Option twice"
-        }
-        return hotkeyRegistrationFailure == nil ? "Control + Option + Shift + Space" : "the menu bar"
     }
     var accessibilityGranted = false
     var microphoneGranted = false
@@ -334,31 +337,16 @@ final class AppController {
 
     init(
         updateController: AppUpdateController = AppUpdateController(),
-        library: Library = Library(directory: ModelLocator.appSupportDirectory)
+        libraryDirectory: URL = ModelLocator.appSupportDirectory,
+        isRender: Bool = false
     ) {
         self.updateController = updateController
-        self.library = library
+        self.libraryDirectory = libraryDirectory
+        self.isRender = isRender
+        guard !isRender else { return }
         configureInputDeviceObservation()
         configurePermissionObservation()
         configureUpdateObservation()
-    }
-
-    var filteredHistory: [TranscriptEntry] {
-        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty else {
-            return history
-        }
-
-        return history.filter { entry in
-            entry.text.localizedCaseInsensitiveContains(trimmedQuery)
-                || entry.modelName.localizedCaseInsensitiveContains(trimmedQuery)
-        }
-    }
-
-    var sortedWordDictionary: [WordDictionaryEntry] {
-        wordDictionary.sorted {
-            $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending
-        }
     }
 
     var formattedDuration: String {
@@ -366,10 +354,6 @@ final class AppController {
         let minutes = total / 60
         let seconds = total % 60
         return String(format: "%02d:%02d", minutes, seconds)
-    }
-
-    var needsSetup: Bool {
-        !microphoneGranted
     }
 
     var defaultInputDeviceName: String {
@@ -456,10 +440,6 @@ final class AppController {
         return availableUpdate.isSimulated ? "View Update" : "Install Update…"
     }
 
-    var shouldShowHomeUpdatePill: Bool {
-        sidebarSelection == .home && availableUpdate != nil
-    }
-
     var menuPrimaryActionTitle: String {
         switch phase {
         case .loadingModel:
@@ -483,53 +463,6 @@ final class AppController {
             return false
         default:
             return true
-        }
-    }
-
-    private var readySubtitle: String {
-        let hour = Calendar.current.component(.hour, from: Date())
-        switch hour {
-        case 5..<12: return "Morning. What's on your mind?"
-        case 12..<17: return "Afternoon. Keep talking."
-        case 17..<21: return "Evening. Last thoughts?"
-        default: return "Late night. We're listening."
-        }
-    }
-
-    var homeSubtitle: String {
-        if phase == .starting {
-            return "Starting microphone…"
-        }
-
-        if phase == .cancellingStart {
-            return "Cancelling recording start…"
-        }
-
-        if !microphoneGranted {
-            return "Grant microphone access to start dictation"
-        }
-
-        if let modelPreparationError {
-            return modelPreparationError
-        }
-
-        switch phase {
-        case .loadingModel:
-            return "Loading local model…"
-        case .ready:
-            return readySubtitle
-        case .starting:
-            return "Starting microphone…"
-        case .cancellingStart:
-            return "Cancelling recording start…"
-        case .recording:
-            return "Listening…"
-        case .transcribing:
-            return "Transcribing locally…"
-        case .inserted:
-            return statusText
-        case .error(let issue):
-            return issue.statusMessage
         }
     }
 
@@ -558,6 +491,7 @@ final class AppController {
     }
 
     func refreshPermissions() {
+        guard !isRender else { return }
         boostPermissionMonitoring(for: 2.5)
         syncPermissionState()
     }
@@ -574,6 +508,7 @@ final class AppController {
     }
 
     func refreshInputDevices() {
+        guard !isRender else { return }
         do {
             let snapshot = try inputDeviceService.snapshot()
             inputDevices = snapshot.devices
@@ -764,6 +699,7 @@ final class AppController {
                         modelName: self.modelDisplayName
                     )
                     self.library.append(entry)
+                    self.dailyTotals = self.library.totals()
                     self.history.insert(entry, at: 0)
                     if self.history.count > self.historyRetentionLimit.rawValue {
                         self.history.removeLast()
@@ -846,17 +782,7 @@ final class AppController {
     private func loadHistory() {
         historyRetentionLimit = HistoryRetentionLimit.loadRetentionLimit()
         history = library.load(limit: historyRetentionLimit.rawValue)
-    }
-
-    func filteredWordDictionary(matching query: String) -> [WordDictionaryEntry] {
-        let trimmedQuery = normalizedDictionaryTerm(query)
-        guard !trimmedQuery.isEmpty else {
-            return sortedWordDictionary
-        }
-
-        return sortedWordDictionary.filter {
-            $0.text.localizedCaseInsensitiveContains(trimmedQuery)
-        }
+        dailyTotals = library.totals()
     }
 
     func canAddWordDictionaryEntry(_ rawText: String) -> Bool {
@@ -893,6 +819,51 @@ final class AppController {
             )
         )
         wordDictionaryStore.save(wordDictionary)
+    }
+
+    @discardableResult
+    func updateDictionaryEntry(_ id: UUID, word: String? = nil, forms: [String]? = nil) -> Bool {
+        guard let index = wordDictionary.firstIndex(where: { $0.id == id }) else { return false }
+        let entry = wordDictionary[index]
+        let word = word.map(normalizedDictionaryTerm) ?? entry.text
+        guard !word.isEmpty, !wordDictionary.contains(where: {
+            $0.id != id && $0.text.compare(word, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) else { return false }
+        wordDictionary[index] = WordDictionaryEntry(
+            id: id, text: word, createdAt: entry.createdAt,
+            heardAs: forms ?? entry.heardAs, learnedAt: entry.learnedAt
+        )
+        wordDictionaryStore.save(wordDictionary)
+        return true
+    }
+
+    func fixWord(in entry: TranscriptEntry, range: NSRange, replacement: String) {
+        let word = normalizedDictionaryTerm(replacement)
+        guard !word.isEmpty, let index = history.firstIndex(where: { $0.id == entry.id }),
+              history[index].text == entry.text, let range = Range(range, in: entry.text) else { return }
+        var corrected = entry.text
+        corrected.replaceSubrange(range, with: word)
+        recordCorrection(word, for: String(entry.text[range]), in: &wordDictionary, at: Date())
+        wordDictionaryStore.save(wordDictionary)
+        history[index] = TranscriptEntry(
+            id: entry.id, text: corrected, createdAt: entry.createdAt, duration: entry.duration,
+            outcome: entry.outcome, insertionTargetName: entry.insertionTargetName,
+            insertionTargetBundleIdentifier: entry.insertionTargetBundleIdentifier, modelName: entry.modelName
+        )
+        if index == 0 && lastTranscript == entry.text { lastTranscript = corrected }
+        library.replace(with: history)
+    }
+
+    func recordingURL(for entry: TranscriptEntry) -> URL? {
+        guard !isRender else { return nil }
+        let url = library.recordingsDirectory.appendingPathComponent("\(entry.id.uuidString).wav")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func playRecording(_ url: URL) {
+        recordingPlayer?.stop()
+        recordingPlayer = try? AVAudioPlayer(contentsOf: url)
+        recordingPlayer?.play()
     }
 
     func deleteWordDictionaryEntry(_ entry: WordDictionaryEntry) {
@@ -960,7 +931,15 @@ final class AppController {
     }
 
     func reinsert(_ entry: TranscriptEntry) {
+        guard let bundleID = entry.insertionTargetBundleIdentifier,
+              bundleID != Bundle.main.bundleIdentifier,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else {
+            copy(entry)
+            return
+        }
         Task { @MainActor in
+            app.activate()
+            try? await Task.sleep(for: .milliseconds(150))
             _ = try? await insertionService.insert(entry.text, dictionary: wordDictionary)
         }
     }

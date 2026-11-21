@@ -1,7 +1,7 @@
 name: WhisperMax
 options:
   deploymentTarget:
-    macOS: "15.0"
+    macOS: "26.0"
   defaultConfig: Release
   createIntermediateGroups: true
 settings:
@@ -13,7 +13,7 @@ settings:
     VERSIONING_SYSTEM: apple-generic
     CODE_SIGN_ENTITLEMENTS: WhisperMax/WhisperMax.entitlements
     SWIFT_VERSION: 6.0
-    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
     ENABLE_DEBUG_DYLIB: NO
     GENERATE_INFOPLIST_FILE: NO
     INFOPLIST_FILE: WhisperMax/Info.plist
