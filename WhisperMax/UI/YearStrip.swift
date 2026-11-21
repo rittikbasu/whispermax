@@ -17,23 +17,33 @@ struct YearStrip: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Canvas { context, _ in
+                var levels = Array(repeating: Path(), count: WindowStyle.levels.count)
+                var future = Path()
+                var todayOutline = Path()
+                var selectedOutline = Path()
                 for (index, day) in summary.days.enumerated() {
                     let rect = CGRect(x: 3 + CGFloat(index / 7) * pitch, y: 3 + CGFloat(index % 7) * pitch,
                                       width: square, height: square)
-                    let cell = Path(roundedRect: rect, cornerRadius: 2)
                     if let level = day.level {
-                        context.fill(cell, with: .color(WindowStyle.levels[level]))
+                        levels[level].addRoundedRect(in: rect, cornerSize: CGSize(width: 2, height: 2))
                     } else {
-                        let outline = Path(roundedRect: rect.insetBy(dx: 0.25, dy: 0.25), cornerRadius: 1.75)
-                        context.stroke(outline, with: .color(contrast == .increased ? WindowStyle.placeholder : WindowStyle.future),
-                                       lineWidth: contrast == .increased ? 1 : 0.5)
+                        future.addRoundedRect(in: rect.insetBy(dx: 0.25, dy: 0.25),
+                                              cornerSize: CGSize(width: 1.75, height: 1.75))
                     }
                     if day.isToday || index == hovered || (focused && index == keyboard) {
-                        let outline = Path(roundedRect: rect.insetBy(dx: -2, dy: -2), cornerRadius: 3)
-                        context.stroke(outline, with: .color(day.isToday ? WindowStyle.primary : WindowStyle.secondary),
-                                       lineWidth: 1)
+                        let outline = rect.insetBy(dx: -2, dy: -2)
+                        let radius = CGSize(width: 3, height: 3)
+                        if day.isToday { todayOutline.addRoundedRect(in: outline, cornerSize: radius) }
+                        else { selectedOutline.addRoundedRect(in: outline, cornerSize: radius) }
                     }
                 }
+                for (path, color) in zip(levels, WindowStyle.levels) where !path.isEmpty {
+                    context.fill(path, with: .color(color))
+                }
+                context.stroke(future, with: .color(contrast == .increased ? WindowStyle.placeholder : WindowStyle.future),
+                               lineWidth: contrast == .increased ? 1 : 0.5)
+                context.stroke(todayOutline, with: .color(WindowStyle.primary))
+                context.stroke(selectedOutline, with: .color(WindowStyle.secondary))
             }
             .frame(width: 507, height: 70)
             .padding(-3)
@@ -98,10 +108,11 @@ struct YearStrip: View {
     }
 
     private var months: [(offset: Int, element: HistorySummary.Day)] {
-        summary.days.enumerated().filter { offset, day in
-            let number = Calendar.current.component(.day, from: day.date)
-            let daysInMonth = Calendar.current.range(of: .day, in: .month, for: day.date)!.count
-            return number == 1 || (offset == 0 && daysInMonth - number >= 17)
+        let calendar = Calendar.current
+        return summary.days.enumerated().filter { offset, day in
+            let number = calendar.component(.day, from: day.date)
+            if number == 1 { return true }
+            return offset == 0 && calendar.range(of: .day, in: .month, for: day.date)!.count - number >= 17
         }
     }
 

@@ -28,7 +28,7 @@ struct HistoryPage: View {
                         let index = firstIndex(on: day.date, in: entries)
                         if index < entries.count, Calendar.current.isDate(entries[index].createdAt, inSameDayAs: day.date) {
                             missing = nil
-                            scroll.scrollTo(entries[index].id, anchor: .top)
+                            scroll.scrollTo(index, anchor: .top)
                         } else if missing?.id == day.id {
                             scrollToMissing(at: index, entries: entries, with: scroll)
                         } else {
@@ -38,7 +38,8 @@ struct HistoryPage: View {
                     .zIndex(1)
                     .padding(.bottom, 22)
 
-                    ForEach(entries.enumerated(), id: \.element.id) { index, entry in
+                    ForEach(entries.indices, id: \.self) { index in
+                        let entry = entries[index]
                         VStack(alignment: .leading, spacing: 0) {
                             if index == missingIndex, let missing { missingRow(missing) }
                             if index == 0 || !Calendar.current.isDate(entry.createdAt, inSameDayAs: entries[index - 1].createdAt) {
@@ -47,6 +48,7 @@ struct HistoryPage: View {
                                     .padding(.bottom, 6)
                             }
                             HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene())
+                                .id(entry.id)
                         }
                     }
                     if missingIndex == entries.count, let missing {
@@ -120,22 +122,17 @@ struct HistoryPage: View {
                     if let sentence = summary.sentence {
                         let lead = Text(sentence.emphasis).foregroundStyle(WindowStyle.primary).fontWeight(.medium)
                         Text("\(lead)\(sentence.continuation)")
-                    } else if controller.usesOptionTapShortcut {
+                    } else {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             Text("Your year starts here. Tap").fixedSize()
-                            keycap("⌥")
-                            keycap("⌥")
+                            ShortcutKeycaps(modifier: controller.shortcutModifier)
                             Text("in any app and start talking.")
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Your year starts here. Tap Option twice in any app and start talking.")
-                    } else if controller.hotkeyRegistrationFailure == nil {
-                        Text("Your year starts here. Press ⌃⌥⇧ Space in any app and start talking.")
-                    } else {
-                        Text("Your year starts here. Start recording from the menu bar and start talking.")
+                        .accessibilityLabel("Your year starts here. Tap \(controller.shortcutModifier.title) twice in any app and start talking.")
                     }
                     Spacer(minLength: 0)
-                    if summary.words > 0 {
+                    if summary.busiestDay != nil {
                         Button("More ›") { more = true }
                             .accessibilityLabel("More history statistics")
                             .buttonStyle(.plain)
@@ -150,15 +147,6 @@ struct HistoryPage: View {
                 .padding(.top, 13)
             }
         }
-    }
-
-    private func keycap(_ key: String) -> some View {
-        Text(key)
-            .font(WindowStyle.small)
-            .foregroundStyle(WindowStyle.primary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 5))
     }
 
     private func figures(_ summary: HistorySummary) -> some View {
@@ -221,7 +209,7 @@ struct HistoryPage: View {
 
     private func scrollToMissing(at index: Int, entries: [TranscriptEntry], with scroll: ScrollViewProxy) {
         if index == entries.count { scroll.scrollTo("missing-day", anchor: .top) }
-        else { scroll.scrollTo(entries[index].id, anchor: .top) }
+        else { scroll.scrollTo(index, anchor: .top) }
     }
 
     private func missingText(_ day: HistorySummary.Day) -> String {

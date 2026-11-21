@@ -3,17 +3,13 @@ import Darwin
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let updateController = AppUpdateController()
-    let controller: AppController
+    let controller = AppController()
+    private lazy var menuBar = MenuBar(controller: controller)
+    var openWindow: ((Bool) -> Void)? { didSet { menuBar.openWindow = openWindow } }
 
     private var hotkeyMonitor: GlobalHotkeyMonitor?
     private var recorderPanelController: RecorderPanelController?
     private var terminationTask: Task<Void, Never>?
-
-    override init() {
-        controller = AppController(updateController: updateController)
-        super.init()
-    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -39,14 +35,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 #endif
 
+        menuBar.install()
         recorderPanelController = RecorderPanelController(controller: controller)
         hotkeyMonitor = GlobalHotkeyMonitor(controller: controller)
 
         controller.phaseDidChange = { [weak self] phase in
-            // Called synchronously from the main-actor phase setter, so Escape is released immediately.
-            MainActor.assumeIsolated {
-                self?.hotkeyMonitor?.updateCancelHotKey(for: phase)
-            }
+            self?.hotkeyMonitor?.updateCancelHotKey(for: phase)
+            self?.menuBar.update(for: phase)
             Task { @MainActor [weak self] in
                 self?.recorderPanelController?.update(for: phase)
             }
@@ -65,8 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         controller.refreshPermissions()
-        controller.refreshUpdateState()
-        hotkeyMonitor?.refreshOptionTapMonitoring()
+        hotkeyMonitor?.refreshModifierTapMonitoring()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

@@ -22,6 +22,14 @@ struct WhisperMaxApp: App {
         Window("whispermax", id: "main") {
             MainWindow()
                 .environment(appDelegate.controller)
+                .onAppear {
+                    let controller = appDelegate.controller
+                    appDelegate.openWindow = { settings in
+                        if settings { controller.sidebarSelection = .settings }
+                        openWindow(id: "main")
+                        NSApp.activate()
+                    }
+                }
         }
         .defaultSize(width: MainWindowChrome.initialSize.width, height: MainWindowChrome.initialSize.height)
         .commands {
@@ -34,6 +42,13 @@ struct WhisperMaxApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
             CommandMenu("View") {
+                Button("Search History") {
+                    openWindow(id: "main")
+                    appDelegate.controller.isSearchingHistory = true
+                    NSApp.activate()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(!appDelegate.controller.hasCompletedOnboarding)
                 Button("History") {
                     appDelegate.controller.sidebarSelection = .home
                     openWindow(id: "main")
@@ -47,10 +62,5 @@ struct WhisperMaxApp: App {
             }
         }
 
-        MenuBarExtra("Fluid Speech Pro Trial", image: "WhisperMaxMenuBarMark") {
-            MenuBarView()
-                .environment(appDelegate.controller)
-        }
-        .menuBarExtraStyle(.menu)
     }
 }

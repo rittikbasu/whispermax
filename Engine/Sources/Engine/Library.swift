@@ -1,6 +1,6 @@
 import Foundation
 
-public enum InsertionOutcome: String, Codable, Equatable {
+public enum InsertionOutcome: String, Codable, Equatable, Sendable {
     case pasted, notLanded
 
     public init(from decoder: Decoder) throws {
@@ -16,7 +16,7 @@ public enum InsertionOutcome: String, Codable, Equatable {
     }
 }
 
-public struct TranscriptEntry: Identifiable, Codable, Hashable {
+public struct TranscriptEntry: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let text: String
     public let createdAt: Date
@@ -64,6 +64,28 @@ public struct DailyTotal: Codable, Equatable {
     }
 }
 
+public enum HistoryRetention: String, CaseIterable {
+    case forever, threeMonths, oneMonth, never
+
+    public var title: String {
+        switch self {
+        case .forever: "Forever"
+        case .threeMonths: "3 months"
+        case .oneMonth: "1 month"
+        case .never: "Never"
+        }
+    }
+
+    fileprivate func cutoff(from now: Date) -> Date? {
+        switch self {
+        case .forever: nil
+        case .threeMonths: Calendar.current.date(byAdding: .month, value: -3, to: now)
+        case .oneMonth: Calendar.current.date(byAdding: .month, value: -1, to: now)
+        case .never: .distantFuture
+        }
+    }
+}
+
 public final class Library {
     private let directory: URL
     private let encoder = JSONEncoder()
@@ -89,7 +111,19 @@ public final class Library {
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
+    public func load(retention: HistoryRetention = .forever, now: Date = Date()) -> [TranscriptEntry] {
+        var entries = readEntries()
+        prune(&entries, retention: retention, now: now)
+        return entries
+    }
+
+#if DEBUG
     public func load(limit: Int) -> [TranscriptEntry] {
+        Array(readEntries().prefix(limit))
+    }
+#endif
+
+    private func readEntries() -> [TranscriptEntry] {
         let legacyURL = directory.appendingPathComponent("history.json")
         if !fileManager.fileExists(atPath: historyURL.path),
            let data = try? Data(contentsOf: legacyURL),
@@ -109,31 +143,52 @@ public final class Library {
                         try? data.write(to: totalsURL, options: .atomic)
                     }
                 }
-                try? fileManager.moveItem(at: legacyURL, to: directory.appendingPathComponent("history-migrated.json"))
+                try? fileManager.removeItem(at: legacyURL)
             }
         }
 
         guard let data = try? Data(contentsOf: historyURL) else { return [] }
-        let entries = data.split(separator: 0x0A).reversed().compactMap {
+        return data.split(separator: 0x0A).reversed().compactMap {
             try? decoder.decode(TranscriptEntry.self, from: $0)
         }
-        guard entries.count > limit else { return entries }
-        let retained = Array(entries.prefix(limit))
-        replace(with: retained)
-        return retained
     }
 
-    public func append(_ entry: TranscriptEntry) {
-        guard var line = try? encoder.encode(entry) else { return }
-        line.append(0x0A)
-        if !fileManager.fileExists(atPath: historyURL.path) {
-            try? line.write(to: historyURL, options: .atomic)
-        } else if let file = try? FileHandle(forWritingTo: historyURL) {
-            defer { try? file.close() }
-            if (try? file.seekToEnd()) != nil {
-                try? file.write(contentsOf: line)
+    public func prune(_ entries: inout [TranscriptEntry], retention: HistoryRetention, now: Date = Date()) {
+        guard let cutoff = retention.cutoff(from: now) else { return }
+        try? fileManager.removeItem(at: directory.appendingPathComponent("history-migrated.json"))
+        if retention == .never {
+            if !entries.isEmpty { entries.removeAll() }
+            try? fileManager.removeItem(at: historyURL)
+            try? fileManager.removeItem(at: directory.appendingPathComponent("history.json"))
+            try? fileManager.removeItem(at: recordingsDirectory)
+        } else if let oldest = entries.last, oldest.createdAt < cutoff {
+            var low = 0
+            var high = entries.count
+            while low < high {
+                let middle = (low + high) / 2
+                if entries[middle].createdAt >= cutoff { low = middle + 1 }
+                else { high = middle }
             }
+            entries.removeSubrange(low...)
+            replace(with: entries)
         }
+    }
+
+    public func clearHistory() {
+        replace(with: [])
+        try? fileManager.removeItem(at: directory.appendingPathComponent("history.json"))
+        try? fileManager.removeItem(at: directory.appendingPathComponent("history-migrated.json"))
+    }
+
+    public func append(
+        _ entry: TranscriptEntry, to entries: inout [TranscriptEntry],
+        retention: HistoryRetention = .forever, now: Date = Date()
+    ) {
+        if retention != .never, entry.createdAt >= (retention.cutoff(from: now) ?? .distantPast) {
+            entries.insert(entry, at: 0)
+            appendLine(entry)
+        }
+        prune(&entries, retention: retention, now: now)
 
         let day = dayFormatter.string(from: entry.createdAt)
         var totals = totals()
@@ -144,6 +199,19 @@ public final class Library {
         totals[day] = total
         if let data = try? encoder.encode(totals) {
             try? data.write(to: totalsURL, options: .atomic)
+        }
+    }
+
+    private func appendLine(_ entry: TranscriptEntry) {
+        guard var line = try? encoder.encode(entry) else { return }
+        line.append(0x0A)
+        if !fileManager.fileExists(atPath: historyURL.path) {
+            try? line.write(to: historyURL, options: .atomic)
+        } else if let file = try? FileHandle(forWritingTo: historyURL) {
+            defer { try? file.close() }
+            if (try? file.seekToEnd()) != nil {
+                try? file.write(contentsOf: line)
+            }
         }
     }
 
@@ -163,7 +231,8 @@ public final class Library {
         return (try? decoder.decode([String: DailyTotal].self, from: data)) ?? [:]
     }
 
-    public func keepRecording(_ samples: [Float], id: UUID) {
+    public func keepRecording(_ samples: [Float], id: UUID, retention: HistoryRetention = .forever) {
+        guard retention != .never else { return }
         let dataSize = UInt32(samples.count * 2)
         var wav = Data("RIFF".utf8)
         withUnsafeBytes(of: (36 + dataSize).littleEndian) { wav.append(contentsOf: $0) }

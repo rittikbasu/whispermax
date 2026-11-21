@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import CoreAudio
 import SwiftUI
 
 @MainActor
@@ -24,6 +25,8 @@ enum RenderMode {
         var dictionary = false
         var openDictionary = false
         var history = HistoryScene()
+        var bluetooth = false
+        var search: String?
     }
 
     static func run(in directory: URL) {
@@ -47,7 +50,10 @@ enum RenderMode {
             .init(name: "dictionary-empty", page: .dictionary, days: 0, entryCount: 0),
             .init(name: "dictionary-full", page: .dictionary, dictionary: true),
             .init(name: "dictionary-open", page: .dictionary, dictionary: true, openDictionary: true),
-            .init(name: "settings", page: .settings)
+            .init(name: "settings", page: .settings),
+            .init(name: "settings-bluetooth", page: .settings, bluetooth: true),
+            .init(name: "search-results", search: "pipeline"),
+            .init(name: "search-empty", search: "not in any transcript")
         ]
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -56,6 +62,7 @@ enum RenderMode {
                     try render(scene, now: now, in: directory)
                 }
             }
+            checkMenu(in: directory)
         } catch {
             FileHandle.standardError.write(Data("Render failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
@@ -69,8 +76,25 @@ enum RenderMode {
         controller.accessibilityGranted = true
         controller.dailyTotals = totals(scene.days, now: now)
         controller.sidebarSelection = scene.page
+        controller.isSearchingHistory = scene.search != nil
+        controller.phase = .ready
+        if scene.page == .settings {
+            controller.inputDevices = [
+                AudioInputDevice(audioObjectID: 1, uid: "built-in", name: "MacBook Pro Microphone",
+                                 transportType: kAudioDeviceTransportTypeBuiltIn)
+            ]
+            controller.defaultInputDeviceID = 1
+            if scene.bluetooth {
+                controller.inputDevices.append(
+                    AudioInputDevice(audioObjectID: 2, uid: "bluetooth", name: "AirPods Pro",
+                                     transportType: kAudioDeviceTransportTypeBluetooth)
+                )
+                controller.defaultInputDeviceID = 2
+            }
+        }
         controller.history = entries(for: scene, now: now)
         if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
+        let matches = scene.search.map { SearchResults.find($0, in: controller.history) }
         let start = ContinuousClock.now
         let size = MainWindowChrome.initialSize
         let window = NSWindow(
@@ -84,7 +108,8 @@ enum RenderMode {
         window.setFrame(NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: size), display: false)
         let hosting = NSHostingView(rootView: MainWindow(
             fixedDate: now, scene: scene.history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
-            connectsWindow: false
+            chrome: chrome, renderLogin: true, initialMatches: matches ?? [],
+            query: scene.search ?? "", resultCount: matches?.count
         ).environment(controller).environment(\.locale, Locale(identifier: "en_US")))
         hosting.sizingOptions = []
         window.contentView = hosting
@@ -105,7 +130,87 @@ enum RenderMode {
         }
         let png = bitmap.representation(using: .png, properties: [:])!
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
+        if scene.entryCount == 50_000, CommandLine.arguments.contains("--whispermax-search-timing") {
+            measureSearch(controller, chrome: chrome, frame: frame, bitmap: bitmap)
+        }
         window.close()
+    }
+
+    private static func measureSearch(
+        _ controller: AppController, chrome: MainWindowChrome, frame: NSView, bitmap: NSBitmapImageRep
+    ) {
+        let historyScroll = scrollView(in: frame)!
+        historyScroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
+        historyScroll.reflectScrolledClipView(historyScroll.contentView)
+        frame.layoutSubtreeIfNeeded()
+        let scrollBeforeSearch = historyScroll.contentView.bounds.origin
+        precondition(scrollBeforeSearch.y > 0)
+        controller.isSearchingHistory = true
+        runLoop(until: { chrome.searchField.window != nil })
+        frame.layoutSubtreeIfNeeded()
+        for query in ["p", "pi", "pip", "pipe", "pipel", "pipeli", "pipelin", "pipeline", "pipelinex"] {
+            let start = ContinuousClock.now
+            chrome.searchField.stringValue = query
+            chrome.submitSearchTerm()
+            runLoop(until: { !chrome.searchCount.stringValue.isEmpty })
+            frame.layoutSubtreeIfNeeded()
+            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+            let elapsed = (ContinuousClock.now - start).components
+            let milliseconds = Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15
+            print(String(format: "Search '%@': %.1f ms from input to draw (%@)", query, milliseconds,
+                         chrome.searchCount.stringValue))
+        }
+        let escaped = chrome.control(chrome.searchField, textView: NSTextView(),
+                                     doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        precondition(escaped)
+        runLoop(until: { chrome.searchField.window == nil })
+        frame.layoutSubtreeIfNeeded()
+        precondition(historyScroll.contentView.bounds.origin == scrollBeforeSearch)
+        print("Search: Escape restored the tabs and the previous History scroll position")
+    }
+
+    private static func scrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+    }
+
+    private static func runLoop(until done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(2)
+        while !done(), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.001))
+        }
+        precondition(done(), "Expected render did not arrive")
+    }
+
+    private static func checkMenu(in directory: URL) {
+        let controller = AppController(libraryDirectory: directory, isRender: true)
+        controller.hasCompletedOnboarding = true
+        controller.accessibilityGranted = true
+        controller.microphoneGranted = true
+        controller.phase = .ready
+        let bar = MenuBar(controller: controller)
+        let menu = bar.menu
+        func titles() -> [String] { menu.items.filter { !$0.isSeparatorItem }.map(\.title) }
+        let normal = ["Start Dictating", "Paste Last Transcript", "Microphone", "Open whispermax", "Settings…", "Quit"]
+        bar.menuNeedsUpdate(menu)
+        precondition(titles() == normal)
+        precondition(menu.items[0].badge?.stringValue == "⌥ ⌥")
+        precondition(menu.items[1].keyEquivalent == "v" && menu.items[1].keyEquivalentModifierMask == [.control, .command])
+        precondition(menu.item(withTitle: "Settings…")?.keyEquivalent == ",")
+        precondition(menu.item(withTitle: "Quit")?.keyEquivalent == "q")
+        precondition(menu.item(withTitle: "Microphone")?.submenu?.items.first?.state == .on)
+        controller.phase = .recording
+        controller.shortcutModifier = .command
+        bar.menuNeedsUpdate(menu)
+        precondition(menu.items[0].title == "Stop Dictating" && menu.items[0].badge?.stringValue == "⌘")
+        controller.accessibilityGranted = false
+        bar.menuNeedsUpdate(menu)
+        precondition(titles().dropLast().last == "Accessibility Is Off…")
+        controller.accessibilityGranted = true
+        controller.microphoneGranted = false
+        bar.menuNeedsUpdate(menu)
+        precondition(titles().dropLast().last == "Microphone Is Off…")
+        print("Native menu: item order, shortcut labels and equivalents, checked Automatic, and both permission items passed")
     }
 
     private static func totals(_ days: Int, now: Date) -> [String: DailyTotal] {
@@ -149,6 +254,16 @@ enum RenderMode {
         ]
         let apps = [("Notes", "com.apple.Notes"), ("Cursor", "com.todesktop.230313mzl4w4u92"),
                     ("Cursor", "com.todesktop.230313mzl4w4u92"), ("Messages", "com.apple.MobileSMS")]
+        if scene.search != nil {
+            let earlier = calendar.date(byAdding: .day, value: -3, to: today)!
+            let dates = [calendar.date(bySettingHour: 9, minute: 12, second: 0, of: today)!,
+                         calendar.date(bySettingHour: 16, minute: 3, second: 0, of: earlier)!]
+            return dates.enumerated().map { index, date in
+                TranscriptEntry(id: id(index + 1), text: texts[index + 1], createdAt: date,
+                                duration: 12.7, outcome: .pasted, insertionTargetName: nil,
+                                insertionTargetBundleIdentifier: nil, modelName: "Fluid Speech Pro")
+            }
+        }
         return (0..<scene.entryCount).map { index in
             let early = scene.days <= 4
             let app = early ? apps[3] : apps[index % apps.count]

@@ -119,7 +119,6 @@ final class AppController {
     @ObservationIgnored private var learnedNoticeTask: Task<Void, Never>?
     private let inputDeviceService = AudioInputDeviceService()
     private let inputPreferenceStore = AudioInputPreferenceStore()
-    private let updateController: AppUpdateController
     let permissionsManager = PermissionsManager()
     private let insertionService = TextInsertionService()
 
@@ -128,10 +127,7 @@ final class AppController {
     private var dictationTask: Task<Void, Never>?
     private var stopSignal: StopSignal?
     private var transcriptionShutdown: (id: UUID, task: Task<Void, Never>)?
-    private var permissionMonitorTask: Task<Void, Never>?
-    private var permissionMonitorBoostUntil: Date?
     private var accessibilityNotificationObserver: NSObjectProtocol?
-    private var menuFeedbackResetTask: Task<Void, Never>?
     private var pendingDeleteResetTask: Task<Void, Never>?
     private var pendingPhaseResetTask: Task<Void, Never>?
     private(set) var transcribingAnimationStartTime: TimeInterval?
@@ -295,9 +291,11 @@ final class AppController {
 
     var sidebarSelection: SidebarSelection = .home {
         didSet {
+            isSearchingHistory = false
             if sidebarSelection != .settings { previousPage = sidebarSelection }
         }
     }
+    var isSearchingHistory = false
     private(set) var previousPage: SidebarSelection = .home
     var waveformLevels: [CGFloat] = Array(
         repeating: WaveformHistory.idleFloor,
@@ -305,7 +303,8 @@ final class AppController {
     )
     var recordingDuration: TimeInterval = 0
     var lastTranscript: String = ""
-    var history: [TranscriptEntry] = []
+    var history: [TranscriptEntry] = [] { didSet { historyRevision += 1 } }
+    private(set) var historyRevision = 0
     var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
     private(set) var learnedNotice: CorrectionLearning.Learned? {
@@ -316,48 +315,39 @@ final class AppController {
     var modelPreparationError: String?
     var modelDisplayName: String = "Fluid Speech Pro"
     var modelPath: String = ""
-    var historyRetentionLimit: HistoryRetentionLimit = .defaultLimit
-    var hotkeyRegistrationFailure: String?
-    /// Double-tap Option needs Accessibility (global key monitoring); otherwise the Carbon hotkey is the shortcut.
+    private(set) var historyRetention: HistoryRetention = .forever
+    var shortcutModifier: ShortcutModifier = .option {
+        didSet { if !isRender { UserDefaults.standard.set(shortcutModifier.rawValue, forKey: "ShortcutModifier") } }
+    }
+    var isRecordingShortcut = false
+    private var hotkeyRegistrationFailure = false
     var usesOptionTapShortcut: Bool { accessibilityGranted }
-    /// The key that stops dictation, shown next to "Stop" in the recorder panel.
     var hotkeyDisplay: String {
-        if usesOptionTapShortcut {
-            return GlobalHotkeyMonitor.OptionTapBehavior.stopsOnSingleTap ? "⌥" : "⌥⌥"
-        }
-        return hotkeyRegistrationFailure == nil ? "⌃⌥⇧ Space" : "Menu Bar"
+        accessibilityGranted ? shortcutModifier.symbol : hotkeyRegistrationFailure ? "Menu Bar" : "⌃⌥⇧ Space"
     }
     var accessibilityGranted = false
     var microphoneGranted = false
     var microphonePermissionState: MicrophonePermissionState = .notDetermined
     var defaultInputDeviceID: AudioObjectID = kAudioObjectUnknown
     var inputPreference: AudioInputPreference = .systemDefault
-    var menuFeedbackMessage: String?
     var pendingTranscriptDeletion: PendingTranscriptDeletion?
-    var canCheckForUpdates = false
-    var availableUpdate: AvailableAppUpdate?
     var insertionTargetName: String?
     var insertionTargetIcon: NSImage?
 
     func setGlobalHotkeyRegistrationFailure(status: Int32?) {
-        hotkeyRegistrationFailure = status.map {
-            "Global shortcut unavailable (system error \($0)). Start recording from the menu bar."
-        }
+        hotkeyRegistrationFailure = status != nil
     }
 
     init(
-        updateController: AppUpdateController = AppUpdateController(),
         libraryDirectory: URL = ModelLocator.appSupportDirectory,
         isRender: Bool = false
     ) {
-        self.updateController = updateController
         self.libraryDirectory = libraryDirectory
         self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
         self.isRender = isRender
         guard !isRender else { return }
         configureInputDeviceObservation()
         configurePermissionObservation()
-        configureUpdateObservation()
     }
 
     var formattedDuration: String {
@@ -367,12 +357,8 @@ final class AppController {
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
-    var defaultInputDeviceName: String {
-        inputDevices.first(where: { $0.audioObjectID == defaultInputDeviceID })?.name ?? "No Input Device"
-    }
-
-    var canCopyLastTranscript: Bool {
-        transcriptToCopy != nil
+    var canPasteLastTranscript: Bool {
+        phase != .starting && phase != .cancellingStart && phase != .recording && phase != .transcribing && !history.isEmpty
     }
 
     var prefersSystemDefaultInput: Bool {
@@ -389,92 +375,9 @@ final class AppController {
         return nil
     }
 
-    var unavailablePinnedInput: PinnedAudioInputPreference? {
-        guard let preferredPinnedInput else {
-            return nil
-        }
-
-        return preferredPinnedInput.resolvedDevice(in: inputDevices) == nil ? preferredPinnedInput : nil
-    }
-
-    var activeInputDisplayName: String {
-        defaultInputDeviceName
-    }
-
-    var preferredInputDisplayName: String {
-        switch inputPreference {
-        case .systemDefault:
-            return "System Default"
-        case .pinned(let pinnedPreference):
-            return "Pinned — \(pinnedPreference.name)"
-        }
-    }
-
-    var inputMenuLabel: String {
-        switch inputPreference {
-        case .systemDefault:
-            return "System Default"
-        case .pinned(let pinnedPreference):
-            return unavailablePinnedInput == nil
-                ? pinnedPreference.name
-                : "\(pinnedPreference.name) Unavailable"
-        }
-    }
-
-    var appVersionDisplay: String {
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-        let buildVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
-        return "\(shortVersion) (\(buildVersion))"
-    }
-
-    var updatePrimaryDescription: String {
-        if let availableUpdate {
-            return "Update \(availableUpdate.version) available"
-        }
-
-        return "Current version \(appVersionDisplay)"
-    }
-
-    var updateSecondaryDescription: String {
-        if availableUpdate != nil {
-            return "Current version \(appVersionDisplay) · checks automatically"
-        }
-
-        return "Checks for updates automatically"
-    }
-
-    var updateActionTitle: String {
-        guard let availableUpdate else {
-            return "Check for Updates…"
-        }
-
-        return availableUpdate.isSimulated ? "View Update" : "Install Update…"
-    }
-
-    var menuPrimaryActionTitle: String {
-        switch phase {
-        case .loadingModel:
-            return "Loading Model…"
-        case .starting:
-            return "Cancel Start"
-        case .cancellingStart:
-            return "Cancelling…"
-        case .ready, .inserted, .error:
-            return "Start Recording"
-        case .recording:
-            return "Stop Recording"
-        case .transcribing:
-            return "Transcribing…"
-        }
-    }
-
-    var isMenuPrimaryActionEnabled: Bool {
-        switch phase {
-        case .loadingModel, .cancellingStart, .transcribing:
-            return false
-        default:
-            return true
-        }
+    var defaultInputIsBluetooth: Bool {
+        let transport = inputDevices.first { $0.audioObjectID == defaultInputDeviceID }?.transportType
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
     }
 
     func launch() {
@@ -487,15 +390,21 @@ final class AppController {
 
         loadOnboardingState()
         inputPreference = inputPreferenceStore.load()
-        loadHistory()
+        let defaults = UserDefaults.standard
+        shortcutModifier = defaults.string(forKey: "ShortcutModifier").flatMap(ShortcutModifier.init(rawValue:)) ?? .option
+        historyRetention = defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:)) ?? .forever
+        if defaults.object(forKey: "HistoryRetentionLimit") != nil {
+            defaults.set(historyRetention.rawValue, forKey: "HistoryRetention")
+            defaults.removeObject(forKey: "HistoryRetentionLimit")
+        }
+        history = library.load(retention: historyRetention)
+        dailyTotals = library.totals()
         wordDictionary = wordDictionaryStore.load()
         let previousLearning = correctionLearning
         correctionLearning.discardExpired(at: .now)
         if correctionLearning != previousLearning { wordDictionaryStore.saveLearning(correctionLearning) }
         refreshInputDevices()
         refreshPermissions()
-        startPermissionMonitoring()
-        syncUpdateState()
         statusText = idleStatusText
 
         guard hasCompletedOnboarding else { return }
@@ -506,12 +415,10 @@ final class AppController {
 
     func refreshPermissions() {
         guard !isRender else { return }
-        boostPermissionMonitoring(for: 2.5)
         syncPermissionState()
     }
 
     func promptForAccessibility() {
-        boostPermissionMonitoring(for: 10)
         permissionsManager.promptForAccessibility()
         refreshPermissions()
     }
@@ -541,7 +448,6 @@ final class AppController {
 
         inputPreference = .systemDefault
         inputPreferenceStore.save(inputPreference)
-        setMenuFeedback("Using System Default")
     }
 
     func pinInputDevice(_ device: AudioInputDevice) {
@@ -553,7 +459,6 @@ final class AppController {
 
         inputPreference = .pinned(pinnedPreference)
         inputPreferenceStore.save(inputPreference)
-        setMenuFeedback("Pinned \(device.name)")
     }
 
     func isPreferredInput(_ device: AudioInputDevice) -> Bool {
@@ -565,7 +470,6 @@ final class AppController {
     }
 
     func openAccessibilitySettings() {
-        boostPermissionMonitoring(for: 10)
         permissionsManager.openAccessibilitySettings()
         refreshPermissions()
     }
@@ -575,8 +479,6 @@ final class AppController {
     }
 
     func beginMicrophonePermissionFlow() {
-        boostPermissionMonitoring(for: 10)
-
         Task {
             switch permissionsManager.microphonePermissionState {
             case .authorized:
@@ -589,28 +491,6 @@ final class AppController {
 
             refreshPermissions()
         }
-    }
-
-    func checkForUpdates() {
-        updateController.checkForUpdates()
-    }
-
-    func openAvailableUpdate() {
-        guard let availableUpdate else {
-            updateController.checkForUpdates()
-            return
-        }
-
-        if availableUpdate.isSimulated, let releaseNotesURL = availableUpdate.releaseNotesURL {
-            NSWorkspace.shared.open(releaseNotesURL)
-        } else {
-            updateController.checkForUpdates()
-        }
-    }
-
-    func refreshUpdateState() {
-        updateController.refreshState()
-        syncUpdateState()
     }
 
     func toggleRecording() async {
@@ -706,7 +586,7 @@ final class AppController {
                 }
             },
             save: { samples, _, text, insertion in
-                self.lastTranscript = text
+                if self.historyRetention != .never { self.lastTranscript = text }
                 if let insertion {
                     let entry = TranscriptEntry(
                         id: id,
@@ -718,14 +598,12 @@ final class AppController {
                         insertionTargetBundleIdentifier: insertion.bundleID,
                         modelName: self.modelDisplayName
                     )
-                    self.library.append(entry)
+                    self.library.append(entry, to: &self.history, retention: self.historyRetention)
                     self.dailyTotals = self.library.totals()
-                    self.history.insert(entry, at: 0)
-                    if self.history.count > self.historyRetentionLimit.rawValue {
-                        self.history.removeLast()
-                    }
+                } else {
+                    self.library.prune(&self.history, retention: self.historyRetention)
                 }
-                self.library.keepRecording(samples, id: id)
+                self.library.keepRecording(samples, id: id, retention: self.historyRetention)
             }
         )
     }
@@ -821,25 +699,20 @@ final class AppController {
     }
 
     func clearHistory() {
+        discardPendingDeletion()
+        lastTranscript = ""
         history.removeAll()
-        library.replace(with: history)
+        library.clearHistory()
     }
 
-    func setHistoryRetentionLimit(_ limit: HistoryRetentionLimit) {
-        guard historyRetentionLimit != limit else {
-            return
+    func setHistoryRetention(_ retention: HistoryRetention) {
+        historyRetention = retention
+        UserDefaults.standard.set(retention.rawValue, forKey: "HistoryRetention")
+        if retention == .never {
+            discardPendingDeletion()
+            lastTranscript = ""
         }
-
-        historyRetentionLimit = limit
-        HistoryRetentionLimit.saveRetentionLimit(limit)
-        history = Array(history.prefix(limit.rawValue))
-        library.replace(with: history)
-    }
-
-    private func loadHistory() {
-        historyRetentionLimit = HistoryRetentionLimit.loadRetentionLimit()
-        history = library.load(limit: historyRetentionLimit.rawValue)
-        dailyTotals = library.totals()
+        library.prune(&history, retention: retention)
     }
 
     func canAddWordDictionaryEntry(_ rawText: String) -> Bool {
@@ -948,13 +821,10 @@ final class AppController {
             return
         }
 
-        pendingDeleteResetTask?.cancel()
-        pendingDeleteResetTask = nil
-        self.pendingTranscriptDeletion = nil
-
+        discardPendingDeletion()
         history.append(contentsOf: pendingTranscriptDeletion.entries)
         history.sort { $0.createdAt > $1.createdAt }
-        history = Array(history.prefix(historyRetentionLimit.rawValue))
+        library.prune(&history, retention: historyRetention)
         library.replace(with: history)
     }
 
@@ -963,27 +833,11 @@ final class AppController {
         NSPasteboard.general.setString(entry.text, forType: .string)
     }
 
-    func copyLastTranscript() {
-        guard let transcriptToCopy else {
-            return
-        }
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(transcriptToCopy, forType: .string)
-        setMenuFeedback("Copied last transcript")
-    }
-
     /// Pastes the last transcript into the focused app again (Control + Command + V).
     func pasteLastTranscript() {
-        switch phase {
-        case .starting, .cancellingStart, .recording, .transcribing:
-            return
-        default:
-            break
-        }
-        guard let transcriptToCopy else { return }
+        guard canPasteLastTranscript, let transcript = history.first?.text else { return }
         Task { @MainActor in
-            _ = try? await insertionService.insert(transcriptToCopy, dictionary: wordDictionary)
+            _ = try? await insertionService.insert(transcript, dictionary: wordDictionary)
         }
     }
 
@@ -1021,43 +875,10 @@ final class AppController {
         }
     }
 
-    private func configureUpdateObservation() {
-        updateController.onStateChange = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.syncUpdateState()
-            }
-        }
-    }
-
-    private func startPermissionMonitoring() {
-        guard permissionMonitorTask == nil else {
-            return
-        }
-
-        permissionMonitorTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                self.syncPermissionState()
-
-                let isBoostActive = (self.permissionMonitorBoostUntil ?? .distantPast) > Date()
-                let intervalMilliseconds: UInt64 = (isBoostActive || !self.microphoneGranted) ? 350 : 1500
-                try? await Task.sleep(for: .milliseconds(intervalMilliseconds))
-            }
-        }
-    }
-
-    private func boostPermissionMonitoring(for duration: TimeInterval) {
-        let nextDeadline = Date().addingTimeInterval(duration)
-        if let existingDeadline = permissionMonitorBoostUntil, existingDeadline > nextDeadline {
-            return
-        }
-
-        permissionMonitorBoostUntil = nextDeadline
-    }
-
-    private func syncUpdateState() {
-        canCheckForUpdates = updateController.canCheckForUpdates
-        availableUpdate = updateController.availableUpdate
+    private func discardPendingDeletion() {
+        pendingDeleteResetTask?.cancel()
+        pendingDeleteResetTask = nil
+        pendingTranscriptDeletion = nil
     }
 
     private func schedulePendingDeletionDismissal() {
@@ -1085,16 +906,11 @@ final class AppController {
     private func prepareInputDeviceForRecording() -> AudioObjectID? {
         refreshInputDevices()
 
-        if let preferredPinnedInput {
-            if let pinnedDevice = preferredPinnedInput.resolvedDevice(in: inputDevices) {
-                return pinnedDevice.audioObjectID
-            }
-            setMenuFeedback("\(preferredPinnedInput.name) unavailable. Using System Default")
+        if let pinnedDevice = preferredPinnedInput?.resolvedDevice(in: inputDevices) {
+            return pinnedDevice.audioObjectID
         }
 
-        let defaultTransport = inputDevices.first { $0.audioObjectID == defaultInputDeviceID }?.transportType
-        if defaultTransport == kAudioDeviceTransportTypeBluetooth
-            || defaultTransport == kAudioDeviceTransportTypeBluetoothLE {
+        if defaultInputIsBluetooth {
             return inputDevices.first { $0.transportType == kAudioDeviceTransportTypeBuiltIn }?.audioObjectID
         }
         return nil
@@ -1376,24 +1192,6 @@ final class AppController {
         statusText = idleStatusText
     }
 
-    private func setMenuFeedback(_ message: String) {
-        menuFeedbackResetTask?.cancel()
-        menuFeedbackMessage = message
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-
-        menuFeedbackResetTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.2))
-            guard !Task.isCancelled else {
-                return
-            }
-
-            await MainActor.run {
-                guard let self else { return }
-                self.menuFeedbackMessage = nil
-            }
-        }
-    }
-
     private var hasUsableModelAvailable: Bool {
         ModelLocator.hasInstalledFluidSpeechProModel
     }
@@ -1426,14 +1224,5 @@ final class AppController {
         let migratedPreference = PinnedAudioInputPreference(device: resolvedDevice)
         inputPreference = .pinned(migratedPreference)
         inputPreferenceStore.save(inputPreference)
-    }
-
-    private var transcriptToCopy: String? {
-        let trimmedLastTranscript = lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedLastTranscript.isEmpty {
-            return trimmedLastTranscript
-        }
-
-        return history.first?.text
     }
 }

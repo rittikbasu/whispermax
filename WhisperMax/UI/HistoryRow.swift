@@ -204,6 +204,7 @@ private struct TranscriptText: NSViewRepresentable {
             ])
             if let selection { content.addAttribute(.backgroundColor, value: NSColor(WindowStyle.levels[1]), range: selection) }
             view.textStorage?.setAttributedString(content)
+            view.measurement = nil
             view.highlight = selection
             if selection == nil { view.setSelectedRange(NSRange(location: 0, length: 0)) }
         }
@@ -222,10 +223,14 @@ private final class SelectableTranscript: NSTextView {
     var actions: (() -> [TranscriptMenuAction])?
     var onOverflow: ((Bool) -> Void)?
     var highlight: NSRange?
-    var expanded = false
+    var expanded = false {
+        didSet { if expanded != oldValue { measurement = nil } }
+    }
+    var measurement: (width: CGFloat, height: CGFloat)?
     private var overflow = false
 
     func height(at width: CGFloat) -> CGFloat {
+        if let measurement, measurement.width == width { return measurement.height }
         let container = textContainer!
         container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
         container.maximumNumberOfLines = expanded ? 0 : 8
@@ -242,7 +247,9 @@ private final class SelectableTranscript: NSTextView {
                 onOverflow?(overflow)
             }
         }
-        return ceil(layout.usedRect(for: container).height)
+        let height = ceil(layout.usedRect(for: container).height)
+        measurement = (width, height)
+        return height
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -286,15 +293,16 @@ private final class TranscriptMenuItem: NSMenuItem {
 @MainActor
 private enum HistoryAppIcons {
     private static let cache = NSCache<NSString, NSImage>()
+    private static let unavailable = NSImage(size: .zero)
 
     static func icon(_ bundleID: String?) -> NSImage? {
         guard let bundleID else { return nil }
         let key = bundleID as NSString
-        if let icon = cache.object(forKey: key) { return icon }
-        guard let url = bundleID == Bundle.main.bundleIdentifier ? Bundle.main.bundleURL
-            : NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        cache.setObject(icon, forKey: key)
+        if let icon = cache.object(forKey: key) { return icon === unavailable ? nil : icon }
+        let url = bundleID == Bundle.main.bundleIdentifier ? Bundle.main.bundleURL
+            : NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        let icon = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
+        cache.setObject(icon ?? unavailable, forKey: key)
         return icon
     }
 }

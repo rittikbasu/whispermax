@@ -13,10 +13,11 @@ func loadsAppendedHistoryNewestFirstAcrossInstances() {
                         insertionTargetBundleIdentifier: "com.apple.Notes", modelName: "Model")
     }
 
-    entries.forEach(library.append)
+    var history: [TranscriptEntry] = []
+    for entry in entries { library.append(entry, to: &history) }
 
-    #expect(library.load(limit: 10) == Array(entries.reversed()))
-    #expect(Library(directory: directory).load(limit: 10) == Array(entries.reversed()))
+    #expect(library.load() == Array(entries.reversed()))
+    #expect(Library(directory: directory).load() == Array(entries.reversed()))
 }
 
 @Test
@@ -36,13 +37,12 @@ func migratesLegacyHistoryAndSeedsTotalsOnce() throws {
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     try encoder.encode(entries).write(to: legacyURL)
 
-    #expect(library.load(limit: 10) == entries)
+    #expect(library.load() == entries)
     #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
-    #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent("history-migrated.json").path))
     #expect(library.totals()["2026-03-10"]?.words == 4)
     #expect(library.totals()["2026-03-10"]?.seconds == 3)
     #expect(library.totals()["2026-03-10"]?.dictations == 2)
-    #expect(library.load(limit: 10) == entries)
+    #expect(library.load() == entries)
     #expect(library.totals()["2026-03-10"]?.dictations == 2)
 }
 
@@ -76,27 +76,67 @@ func skipsGarbageHistoryLines() throws {
                                 duration: 1, outcome: .pasted, insertionTargetName: nil,
                                 insertionTargetBundleIdentifier: nil, modelName: "Model")
     try Data([0xFF, 0x0A]).write(to: historyURL)
-    library.append(entry)
-    library.append(entry)
+    var history: [TranscriptEntry] = []
+    library.append(entry, to: &history)
+    library.append(entry, to: &history)
 
-    #expect(library.load(limit: 2) == [entry, entry])
+    #expect(library.load() == [entry, entry])
 }
 
 @Test
-func prunesHistoryFileToLimitOnLoad() throws {
+func prunesByCalendarMonthsWhenLoadingAndSaving() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
     let library = Library(directory: directory)
-    let entries = (1...3).map { index in
-        TranscriptEntry(id: UUID(), text: "Entry \(index)", createdAt: Date(timeIntervalSince1970: Double(index)),
-                        duration: 1, outcome: .pasted, insertionTargetName: nil,
-                        insertionTargetBundleIdentifier: nil, modelName: "Model")
-    }
-    entries.forEach(library.append)
+    let calendar = Calendar.current
+    let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 31, hour: 12)))
+    let monthAgo = try #require(calendar.date(byAdding: .month, value: -1, to: now))
+    let threeMonthsAgo = try #require(calendar.date(byAdding: .month, value: -3, to: now))
+    let entries = [threeMonthsAgo.addingTimeInterval(-1), threeMonthsAgo, monthAgo].map(makeEntry)
+    var history: [TranscriptEntry] = []
+    for entry in entries { library.append(entry, to: &history) }
 
-    #expect(library.load(limit: 2) == [entries[2], entries[1]])
-    let lines = try String(contentsOf: directory.appendingPathComponent("history.jsonl"), encoding: .utf8)
-    #expect(lines.split(separator: "\n").count == 2)
+    let totals = library.totals()
+    history = library.load(retention: .threeMonths, now: now)
+    #expect(history == [entries[2], entries[1]])
+    #expect(Library(directory: directory).load() == history)
+    #expect(library.totals() == totals)
+
+    let newest = makeEntry(now)
+    library.append(newest, to: &history, retention: .oneMonth, now: now.addingTimeInterval(1))
+    #expect(history == [newest])
+    #expect(Library(directory: directory).load() == [newest])
+    #expect(library.totals().values.reduce(0) { $0 + $1.dictations } == 4)
+}
+
+@Test
+func neverRemovesTextAndAudioAndStillCountsDictations() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let library = Library(directory: directory)
+    let entry = makeEntry(Date(timeIntervalSince1970: 100))
+    var history: [TranscriptEntry] = []
+    library.append(entry, to: &history)
+    library.keepRecording([0.5], id: entry.id)
+    let oldArchive = directory.appendingPathComponent("history-migrated.json")
+    try Data(entry.text.utf8).write(to: oldArchive)
+
+    history = library.load(retention: .never)
+    #expect(history.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: library.recordingsDirectory.path))
+    #expect(!FileManager.default.fileExists(atPath: oldArchive.path))
+
+    library.append(entry, to: &history, retention: .never)
+    library.keepRecording([0.5], id: entry.id, retention: .never)
+    #expect(history.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("history.jsonl").path))
+    #expect(!FileManager.default.fileExists(atPath: library.recordingsDirectory.path))
+    #expect(library.totals().values.first == DailyTotal(words: 4, seconds: 3, dictations: 2))
+}
+
+private func makeEntry(_ date: Date) -> TranscriptEntry {
+    TranscriptEntry(id: UUID(), text: "Two words", createdAt: date, duration: 1.5, outcome: .pasted,
+                    insertionTargetName: nil, insertionTargetBundleIdentifier: nil, modelName: "Model")
 }
 
 @Test
@@ -108,10 +148,11 @@ func accumulatesTotalsAcrossLocalDays() throws {
     let first = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 10, hour: 23, minute: 59)))
     let second = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 11, minute: 1)))
 
+    var history: [TranscriptEntry] = []
     for (date, text, duration) in [(first, "one\ttwo", 1.25), (first, "  three\nfour five ", 2.75), (second, "six", 0.5)] {
         library.append(TranscriptEntry(id: UUID(), text: text, createdAt: date, duration: duration,
                                        outcome: .pasted, insertionTargetName: nil,
-                                       insertionTargetBundleIdentifier: nil, modelName: "Model"))
+                                       insertionTargetBundleIdentifier: nil, modelName: "Model"), to: &history)
     }
 
     #expect(Library(directory: directory).totals() == [
@@ -130,13 +171,14 @@ func replacesHistoryWithoutChangingTotals() {
                         duration: 1, outcome: .pasted, insertionTargetName: nil,
                         insertionTargetBundleIdentifier: nil, modelName: "Model")
     }
-    entries.forEach(library.append)
+    var history: [TranscriptEntry] = []
+    for entry in entries { library.append(entry, to: &history) }
     let totals = library.totals()
 
     library.replace(with: [entries[0]])
 
     let reopened = Library(directory: directory)
-    #expect(reopened.load(limit: 10) == [entries[0]])
+    #expect(reopened.load() == [entries[0]])
     #expect(reopened.totals() == totals)
 }
 
