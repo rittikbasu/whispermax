@@ -34,9 +34,18 @@ final class AudioRecorderService: @unchecked Sendable {
     static let targetSampleRate: Double = 16_000
     private let deviceID: AudioObjectID?
     private let onMeter: @MainActor @Sendable (Float, TimeInterval) -> Void
+    private let onDeviceLost: @MainActor @Sendable () -> Void
     private let stateLock = NSLock()
 
     private var unit: AudioUnit?
+    @MainActor private var deviceAliveListener: (device: AudioObjectID, block: AudioObjectPropertyListenerBlock)?
+    private static var deviceAliveAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
     private var inputFormat: AVAudioFormat?
     private var monoFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
@@ -48,8 +57,13 @@ final class AudioRecorderService: @unchecked Sendable {
     private var displayedLevel: Float = 0
     private var recentRMSDB: [Float] = []
 
-    init(deviceID: AudioObjectID?, onMeter: @escaping @MainActor @Sendable (Float, TimeInterval) -> Void) {
+    init(
+        deviceID: AudioObjectID?,
+        onDeviceLost: @escaping @MainActor @Sendable () -> Void,
+        onMeter: @escaping @MainActor @Sendable (Float, TimeInterval) -> Void
+    ) {
         self.deviceID = deviceID
+        self.onDeviceLost = onDeviceLost
         self.onMeter = onMeter
     }
 
@@ -136,6 +150,11 @@ final class AudioRecorderService: @unchecked Sendable {
             UInt32(MemoryLayout<AURenderCallbackStruct>.size)
         ), "set input callback")
         try Self.check(AudioUnitInitialize(unit), "initialize input")
+        var aliveAddress = Self.deviceAliveAddress
+        let aliveListener = makeDeviceAliveListener(for: deviceID)
+        if AudioObjectAddPropertyListenerBlock(deviceID, &aliveAddress, .main, aliveListener) == noErr {
+            deviceAliveListener = (deviceID, aliveListener)
+        }
         try Self.check(AudioOutputUnitStart(unit), "start input")
 
         let clock = ContinuousClock()
@@ -156,6 +175,11 @@ final class AudioRecorderService: @unchecked Sendable {
 
     @MainActor
     func stop() -> [Float] {
+        if let listener = deviceAliveListener {
+            deviceAliveListener = nil
+            var address = Self.deviceAliveAddress
+            AudioObjectRemovePropertyListenerBlock(listener.device, &address, .main, listener.block)
+        }
         if let unit {
             AudioOutputUnitStop(unit)
             AudioUnitUninitialize(unit)
@@ -190,6 +214,22 @@ final class AudioRecorderService: @unchecked Sendable {
     @MainActor
     func cancel() {
         _ = stop()
+    }
+
+    private func makeDeviceAliveListener(for deviceID: AudioObjectID) -> AudioObjectPropertyListenerBlock {
+        { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.deviceAliveListener?.device == deviceID else { return }
+                var address = Self.deviceAliveAddress
+                var alive: UInt32 = 0
+                var size = UInt32(MemoryLayout<UInt32>.size)
+                let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive)
+                if (status == noErr && alive == 0) ||
+                    status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError {
+                    self.onDeviceLost()
+                }
+            }
+        }
     }
 
     private static func check(_ status: OSStatus, _ step: String) throws {

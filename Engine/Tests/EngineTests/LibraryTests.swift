@@ -9,7 +9,7 @@ func loadsAppendedHistoryNewestFirstAcrossInstances() {
     let library = Library(directory: directory)
     let entries = (1...3).map { index in
         TranscriptEntry(id: UUID(), text: "Entry \(index)", createdAt: Date(timeIntervalSince1970: Double(index)),
-                        duration: 1, insertionMethod: .accessibility, insertionTargetName: "Notes",
+                        duration: 1, outcome: .pasted, insertionTargetName: "Notes",
                         insertionTargetBundleIdentifier: "com.apple.Notes", modelName: "Model")
     }
 
@@ -27,7 +27,7 @@ func migratesLegacyHistoryAndSeedsTotalsOnce() throws {
     let day = try #require(Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 3, day: 10, hour: 12)))
     let entries = [2, 1].map { index in
         TranscriptEntry(id: UUID(), text: "Legacy entry", createdAt: day.addingTimeInterval(Double(index)),
-                        duration: 1.5, insertionMethod: .copied, insertionTargetName: nil,
+                        duration: 1.5, outcome: .notLanded, insertionTargetName: nil,
                         insertionTargetBundleIdentifier: nil, modelName: "Model")
     }
     let legacyURL = directory.appendingPathComponent("history.json")
@@ -47,13 +47,33 @@ func migratesLegacyHistoryAndSeedsTotalsOnce() throws {
 }
 
 @Test
+func decodesLegacyInsertionMethods() throws {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let legacy: [(String, InsertionOutcome)] = [
+        ("accessibility", .pasted), ("clipboard", .pasted), ("copied", .notLanded),
+        ("Direct Insert", .pasted), ("Clipboard Fallback", .pasted), ("Copied to Clipboard", .notLanded),
+    ]
+    for (method, expected) in legacy {
+        let json = """
+        {"id":"D6CD027C-1595-4A0E-8A82-E3C2335A3996","text":"Legacy entry","createdAt":"2026-03-10T12:00:00Z",
+         "duration":1.5,"insertionMethod":"\(method)","modelName":"Model"}
+        """
+        let entry = try decoder.decode(TranscriptEntry.self, from: Data(json.utf8))
+        #expect(entry.outcome == expected)
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(entry)) as? [String: Any]
+        #expect(encoded?["insertionMethod"] as? String == expected.rawValue)
+    }
+}
+
+@Test
 func skipsGarbageHistoryLines() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
     let library = Library(directory: directory)
     let historyURL = directory.appendingPathComponent("history.jsonl")
     let entry = TranscriptEntry(id: UUID(), text: "Readable", createdAt: Date(timeIntervalSince1970: 1),
-                                duration: 1, insertionMethod: .clipboard, insertionTargetName: nil,
+                                duration: 1, outcome: .pasted, insertionTargetName: nil,
                                 insertionTargetBundleIdentifier: nil, modelName: "Model")
     try Data([0xFF, 0x0A]).write(to: historyURL)
     library.append(entry)
@@ -69,7 +89,7 @@ func prunesHistoryFileToLimitOnLoad() throws {
     let library = Library(directory: directory)
     let entries = (1...3).map { index in
         TranscriptEntry(id: UUID(), text: "Entry \(index)", createdAt: Date(timeIntervalSince1970: Double(index)),
-                        duration: 1, insertionMethod: .accessibility, insertionTargetName: nil,
+                        duration: 1, outcome: .pasted, insertionTargetName: nil,
                         insertionTargetBundleIdentifier: nil, modelName: "Model")
     }
     entries.forEach(library.append)
@@ -90,7 +110,7 @@ func accumulatesTotalsAcrossLocalDays() throws {
 
     for (date, text, duration) in [(first, "one\ttwo", 1.25), (first, "  three\nfour five ", 2.75), (second, "six", 0.5)] {
         library.append(TranscriptEntry(id: UUID(), text: text, createdAt: date, duration: duration,
-                                       insertionMethod: .accessibility, insertionTargetName: nil,
+                                       outcome: .pasted, insertionTargetName: nil,
                                        insertionTargetBundleIdentifier: nil, modelName: "Model"))
     }
 
@@ -107,7 +127,7 @@ func replacesHistoryWithoutChangingTotals() {
     let library = Library(directory: directory)
     let entries = (1...2).map { index in
         TranscriptEntry(id: UUID(), text: "Entry \(index)", createdAt: Date(timeIntervalSince1970: Double(index)),
-                        duration: 1, insertionMethod: .accessibility, insertionTargetName: nil,
+                        duration: 1, outcome: .pasted, insertionTargetName: nil,
                         insertionTargetBundleIdentifier: nil, modelName: "Model")
     }
     entries.forEach(library.append)

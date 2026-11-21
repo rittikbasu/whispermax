@@ -17,7 +17,7 @@ enum RecordingPhase: Equatable {
     case cancellingStart
     case recording
     case transcribing
-    case inserted(InsertionMethod)
+    case inserted(InsertionOutcome)
     case error(RecorderIssue)
 
     var isInsertedPhase: Bool {
@@ -109,7 +109,7 @@ struct PendingTranscriptDeletion: Equatable {
 @MainActor
 @Observable
 final class AppController {
-    private let library = Library(directory: ModelLocator.appSupportDirectory)
+    private let library: Library
     private let wordDictionaryStore = WordDictionaryStore()
     private let inputDeviceService = AudioInputDeviceService()
     private let inputPreferenceStore = AudioInputPreferenceStore()
@@ -128,15 +128,7 @@ final class AppController {
     private var menuFeedbackResetTask: Task<Void, Never>?
     private var pendingDeleteResetTask: Task<Void, Never>?
     private var pendingPhaseResetTask: Task<Void, Never>?
-    private var pendingInsertionTarget: InsertionTargetContext?
     private(set) var transcribingAnimationStartTime: TimeInterval?
-
-#if DEBUG
-    var debugCapturedInsertionTargetBundleIdentifier: String? {
-        guard phase == .recording else { return nil }
-        return pendingInsertionTarget?.bundleIdentifier
-    }
-#endif
 
     var phase: RecordingPhase = .loadingModel {
         didSet {
@@ -340,8 +332,12 @@ final class AppController {
         }
     }
 
-    init(updateController: AppUpdateController = AppUpdateController()) {
+    init(
+        updateController: AppUpdateController = AppUpdateController(),
+        library: Library = Library(directory: ModelLocator.appSupportDirectory)
+    ) {
         self.updateController = updateController
+        self.library = library
         configureInputDeviceObservation()
         configurePermissionObservation()
         configureUpdateObservation()
@@ -530,13 +526,8 @@ final class AppController {
             return "Listening…"
         case .transcribing:
             return "Transcribing locally…"
-        case .inserted(let method):
-            switch method {
-            case .accessibility, .clipboard:
-                return insertionStatusText(verb: "Pasted", target: pendingInsertionTarget)
-            case .copied:
-                return "Copied to clipboard"
-            }
+        case .inserted:
+            return statusText
         case .error(let issue):
             return issue.statusMessage
         }
@@ -713,43 +704,13 @@ final class AppController {
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                pendingInsertionTarget = nil
                 dictationTask = nil
                 stopSignal = nil
             }
 
-            let dictation = Dictation<InsertionMethod>(
-                record: { try await self.record(until: $0) },
-                transcribe: { try await self.transcribe(samples: $0, using: transcriptionEngine) },
-                polish: { polish($0, dictionary: self.wordDictionary) },
-                insert: { try await self.insertionService.insert($0, target: self.pendingInsertionTarget) },
-                save: { samples, _, text, insertionMethod in
-                    self.lastTranscript = text
-                    let id = UUID()
-                    if let insertionMethod {
-                        let storesInsertionTarget = insertionMethod != .copied
-                        let entry = TranscriptEntry(
-                            id: id,
-                            text: text,
-                            createdAt: Date(),
-                            duration: Double(samples.count) / AudioRecorderService.targetSampleRate,
-                            insertionMethod: insertionMethod,
-                            insertionTargetName: storesInsertionTarget ? self.pendingInsertionTarget?.displayName : nil,
-                            insertionTargetBundleIdentifier: storesInsertionTarget ? self.pendingInsertionTarget?.bundleIdentifier : nil,
-                            modelName: self.modelDisplayName
-                        )
-                        self.library.append(entry)
-                        self.history.insert(entry, at: 0)
-                        if self.history.count > self.historyRetentionLimit.rawValue {
-                            self.history.removeLast()
-                        }
-                    }
-                    self.library.keepRecording(samples, id: id)
-                }
-            )
-
+            let dictation = makeDictation(using: transcriptionEngine)
             do {
-                guard let insertionMethod = try await dictation.run(until: stop) else {
+                guard let insertion = try await dictation.run(until: stop) else {
                     setNoSpeechDetected()
                     return
                 }
@@ -759,15 +720,15 @@ final class AppController {
                     NSLog("WhisperMax ASR stop-to-insert: %@ %.0f ms", modelDisplayName, elapsedMilliseconds)
                 }
 
-                switch insertionMethod {
-                case .accessibility, .clipboard:
-                    statusText = insertionStatusText(verb: "Pasted", target: pendingInsertionTarget)
-                case .copied:
-                    statusText = "Copied to clipboard."
+                insertionTargetName = insertion.appName
+                insertionTargetIcon = insertion.appIcon
+                switch insertion.outcome {
+                case .pasted:
+                    statusText = insertionStatusText(targetName: insertionTargetName)
+                case .notLanded:
+                    statusText = "Didn't land. It's on your clipboard, press ⌘V."
                 }
-                insertionTargetName = insertionMethod == .copied ? nil : pendingInsertionTarget?.displayName
-                insertionTargetIcon = insertionMethod == .copied ? nil : pendingInsertionTarget?.icon
-                phase = .inserted(insertionMethod)
+                phase = .inserted(insertion.outcome)
                 transitionToReady(after: 0.9)
             } catch is CancellationError {
                 recordingDuration = 0
@@ -782,7 +743,61 @@ final class AppController {
         }
     }
 
+    private func makeDictation(using engine: FluidSpeechProEngine) -> Dictation<TextInsertionService.Result> {
+        Dictation(
+            record: { try await self.record(until: $0) },
+            transcribe: { try await self.transcribe(samples: $0, using: engine) },
+            polish: { polish($0, dictionary: self.wordDictionary) },
+            insert: { try await self.insertionService.insert($0, log: true) },
+            save: { samples, _, text, insertion in
+                self.lastTranscript = text
+                let id = UUID()
+                if let insertion {
+                    let entry = TranscriptEntry(
+                        id: id,
+                        text: text,
+                        createdAt: Date(),
+                        duration: Double(samples.count) / AudioRecorderService.targetSampleRate,
+                        outcome: insertion.outcome,
+                        insertionTargetName: insertion.appName,
+                        insertionTargetBundleIdentifier: insertion.bundleID,
+                        modelName: self.modelDisplayName
+                    )
+                    self.library.append(entry)
+                    self.history.insert(entry, at: 0)
+                    if self.history.count > self.historyRetentionLimit.rawValue {
+                        self.history.removeLast()
+                    }
+                }
+                self.library.keepRecording(samples, id: id)
+            }
+        )
+    }
+
 #if DEBUG
+    func runInsertionCheck(samples: [Float], using engine: FluidSpeechProEngine) async throws -> [String: Any] {
+        wordDictionary = wordDictionaryStore.load()
+        var dictation = makeDictation(using: engine)
+        dictation.record = { _ in
+            self.insertionService.enableExpandedAccessibilityTree()
+            return samples
+        }
+        guard let insertion = try await dictation.run(until: StopSignal()) else {
+            throw RecorderIssue.noSpeechDetected
+        }
+        let result: [String: Any] = [
+            "transcript": lastTranscript,
+            "result": insertion.landing.rawValue,
+            "outcome": insertion.outcome.rawValue,
+            "bundleID": insertion.bundleID as Any? ?? NSNull(),
+            "role": insertion.role as Any? ?? NSNull(),
+            "insertMs": insertion.insertMs,
+            "fieldContainsTranscript": insertionService.focusedFieldContains(lastTranscript) as Any? ?? NSNull(),
+        ]
+        await insertionService.waitForClipboardRestore()
+        return result
+    }
+
     func runDelayedPhaseResetIntegrationCheck() async -> Bool {
         let oldError = RecorderIssue.generic("Earlier test state")
         let currentError = RecorderIssue.generic("Current test state")
@@ -1056,9 +1071,9 @@ final class AppController {
 
         recordingDuration = 0
         lastTranscript = ""
-        pendingInsertionTarget = insertionService.captureTargetContext()
+        insertionService.enableExpandedAccessibilityTree()
         resetWaveform(active: true)
-        let recorder = try await startRecorderWithRecovery()
+        let recorder = try await startRecorderWithRecovery(until: stop)
 
         statusText = "Listening…"
         phase = .recording
@@ -1073,13 +1088,16 @@ final class AppController {
         return recorder.stop()
     }
 
-    private func startRecorderWithRecovery() async throws -> AudioRecorderService {
+    private func startRecorderWithRecovery(until stop: StopSignal) async throws -> AudioRecorderService {
         var attempt = 0
         var retryDelayMilliseconds = 120
 
         while true {
             try Task.checkCancellation()
-            let recorder = AudioRecorderService(deviceID: prepareInputDeviceForRecording()) { [weak self] level, duration in
+            let recorder = AudioRecorderService(
+                deviceID: prepareInputDeviceForRecording(),
+                onDeviceLost: { stop.fire() }
+            ) { [weak self] level, duration in
                 guard let self else { return }
                 self.recordingDuration = duration
                 self.pushWaveform(level: CGFloat(level))
@@ -1294,12 +1312,12 @@ final class AppController {
         }
     }
 
-    private func insertionStatusText(verb: String, target: InsertionTargetContext?) -> String {
-        guard let displayName = target?.displayName, !displayName.isEmpty else {
-            return "\(verb) into your app."
+    private func insertionStatusText(targetName: String?) -> String {
+        guard let targetName, !targetName.isEmpty else {
+            return "Pasted into your app."
         }
 
-        return "\(verb) into \(displayName)."
+        return "Pasted into \(targetName)."
     }
 
     private var idleStatusText: String {
@@ -1315,7 +1333,7 @@ final class AppController {
         accessibilityGranted = permissionsManager.isAccessibilityGranted
         microphoneGranted = permissionsManager.isMicrophoneGranted
 
-        guard phase != .recording, phase != .transcribing else {
+        guard phase != .recording, phase != .transcribing, !phase.isInsertedPhase else {
             return
         }
 

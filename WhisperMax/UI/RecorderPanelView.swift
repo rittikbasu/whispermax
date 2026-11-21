@@ -172,11 +172,11 @@ private struct RecorderControlRail: View {
             RecorderStateLabel(title: "Cancelling…")
         case .transcribing:
             RecorderStateLabel(title: "Transcribing")
-        case .inserted(let method):
+        case .inserted(let outcome):
             RecorderInsertionLabel(
-                title: insertedTitle(for: method),
-                targetName: insertionTargetName(for: method),
-                targetIcon: insertionTargetIcon(for: method)
+                title: insertedTitle(for: outcome),
+                targetName: insertionTargetName(for: outcome),
+                targetIcon: insertionTargetIcon(for: outcome)
             )
         case .error(let issue):
             RecorderStateLabel(title: issue.title, subtitle: issue.subtitle)
@@ -219,17 +219,17 @@ private struct RecorderControlRail: View {
         }
     }
 
-    private func insertedTitle(for method: InsertionMethod) -> String {
-        switch method {
-        case .accessibility, .clipboard:
+    private func insertedTitle(for outcome: InsertionOutcome) -> String {
+        switch outcome {
+        case .pasted:
             return "Pasted"
-        case .copied:
-            return "Copied to Clipboard"
+        case .notLanded:
+            return "Didn't land. It's on your clipboard, press ⌘V."
         }
     }
 
-    private func insertionTargetName(for method: InsertionMethod) -> String? {
-        guard method != .copied,
+    private func insertionTargetName(for outcome: InsertionOutcome) -> String? {
+        guard outcome == .pasted,
               let insertionTargetName,
               !insertionTargetName.isEmpty else {
             return nil
@@ -238,8 +238,8 @@ private struct RecorderControlRail: View {
         return insertionTargetName
     }
 
-    private func insertionTargetIcon(for method: InsertionMethod) -> NSImage? {
-        method == .copied ? nil : insertionTargetIcon
+    private func insertionTargetIcon(for outcome: InsertionOutcome) -> NSImage? {
+        outcome == .notLanded ? nil : insertionTargetIcon
     }
 }
 

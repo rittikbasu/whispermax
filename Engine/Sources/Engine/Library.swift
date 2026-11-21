@@ -1,9 +1,19 @@
 import Foundation
 
-public enum InsertionMethod: String, Codable, Equatable {
-    case accessibility = "Direct Insert"
-    case clipboard = "Clipboard Fallback"
-    case copied = "Copied to Clipboard"
+public enum InsertionOutcome: String, Codable, Equatable {
+    case pasted, notLanded
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        switch try container.decode(String.self) {
+        case "pasted", "accessibility", "clipboard", "Direct Insert", "Clipboard Fallback":
+            self = .pasted
+        case "notLanded", "copied", "Copied to Clipboard":
+            self = .notLanded
+        default:
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown insertion outcome")
+        }
+    }
 }
 
 public struct TranscriptEntry: Identifiable, Codable, Hashable {
@@ -11,17 +21,22 @@ public struct TranscriptEntry: Identifiable, Codable, Hashable {
     public let text: String
     public let createdAt: Date
     public let duration: TimeInterval
-    public let insertionMethod: InsertionMethod
+    public let outcome: InsertionOutcome
     public let insertionTargetName: String?
     public let insertionTargetBundleIdentifier: String?
     public let modelName: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, createdAt, duration, insertionTargetName, insertionTargetBundleIdentifier, modelName
+        case outcome = "insertionMethod"
+    }
 
     public init(
         id: UUID,
         text: String,
         createdAt: Date,
         duration: TimeInterval,
-        insertionMethod: InsertionMethod,
+        outcome: InsertionOutcome,
         insertionTargetName: String?,
         insertionTargetBundleIdentifier: String?,
         modelName: String
@@ -30,7 +45,7 @@ public struct TranscriptEntry: Identifiable, Codable, Hashable {
         self.text = text
         self.createdAt = createdAt
         self.duration = duration
-        self.insertionMethod = insertionMethod
+        self.outcome = outcome
         self.insertionTargetName = insertionTargetName
         self.insertionTargetBundleIdentifier = insertionTargetBundleIdentifier
         self.modelName = modelName
