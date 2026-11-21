@@ -63,22 +63,22 @@ struct OnboardingView: View {
     @ViewBuilder private var modelStep: some View {
         switch controller.modelSetup {
         case .missing, .failed:
-            let missing = controller.modelSetup == .missing
-            step("Speech model", detail: missing ? "Add Fluid Speech Pro to the Models folder." : "Couldn’t prepare the local model.") {
-                firstRunButton("Try again", action: controller.retryModelPreparation)
-            }
-            if missing {
-                Button("Show Models Folder") { NSWorkspace.shared.open(ModelLocator.modelsDirectory) }
-                    .buttonStyle(.plain)
-                    .font(.system(size: smallSize))
-                    .foregroundStyle(WindowStyle.secondary)
-                    .padding(.leading, 33)
+            step("Speech model", detail: controller.modelFailure ?? "Couldn’t prepare the speech model.") {
+                firstRunButton("Retry", action: controller.retryModelPreparation)
             }
         case .idle, .preparing:
-            step("Speech model", preparing: true) {
-                Text("Preparing")
-                    .font(.system(size: smallSize, design: .monospaced))
-                    .foregroundStyle(WindowStyle.tertiary)
+            if let download = controller.modelDownload {
+                step("Speech model", detail: controller.modelDownloadDetail) {
+                    ProgressView(value: Double(download.received), total: Double(download.total))
+                        .frame(width: 72)
+                        .accessibilityLabel("Speech model download progress")
+                }
+            } else {
+                step("Speech model", preparing: true) {
+                    Text("Preparing")
+                        .font(.system(size: smallSize, design: .monospaced))
+                        .foregroundStyle(WindowStyle.tertiary)
+                }
             }
         case .ready:
             step("Speech model", complete: true) { EmptyView() }

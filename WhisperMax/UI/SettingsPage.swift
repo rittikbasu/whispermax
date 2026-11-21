@@ -74,19 +74,15 @@ struct SettingsPage: View {
                     }
                 }
                 row("Fluid Speech Pro", modelDetail) {
-                    switch controller.modelSetup {
-                    case .ready: Text("Ready")
-                    case .idle, .preparing: Text("Preparing")
-                    case .missing, .failed:
-                        Button("Try again", action: controller.retryModelPreparation).controlSize(.small)
+                    if let download = controller.modelDownload {
+                        ProgressView(value: Double(download.received), total: Double(download.total))
+                            .frame(width: 72)
+                            .accessibilityLabel("Speech model download progress")
+                    } else if controller.modelFailure != nil || controller.modelSetup == .missing || controller.modelSetup == .failed {
+                        Button("Retry", action: controller.retryModelPreparation).controlSize(.small)
+                    } else {
+                        Text(controller.modelSetup == .ready ? "Ready" : "Preparing")
                     }
-                }
-                if controller.modelSetup == .missing {
-                    Button("Show Models Folder") { NSWorkspace.shared.open(ModelLocator.modelsDirectory) }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(WindowStyle.tertiary)
-                        .font(.system(size: smallSize))
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 row("whispermax \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")",
                     update.map { "Version \($0.version) is downloaded." }) {
@@ -199,10 +195,11 @@ struct SettingsPage: View {
     }
 
     private var modelDetail: String {
+        if let download = controller.modelDownloadDetail { return download }
+        if let failure = controller.modelFailure { return failure }
         switch controller.modelSetup {
-        case .missing: "Add Fluid Speech Pro to the Models folder."
-        case .failed: "Couldn’t prepare the local model."
-        default: "The speech model. Runs entirely on this Mac."
+        case .missing, .failed: return "Couldn’t prepare the speech model."
+        default: return "The speech model. Runs entirely on this Mac."
         }
     }
 

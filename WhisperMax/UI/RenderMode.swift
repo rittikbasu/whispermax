@@ -536,6 +536,12 @@ enum RenderMode {
         }
     }
 
+    @MainActor
+    private final class ModelPreparationFixture {
+        var attempts = 0
+        var mayFinish = false
+    }
+
     private static func checkOnboarding(in output: URL, defaults: UserDefaults) throws {
         let scratch = output.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -552,13 +558,14 @@ enum RenderMode {
                                        outcome: .pasted, insertionTargetName: nil, insertionTargetBundleIdentifier: nil,
                                        modelName: "Fixture")
         controller.saveDictation(existing)
-        var attempts = 0
-        var releaseModel = false
-        controller.prepareModelFixture = {
-            attempts += 1
-            while !releaseModel { try await Task.sleep(for: .milliseconds(5)) }
-            if attempts == 2 { throw RecorderIssue.modelUnavailable }
-            return attempts > 2
+        let model = ModelPreparationFixture()
+        controller.prepareModelFixture = { progress in
+            model.attempts += 1
+            if model.attempts == 1 { progress(.init(received: 212_000_000, total: 652_475_761)) }
+            while !model.mayFinish { try await Task.sleep(for: .milliseconds(5)) }
+            if model.attempts == 1 { throw FluidSpeechProModelPackage.Failure.interrupted }
+            if model.attempts == 2 { throw RecorderIssue.modelUnavailable }
+            return true
         }
         let monitor = GlobalHotkeyMonitor(controller: controller)
         var registrations: [(UInt32, UInt32)] = []
@@ -601,6 +608,9 @@ enum RenderMode {
             content.layoutSubtreeIfNeeded()
             return (window, chrome)
         }
+        controller.launch()
+        runLoop { model.attempts == 1 }
+        precondition(!controller.onboarding.isComplete && controller.modelDownload?.received == 212_000_000)
         var (window, chrome) = makeWindow(for: controller)
         func draw(_ name: String) throws {
             let frame = window.contentView!.superview!
@@ -609,22 +619,24 @@ enum RenderMode {
             try bitmap.representation(using: .png, properties: [:])!
                 .write(to: output.appendingPathComponent("onboarding-\(name).png"))
         }
-        runLoop { attempts == 1 }
         precondition(controller.modelSetup == .preparing && !controller.permissions.microphoneGranted && !controller.onboarding.isReady)
-        try draw("setup-microphone")
-        releaseModel = true
-        runLoop { controller.modelSetup == .missing }
+        runLoop { window.frame.height >= MainWindowChrome.minimumSize.height }
+        try draw("setup-downloading")
+        model.mayFinish = true
+        runLoop { controller.modelSetup == .failed }
         controller.permissions.setFixture(microphone: .authorized, accessibility: false)
-        try draw("setup-missing")
+        precondition(controller.modelDownload == nil
+                     && controller.modelFailure == FluidSpeechProModelPackage.Failure.interrupted.errorDescription)
+        try draw("setup-download-retry")
 
-        releaseModel = false
+        model.mayFinish = false
         controller.retryModelPreparation()
         controller.retryModelPreparation()
-        runLoop { attempts == 2 }
+        runLoop { model.attempts == 2 }
         try draw("setup-preparing")
         controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         precondition(!controller.onboarding.isReady && controller.onboarding.editor == nil)
-        releaseModel = true
+        model.mayFinish = true
         runLoop { controller.modelSetup == .failed }
         try draw("setup-retry")
         controller.retryModelPreparation()
@@ -632,7 +644,7 @@ enum RenderMode {
             window.contentView?.layoutSubtreeIfNeeded()
             return controller.onboarding.focusedEditor != nil && window.minSize == MainWindowChrome.minimumSize
         }
-        precondition(attempts == 3 && window.toolbar == nil)
+        precondition(model.attempts == 3 && window.toolbar == nil)
         try draw("trial-ready")
         controller.completeOnboarding()
         precondition(!controller.onboarding.isComplete && controller.historyCount == 1)
@@ -646,7 +658,7 @@ enum RenderMode {
         precondition(controller.onboarding.focusedEditor == nil)
         (window, chrome) = makeWindow(for: controller)
         runLoop { controller.onboarding.focusedEditor != nil }
-        precondition(attempts == 3 && !controller.onboarding.trialSucceeded)
+        precondition(model.attempts == 3 && !controller.onboarding.trialSucceeded)
         var editor = controller.onboarding.focusedEditor!
         precondition(editor.string == "A synthetic draft." && editor !== draft)
         editor.selectAll(nil)
@@ -860,12 +872,12 @@ enum RenderMode {
         let returning = AppController(libraryDirectory: scratch, isRender: true, insertionService: service)
         returning.onboarding.load()
         returning.loadHistory(defaults: defaults)
-        returning.prepareModelFixture = { false }
+        returning.prepareModelFixture = { _ in false }
         returning.permissions.setFixture(microphone: .needsSettings, accessibility: false)
-        returning.beginOnboardingSetup()
+        returning.launch()
         runLoop { returning.modelSetup == .missing }
         precondition(returning.onboarding.isComplete && returning.historyCount == 6 && returning.onboarding.editor == nil)
-        returning.prepareModelFixture = { true }
+        returning.prepareModelFixture = { _ in true }
         returning.retryModelPreparation()
         runLoop { returning.modelSetup == .ready }
         try checkUntrustedRecording(returning, directory: scratch, defaults: defaults, board: board, service: service)

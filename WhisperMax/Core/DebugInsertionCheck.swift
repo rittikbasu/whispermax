@@ -68,8 +68,14 @@ extension WhisperMaxApp {
         let directory = clipboardOwner.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let controller = AppController(libraryDirectory: directory)
+        var modelURL = ModelLocator.fluidSpeechProModelURL
+        if fixedText == nil && !FluidSpeechProModelPackage.isValidLegacyInstallation(at: modelURL) {
+            let pack = try FluidSpeechProModelPackage.publicPack(in: ModelLocator.fluidSpeechProDeliveryDirectory)
+            guard let installed = try await pack.verifiedInstallation() else { throw RecorderIssue.modelUnavailable }
+            modelURL = installed
+        }
         let result = try await controller.runInsertionCheck(
-            samples: samples, using: FluidSpeechProEngine(modelURL: ModelLocator.fluidSpeechProModelURL), fixedText: fixedText,
+            samples: samples, using: FluidSpeechProEngine(modelURL: modelURL), fixedText: fixedText,
             pid: pid, bundleID: bundle, identity: identity, roles: Set(roles.split(separator: ",").map(String.init)),
             clipboardOwner: clipboardOwner, prefilled: fixture == "prefilled", learning: fixture == "learning",
             activateFrom: fixture == "literal" ? env["E2E_ACTIVATE_FROM"].flatMap(pid_t.init) : nil

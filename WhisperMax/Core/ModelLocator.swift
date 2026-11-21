@@ -12,18 +12,11 @@ enum ModelLocator {
     static let onboardingCompleteFileURL = appSupportDirectory.appendingPathComponent("onboarding-complete")
     static let debugRecordingsDirectory = appSupportDirectory.appendingPathComponent("Recordings", isDirectory: true)
     static let modelsDirectory = appSupportDirectory.appendingPathComponent("Models", isDirectory: true)
+    // Original trial location; model delivery never writes here.
     static let fluidSpeechProModelURL = modelsDirectory.appendingPathComponent("fluid-parakeet-pro-coreml", isDirectory: true)
+    static let fluidSpeechProDeliveryDirectory = modelsDirectory.appendingPathComponent(".fluid-speech-pro-delivery", isDirectory: true)
 
     static func prepareDirectories() throws {
         try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-    }
-
-    static var hasInstalledFluidSpeechProModel: Bool {
-        FluidSpeechProModelPackage.isValidInstallation(at: fluidSpeechProModelURL)
-    }
-
-    static var fluidSpeechProModelInstructions: String {
-        "Copy the verified Fluid Speech Pro model folder to:\n\(fluidSpeechProModelURL.path)\n\nThe folder should contain the four .mlmodelc bundles, parakeet_vocab.json, and manifest.json. Then choose Check Again."
     }
 }

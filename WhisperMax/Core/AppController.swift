@@ -115,6 +115,7 @@ final class AppController {
 
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
+    private var launchStorageFailed = false
     private var dictationTask: Task<Void, Never>?
     private var stopSignal: StopSignal?
     private weak var disconnectedStop: StopSignal?
@@ -140,6 +141,15 @@ final class AppController {
     var shortcutScopeDidChange: (() -> Void)?
 
     var modelSetup: ModelSetup = .idle
+    private(set) var modelDownload: FluidSpeechProModelPackage.Progress?
+    private(set) var modelFailure: String?
+
+    var modelDownloadDetail: String? {
+        guard let modelDownload else { return nil }
+        let received = (modelDownload.received / 1_000_000).formatted()
+        let total = (modelDownload.total / 1_000_000).formatted()
+        return "Downloading speech model: \(received) of \(total) MB"
+    }
 
     func beginOnboardingSetup() {
         if modelSetup == .idle { startModelPreparation() }
@@ -240,13 +250,26 @@ final class AppController {
     }
 
     func launch() {
+        if isRender {
+            onboarding.load()
+        } else {
+            guard loadLaunchState() else { return }
+        }
+        startModelPreparation()
+    }
+
+    private func loadLaunchState() -> Bool {
         do {
             try ModelLocator.prepareDirectories()
         } catch {
+            launchStorageFailed = true
+            modelSetup = .failed
+            modelFailure = "Couldn’t open local storage. Check available space and try again."
             setError("Couldn’t open local storage.")
-            return
+            return false
         }
 
+        launchStorageFailed = false
         onboarding.load()
         audioInput.loadPreference()
         let defaults = UserDefaults.standard
@@ -256,10 +279,7 @@ final class AppController {
         audioInput.refresh()
         permissions.refresh()
         statusText = idleStatusText
-
-        guard onboarding.isComplete else { return }
-
-        startModelPreparation()
+        return true
     }
 
     func loadHistory(defaults: UserDefaults, migrateInBackground: Bool? = nil) {
@@ -1041,10 +1061,8 @@ final class AppController {
         }
     }
 
-    private func preloadModel() async throws -> Bool {
-        guard ModelLocator.hasInstalledFluidSpeechProModel else { return false }
-
-        let engine = FluidSpeechProEngine(modelURL: ModelLocator.fluidSpeechProModelURL)
+    private func warmModel(at url: URL) async throws -> FluidSpeechProEngine {
+        let engine = FluidSpeechProEngine(modelURL: url)
         let startedAt = ContinuousClock.now
         do {
             try await engine.prepare()
@@ -1053,24 +1071,69 @@ final class AppController {
             await engine.shutdown()
             throw error
         }
-        transcriptionEngine = engine
         NSLog("WhisperMax ASR model ready: %@ %.0f ms", modelDisplayName, (ContinuousClock.now - startedAt) / .milliseconds(1))
-        return true
+        return engine
+    }
+
+    private func warmLegacyModel() async throws -> FluidSpeechProEngine? {
+        let url = ModelLocator.fluidSpeechProModelURL
+        guard FluidSpeechProModelPackage.isValidLegacyInstallation(at: url) else { return nil }
+        do { return try await warmModel(at: url) }
+        catch {
+            try Task.checkCancellation()
+            // A legacy trial pack is optional. Leave it in place even if it fails to load.
+            return nil
+        }
+    }
+
+    private func prepareInitialModel() async throws {
+        if let engine = try await warmLegacyModel() {
+            transcriptionEngine = engine
+            return
+        }
+        let package = try FluidSpeechProModelPackage.publicPack(in: ModelLocator.fluidSpeechProDeliveryDirectory)
+        let installed = try await downloadModel(package)
+        transcriptionEngine = try await warmModel(at: installed)
+    }
+
+    private func downloadModel(_ package: FluidSpeechProModelPackage) async throws -> URL {
+        let (updates, progress) = AsyncStream<FluidSpeechProModelPackage.Progress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let display = Task { @MainActor [weak self] in
+            for await update in updates {
+                guard !Task.isCancelled else { return }
+                self?.modelDownload = update
+            }
+        }
+        defer {
+            progress.finish()
+            display.cancel()
+            modelDownload = nil
+        }
+        return try await package.install { progress.yield($0) }
+    }
+
+    private func setModelFailure(_ error: Error) {
+        let failure = error as? FluidSpeechProModelPackage.Failure
+        modelFailure = failure?.errorDescription ?? "Couldn’t prepare the speech model. Try again."
+        NSLog("WhisperMax could not prepare the speech model: %@", error.localizedDescription)
     }
 
     func retryModelPreparation() {
-        guard modelSetup == .missing || modelSetup == .failed else { return }
-        startModelPreparation()
+        if modelSetup == .missing || modelSetup == .failed {
+            if launchStorageFailed, !loadLaunchState() { return }
+            startModelPreparation()
+        }
     }
 
 #if DEBUG
     var trialSpeechFixture: (() async throws -> String)?
-    var prepareModelFixture: (() async throws -> Bool)?
+    var prepareModelFixture: (@MainActor ((FluidSpeechProModelPackage.Progress) -> Void) async throws -> Bool)?
     var beforeHistoryMigrationCommit: (() async -> Void)?
 #endif
 
     private func startModelPreparation() {
         guard modelPreparationTask == nil, modelSetup != .ready else { return }
+        modelFailure = nil
         modelSetup = .preparing
         phase = .loadingModel
         if isRender {
@@ -1083,22 +1146,25 @@ final class AppController {
 
         modelPreparationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { modelPreparationTask = nil }
+            defer {
+                modelDownload = nil
+                modelPreparationTask = nil
+            }
 
             do {
-                let prepared: Bool
+                var prepared = true
 #if DEBUG
-                if let prepareModelFixture { prepared = try await prepareModelFixture() }
-                else { prepared = try await preloadModel() }
+                if let prepareModelFixture { prepared = try await prepareModelFixture { modelDownload = $0 } }
+                else { try await prepareInitialModel() }
 #else
-                prepared = try await preloadModel()
+                try await prepareInitialModel()
 #endif
                 guard !Task.isCancelled else { return }
                 modelSetup = prepared ? .ready : .missing
             } catch {
                 guard !Task.isCancelled else { return }
                 modelSetup = .failed
-                NSLog("WhisperMax could not prepare the speech model: %@", error.localizedDescription)
+                setModelFailure(error)
             }
             phase = .ready
             statusText = idleStatusText
