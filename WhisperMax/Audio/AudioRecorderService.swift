@@ -38,7 +38,7 @@ final class AudioRecorderService: @unchecked Sendable {
     private let stateLock = NSLock()
 
     private var unit: AudioUnit?
-    @MainActor private var deviceAliveListener: (device: AudioObjectID, block: AudioObjectPropertyListenerBlock)?
+    @MainActor private var listenedDeviceID: AudioObjectID?
     private static var deviceAliveAddress: AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsAlive,
@@ -151,9 +151,8 @@ final class AudioRecorderService: @unchecked Sendable {
         ), "set input callback")
         try Self.check(AudioUnitInitialize(unit), "initialize input")
         var aliveAddress = Self.deviceAliveAddress
-        let aliveListener = makeDeviceAliveListener(for: deviceID)
-        if AudioObjectAddPropertyListenerBlock(deviceID, &aliveAddress, .main, aliveListener) == noErr {
-            deviceAliveListener = (deviceID, aliveListener)
+        if AudioObjectAddPropertyListener(deviceID, &aliveAddress, Self.deviceAliveCallback, Unmanaged.passUnretained(self).toOpaque()) == noErr {
+            listenedDeviceID = deviceID
         }
         try Self.check(AudioOutputUnitStart(unit), "start input")
 
@@ -175,10 +174,10 @@ final class AudioRecorderService: @unchecked Sendable {
 
     @MainActor
     func stop() -> [Float] {
-        if let listener = deviceAliveListener {
-            deviceAliveListener = nil
+        if let listenedDeviceID {
+            self.listenedDeviceID = nil
             var address = Self.deviceAliveAddress
-            AudioObjectRemovePropertyListenerBlock(listener.device, &address, .main, listener.block)
+            AudioObjectRemovePropertyListener(listenedDeviceID, &address, Self.deviceAliveCallback, Unmanaged.passUnretained(self).toOpaque())
         }
         if let unit {
             AudioOutputUnitStop(unit)
@@ -216,20 +215,20 @@ final class AudioRecorderService: @unchecked Sendable {
         _ = stop()
     }
 
-    private func makeDeviceAliveListener(for deviceID: AudioObjectID) -> AudioObjectPropertyListenerBlock {
-        { [weak self] _, _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.deviceAliveListener?.device == deviceID else { return }
-                var address = Self.deviceAliveAddress
-                var alive: UInt32 = 0
-                var size = UInt32(MemoryLayout<UInt32>.size)
-                let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive)
-                if (status == noErr && alive == 0) ||
-                    status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError {
-                    self.onDeviceLost()
-                }
+    private static let deviceAliveCallback: AudioObjectPropertyListenerProc = { deviceID, _, _, clientData in
+        let recorder = Unmanaged<AudioRecorderService>.fromOpaque(clientData!).takeUnretainedValue()
+        Task { @MainActor in
+            guard recorder.listenedDeviceID == deviceID else { return }
+            var address = deviceAliveAddress
+            var alive: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive)
+            if (status == noErr && alive == 0) ||
+                status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError {
+                recorder.onDeviceLost()
             }
         }
+        return noErr
     }
 
     private static func check(_ status: OSStatus, _ step: String) throws {
