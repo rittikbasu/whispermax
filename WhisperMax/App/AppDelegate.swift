@@ -63,6 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch issue {
         case .microphonePermissionRequired: controller.beginMicrophonePermissionFlow()
         case .accessibilityPermissionRequired: controller.beginAccessibilityPermissionFlow()
+        case .microphoneDisconnected:
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension?input")!)
         case .trialDeliveryFailed:
             openWindow?(false)
             if let editor = controller.onboardingEditor { editor.window?.makeFirstResponder(editor) }

@@ -25,6 +25,7 @@ enum RecordingPhase: Equatable {
     var noticeDuration: TimeInterval? {
         switch self {
         case .inserted(.copied), .inserted(.pasted): 1
+        case .error(.noSpeechDetected): 1.65
         case .inserted(.notLanded), .error: 8
         default: nil
         }
@@ -41,7 +42,7 @@ enum RecordingPhase: Equatable {
 enum RecorderIssue: Equatable {
     case microphonePermissionRequired, accessibilityPermissionRequired
     case noSpeechDetected
-    case recordingStartFailed
+    case recordingStartFailed, microphoneDisconnected
     case trialDeliveryFailed
     case modelLoading, modelUnavailable, unsent(String)
     case generic(String)
@@ -51,6 +52,7 @@ enum RecorderIssue: Equatable {
         case .microphonePermissionRequired: "Allow microphone access."
         case .accessibilityPermissionRequired: "Allow Accessibility access."
         case .noSpeechDetected: "No speech detected."
+        case .microphoneDisconnected: "Microphone disconnected."
         case .recordingStartFailed: "Couldn’t start the microphone."
         case .trialDeliveryFailed: "Text didn’t reach the trial editor."
         case .modelLoading: "The speech model is still loading."
@@ -108,6 +110,7 @@ final class AppController {
     private var modelPreparationTask: Task<Void, Never>?
     private var dictationTask: Task<Void, Never>?
     private var stopSignal: StopSignal?
+    private weak var disconnectedStop: StopSignal?
     private var accessibilityNotificationObserver: NSObjectProtocol?
     private var pendingDeleteResetTask: Task<Void, Never>?
     private var pendingPhaseResetTask: Task<Void, Never>?
@@ -501,6 +504,7 @@ final class AppController {
                 trialDictationActive = false
                 dictationTask = nil
                 stopSignal = nil
+                disconnectedStop = nil
             }
             var pipeline = makeDictation(using: engine, stop: stop, trialTarget: trialTarget)
 #if DEBUG
@@ -521,7 +525,8 @@ final class AppController {
                                  isTrial: Bool = false) async {
         do {
             guard let insertion = try await dictation.run(until: stop) else {
-                setNoSpeechDetected()
+                try Task.checkCancellation()
+                setRecorderIssue(disconnectedStop === stop ? .microphoneDisconnected : .noSpeechDetected)
                 return
             }
             if Task.isCancelled { returnToIdle(); return }
@@ -540,7 +545,7 @@ final class AppController {
         } catch is CancellationError {
             returnToIdle()
         } catch let issue as RecorderIssue {
-            setRecorderIssue(issue)
+            if Task.isCancelled { returnToIdle() } else { setRecorderIssue(issue) }
         } catch {
             setError("Couldn’t finish the dictation.")
         }
@@ -844,8 +849,8 @@ final class AppController {
 #endif
 
     func stopRecording() {
-        guard phase == .recording else { return }
-        stopSignal?.fire()
+        guard let stopSignal, phase == .recording || (phase == .starting && disconnectedStop === stopSignal) else { return }
+        stopSignal.fire()
         statusText = "Transcribing locally…"
         phase = .transcribing
     }
@@ -1193,7 +1198,9 @@ final class AppController {
             throw CancellationError()
         }
 
-        return recorder.stop()
+        let samples = recorder.stop()
+        if samples.isEmpty, disconnectedStop === stop { throw RecorderIssue.microphoneDisconnected }
+        return samples
     }
 
     private func startRecorderWithRecovery(until stop: StopSignal) async throws -> AudioRecorderService {
@@ -1204,15 +1211,17 @@ final class AppController {
             try Task.checkCancellation()
             let recorder = AudioRecorderService(
                 deviceID: prepareInputDeviceForRecording(),
-                onDeviceLost: { [weak self] in self?.stopRecording() }
+                onDeviceLost: { [weak self] in self?.recorderDeviceLost(for: stop) }
             ) { [weak self] level, duration in
                 self?.receiveRecorderMeter(level: CGFloat(level), duration: duration, for: stop)
             }
             do {
-                try await recorder.start()
+                try await recorder.start(until: stop)
                 return recorder
             } catch {
                 if error is CancellationError { throw error }
+                try Task.checkCancellation()
+                if disconnectedStop === stop { throw RecorderIssue.microphoneDisconnected }
 
                 if let recorderError = error as? AudioRecorderService.RecorderError {
                     NSLog("Recorder start attempt %d failed: %@", attempt + 1, recorderError.logDescription)
@@ -1319,8 +1328,10 @@ final class AppController {
         setRecorderIssue(.generic(message))
     }
 
-    private func setNoSpeechDetected() {
-        setRecorderIssue(.noSpeechDetected)
+    private func recorderDeviceLost(for stop: StopSignal) {
+        guard stopSignal === stop, stop.firedAt == nil, phase == .starting || phase == .recording else { return }
+        disconnectedStop = stop
+        stopRecording()
     }
 
     private func setRecorderIssue(_ issue: RecorderIssue) {

@@ -1354,8 +1354,10 @@ enum RenderMode {
         let states: [(String, RecorderPanelState)] = [
             ("listening", .listening), ("transcribing", .transcribing), ("pasted", .pasted(icon)),
             ("copied", .copied), ("missed", .missed(18)), ("clipboard-replaced", .missed(nil)),
-            ("learned", .learned("Quorra")), ("problem", .problem("No microphone found.")),
-            ("permission", .problem("Allow microphone access.")),
+            ("learned", .learned("Quorra")), ("silence", .silence),
+            ("problem", .problem("Couldn’t start the microphone.", action: "Settings")),
+            ("permission", .problem("Allow microphone access.", action: "Settings")),
+            ("disconnected", .problem(RecorderIssue.microphoneDisconnected.statusMessage, action: "Settings")),
             ("unsent-history", .problem("Text wasn’t sent.", action: "History")),
             ("unsent-copy", .problem("Text wasn’t sent.", action: "Copy")),
             ("model-retry", .problem("Couldn’t prepare the model.", action: "Retry")),
@@ -1383,10 +1385,10 @@ enum RenderMode {
                 precondition(panel.frame == geometries[0].1.frame)
                 let bitmap = recorderBitmap(view)
                 firstDrawMs = (ContinuousClock.now - start) / .milliseconds(1)
-                precondition(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 15)?.alphaComponent == 1)
-                precondition((42..<102).contains { x in (12..<43).contains { y in
-                    (bitmap.colorAt(x: x, y: y)?.redComponent ?? 0) > 0.8
-                } })
+                let leftEar = Int((view.bounds.width - view.geometry.cutoutWidth) / 2 * 2)
+                precondition((0..<leftEar).contains { x in
+                    (4..<20).contains { y in (bitmap.colorAt(x: x, y: y)?.redComponent ?? 0) > 0.7 }
+                })
                 firstBitmap = bitmap
                 destination = second
             }
@@ -1420,7 +1422,13 @@ enum RenderMode {
                     view.present(state, at: 1.5)
                     view.advance(to: 1.9)
                     let bitmap = recorderBitmap(view)
-                    precondition(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 15)?.alphaComponent == 1)
+                    if geometry.cutoutWidth > 0 {
+                        let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+                        let x = Int((view.bounds.midX - geometry.cutoutWidth / 2 + 2) * scale)
+                        let y = Int((geometry.earHeight - 2) * scale)
+                        let corner = bitmap.colorAt(x: x, y: y)
+                        precondition(corner?.alphaComponent == 1 && corner?.redComponent == 0)
+                    }
                     let suffix = reduce ? "-reduced" : ""
                     try bitmap.representation(using: .png, properties: [:])!.write(
                         to: recorderDirectory.appendingPathComponent("\(name)-\(stateName)\(suffix).png"))
@@ -1434,7 +1442,7 @@ enum RenderMode {
         motion.level = 0.85
         motion.present(.listening, at: 0)
         for (state, start, frames) in [(RecorderPanelState.transcribing, 0.5, [0.0, 0.075, 0.15, 0.45, 0.75]),
-                                       (.copied, 1.5, [0.035, 0.10, 0.20]), (.problem("No microphone found."), 2.5, [0.08, 0.18, 0.35])] {
+                                       (.copied, 1.5, [0.035, 0.10, 0.20]), (.silence, 2.5, [0.08, 0.18, 0.35])] {
             motion.present(state, at: start)
             for (index, elapsed) in frames.enumerated() {
                 motion.advance(to: start + elapsed)
@@ -1460,7 +1468,7 @@ enum RenderMode {
         view.button.performClick(nil)
         precondition(controller.learnedNotice == nil && controller.wordDictionary.isEmpty
                      && presenter.offscreenLetsPointerThrough(at: center))
-        for issue in [RecorderIssue.generic("No microphone found."), .microphonePermissionRequired] {
+        for issue in [RecorderIssue.recordingStartFailed, .microphonePermissionRequired, .accessibilityPermissionRequired, .microphoneDisconnected] {
             controller.phase = .error(issue)
             view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
             precondition(view.button.accessibilityLabel() == "Settings")
@@ -1468,6 +1476,22 @@ enum RenderMode {
             view.button.performClick(nil)
             precondition(opened.last == issue && view.state == .hidden)
         }
+        for issue in [RecorderIssue.noSpeechDetected, .generic("Couldn’t finish the dictation.")] {
+            controller.phase = .error(issue)
+            view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
+            precondition(view.button.isHidden && !view.button.isAccessibilityElement()
+                         && view.spokenLabel == issue.statusMessage && presenter.offscreenLetsPointerThrough(at: center))
+        }
+        for reduce in [false, true] {
+            view.reduceMotion = reduce
+            controller.phase = .error(.noSpeechDetected)
+            precondition(!presenter.offscreenAnimationIsActive(at: ProcessInfo.processInfo.systemUptime + 0.4))
+            controller.phase = .ready
+            let exit = ProcessInfo.processInfo.systemUptime
+            precondition(presenter.offscreenAnimationIsActive(at: exit + 0.02))
+            precondition(!presenter.offscreenAnimationIsActive(at: exit + 0.25) && view.window?.isVisible == false)
+        }
+        view.reduceMotion = false
         controller.showRecorderMissFixture(clipboardCount: clipboardCount)
         precondition(view.stillOwnsCopy && presenter.offscreenLetsPointerThrough(at: center))
         clipboardCount += 1
@@ -1537,7 +1561,8 @@ enum RenderMode {
                 precondition(controller.phase == .loadingModel && controller.modelSetup == .preparing && view.state == .hidden)
                 print("Recorder model recovery: loading has no dead-end action, Retry enters local preparation")
 
-                let problems: [RecordingPhase] = [.inserted(.copied), .inserted(.pasted), .inserted(.notLanded), .error(.noSpeechDetected)]
+                let problems: [RecordingPhase] = [.inserted(.copied), .inserted(.pasted), .inserted(.notLanded),
+                                                  .error(.recordingStartFailed), .error(.microphoneDisconnected), .error(.noSpeechDetected)]
                 let deadlines = problems.enumerated().map { index, phase in
                     let fixture = AppController(libraryDirectory: fixtureDirectory.appendingPathComponent(String(index)), isRender: true)
                     fixture.phase = phase
@@ -1555,10 +1580,13 @@ enum RenderMode {
                 precondition(zip(deadlines, problems).allSatisfy { $0.phase == $1 })
                 try await Task.sleep(for: .milliseconds(350))
                 precondition(deadlines.prefix(2).allSatisfy { $0.phase == .loadingModel })
+                precondition(deadlines.last?.phase == .error(.noSpeechDetected))
                 cancelled.cancelRecording()
                 precondition(cancelled.phase == .cancellingStart && !cancelled.canUndoLearnedCorrection)
                 cancelled.finishRecorderCancellationFixture()
-                try await Task.sleep(for: .seconds(5.55))
+                try await Task.sleep(for: .milliseconds(650))
+                precondition(deadlines.last?.phase == .loadingModel && deadlines[2].phase == .inserted(.notLanded))
+                try await Task.sleep(for: .seconds(4.9))
                 precondition(learning.phase == .loadingModel && learning.learnedNotice != nil)
                 let menu = MenuBar(controller: cancelled)
                 menu.menuNeedsUpdate(menu.menu)
@@ -1572,13 +1600,13 @@ enum RenderMode {
                 menu.menuNeedsUpdate(menu.menu)
                 precondition(menu.menu.item(withTitle: "Undo Learned Correction") == nil)
                 try await Task.sleep(for: .milliseconds(550))
-                precondition(learning.learnedNotice == nil && zip(deadlines.suffix(2), problems.suffix(2)).allSatisfy { $0.phase == $1 })
+                precondition(learning.learnedNotice == nil && zip(deadlines[2...4], problems[2...4]).allSatisfy { $0.phase == $1 })
                 try await Task.sleep(for: .seconds(1))
                 precondition(deadlines.allSatisfy { $0.phase == .loadingModel })
                 let reset = await controller.runDelayedPhaseResetIntegrationCheck()
                 precondition(reset)
                 try await paste
-                print("Recorder deadlines: 1 s success, 6 s learning after overlap, 8 s problem/miss, and superseded timeout passed")
+                print("Recorder deadlines: 1 s success, 1.65 s silence, 6 s learning after overlap, 8 s problem/miss, and superseded timeout passed")
                 completion = .success(())
             } catch {
                 completion = .failure(error)

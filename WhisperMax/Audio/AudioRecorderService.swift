@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import Engine
 import Foundation
 
 final class AudioRecorderService: @unchecked Sendable {
@@ -68,7 +69,7 @@ final class AudioRecorderService: @unchecked Sendable {
     }
 
     @MainActor
-    func start() async throws {
+    func start(until stop: StopSignal) async throws {
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
             componentSubType: kAudioUnitSubType_HALOutput,
@@ -160,7 +161,7 @@ final class AudioRecorderService: @unchecked Sendable {
         let deadline = clock.now + .seconds(2)
         while self.unit != nil {
             try Task.checkCancellation()
-            if stateLock.withLock({ hasReceivedInput }) {
+            if stop.firedAt != nil || stateLock.withLock({ hasReceivedInput }) {
                 started = true
                 return
             }

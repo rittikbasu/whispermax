@@ -51,9 +51,10 @@ final class RecorderPanelController: NSObject {
         guard let controller else { return }
         let next: RecorderPanelState
         switch phase {
-        case .starting, .cancellingStart:
+        case .cancellingStart:
             retract()
             return
+        case .starting: next = .hidden
         case .ready, .loadingModel:
             next = controller.learnedNotice.map { .learned($0.pair.preferred) } ?? .hidden
         case .recording: next = .listening
@@ -62,14 +63,15 @@ final class RecorderPanelController: NSObject {
         case .inserted(.copied): next = .copied
         case .inserted(.notLanded): next = .missed(controller.missedCopyChangeCount, recovery: controller.recorderRecoveryText != nil)
         case .inserted(.notSent): next = .hidden
+        case .error(.noSpeechDetected): next = .silence
         case .error(let issue):
             let action: String?
             switch issue {
-            case .modelLoading: action = nil
+            case .microphonePermissionRequired, .accessibilityPermissionRequired, .recordingStartFailed, .microphoneDisconnected: action = "Settings"
             case .modelUnavailable: action = "Retry"
             case .trialDeliveryFailed: action = "Try again"
             case .unsent: action = controller.recorderRecoveryText == nil ? "History" : "Copy"
-            default: action = "Settings"
+            default: action = nil
             }
             next = .problem(issue.statusMessage, action: action)
         }
@@ -82,13 +84,12 @@ final class RecorderPanelController: NSObject {
 #endif
         if next != .hidden {
             guard let geometry = destinationGeometry() ?? (panel.isVisible ? view.geometry : nil) else { return }
-            if geometry.frame != panel.frame {
-                view.geometry = geometry
-                panel.setFrame(geometry.frame, display: false)
-            }
+            view.geometry = geometry
+            if geometry.frame != panel.frame { panel.setFrame(geometry.frame, display: false) }
         }
         clipboardTimer?.invalidate()
         clipboardTimer = nil
+        view.present(next, at: ProcessInfo.processInfo.systemUptime)
         view.stillOwnsCopy = false
         if case .missed(let count?, _) = next, ownsCopy(count) {
             view.stillOwnsCopy = true
@@ -106,7 +107,6 @@ final class RecorderPanelController: NSObject {
         }
         view.elapsed = controller.recordingDuration
         view.level = controller.waveformLevels.last ?? 0
-        view.present(next, at: ProcessInfo.processInfo.systemUptime)
         if offscreen {
             view.displayIfNeeded()
             return
@@ -139,7 +139,7 @@ final class RecorderPanelController: NSObject {
         case .missed:
             controller.copyRecorderRecovery()
         case .problem:
-            guard case .error(let issue) = controller.phase else { return }
+            guard view.state.action != nil, case .error(let issue) = controller.phase else { return }
             if case .unsent = issue, controller.recorderRecoveryText != nil {
                 controller.copyRecorderRecovery()
                 return
@@ -166,16 +166,23 @@ final class RecorderPanelController: NSObject {
     }
 
     @objc private func animate(_ link: CADisplayLink) {
+        animate(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func animate(at time: TimeInterval) {
         if view.state == .listening, let controller {
             view.elapsed = controller.recordingDuration
             view.level = controller.waveformLevels.last ?? 0
         }
-        let animate = view.advance(to: ProcessInfo.processInfo.systemUptime)
+        let animate = view.advance(to: time)
         updatePointer()
         if !animate {
             displayLink?.invalidate()
             displayLink = nil
-            if view.state == .hidden { retract() }
+            if view.state == .hidden {
+                view.displayIfNeeded()
+                retract()
+            }
         }
     }
 
@@ -216,6 +223,7 @@ final class RecorderPanelController: NSObject {
     }
 
     private func updatePointer() {
+        guard view.canHitButton else { panel.ignoresMouseEvents = true; return }
         updatePointer(at: NSEvent.mouseLocation)
     }
 
@@ -242,6 +250,13 @@ final class RecorderPanelController: NSObject {
         precondition(isOffscreen)
         updatePointer(at: panel.convertPoint(toScreen: view.convert(point, to: nil)))
         return panel.ignoresMouseEvents
+    }
+
+    func offscreenAnimationIsActive(at time: TimeInterval) -> Bool {
+        precondition(isOffscreen && view.state.action == nil)
+        startAnimating()
+        animate(at: time)
+        return displayLink != nil
     }
 #endif
 
