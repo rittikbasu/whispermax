@@ -86,7 +86,7 @@ final class TextInsertionService {
         )
     }
 
-    func insert(_ text: String, log: Bool = false) async throws -> Result {
+    func insert(_ text: String, dictionary: [WordDictionaryEntry], log: Bool = false) async throws -> Result {
         try Task.checkCancellation()
         let started = ContinuousClock.now
         let app = NSWorkspace.shared.frontmostApplication
@@ -96,11 +96,20 @@ final class TextInsertionService {
         let field = focusedElement(in: app)
         let focus = field.map(captureFocusedElementSnapshot)
         let looksLikeText = focusSnapshotLooksLikeTextInsertionTarget(focus)
-        let before = field.flatMap { looksLikeText && hasWritableTextAttributes(on: $0) ? fingerprint($0) : nil }
+        let before = field.flatMap { looksLikeText ? fingerprint($0) : nil }
+        let canCheckLanding = looksLikeText && field.map(hasWritableTextAttributes(on:)) == true
+        var pasteText = text
+        if let field, let selection = before?.selection,
+           (0...20_000).contains(selection.location), (0...(20_000 - selection.location)).contains(selection.length),
+           let value = stringValue(for: kAXValueAttribute as CFString, on: field), value.utf16.count <= 20_000,
+           let range = Range(NSRange(location: selection.location, length: selection.length), in: value) {
+            pasteText = adjustForInsertion(text, before: String(value[..<range.lowerBound].suffix(200)),
+                                           after: String(value[range.upperBound...].prefix(200)), dictionary: dictionary)
+        }
         let snapshot = looksLikeText ? takePasteboardSnapshotForTransientWrite() : nil
         let changeCount: Int
         if let snapshot {
-            changeCount = writeTransientToClipboard(text)
+            changeCount = writeTransientToClipboard(pasteText)
             pendingPasteboardRestore = PendingPasteboardRestore(snapshot: snapshot, changeCount: changeCount)
         } else {
             copyToClipboard(text)
@@ -120,7 +129,7 @@ final class TextInsertionService {
         }
         let landing: Landing
         if posted {
-            if let field, let before {
+            if let field, let before, canCheckLanding {
                 landing = await checkLanding(in: field, before: before)
             } else if !looksLikeText, let role = focus?.role, role != kAXUnknownRole as String {
                 landing = .notLanded

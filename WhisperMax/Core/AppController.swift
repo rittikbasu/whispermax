@@ -748,7 +748,7 @@ final class AppController {
             record: { try await self.record(until: $0) },
             transcribe: { try await self.transcribe(samples: $0, using: engine) },
             polish: { polish($0, dictionary: self.wordDictionary) },
-            insert: { try await self.insertionService.insert($0, log: true) },
+            insert: { try await self.insertionService.insert($0, dictionary: self.wordDictionary, log: true) },
             save: { samples, _, text, insertion in
                 self.lastTranscript = text
                 let id = UUID()
@@ -955,13 +955,13 @@ final class AppController {
         }
         guard let transcriptToCopy else { return }
         Task { @MainActor in
-            _ = try? await insertionService.insert(transcriptToCopy)
+            _ = try? await insertionService.insert(transcriptToCopy, dictionary: wordDictionary)
         }
     }
 
     func reinsert(_ entry: TranscriptEntry) {
         Task { @MainActor in
-            _ = try? await insertionService.insert(entry.text)
+            _ = try? await insertionService.insert(entry.text, dictionary: wordDictionary)
         }
     }
 

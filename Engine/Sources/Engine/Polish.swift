@@ -32,6 +32,31 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     return result
 }
 
+public func adjustForInsertion(_ text: String, before: String?, after: String?, dictionary: [WordDictionaryEntry]) -> String {
+    guard let before, let after, !text.isEmpty else { return text }
+    let functionWords: Set<String> = [
+        "a", "an", "the", "and", "but", "or", "so", "to", "of", "in", "on", "at", "for", "with",
+        "as", "if", "it", "is", "that", "this", "then",
+    ]
+    var adjusted = text
+    if let last = before.reversed().first(where: { !$0.isWhitespace || $0.isNewline }),
+       !last.isNewline, !".!?".contains(last),
+       let range = text.range(of: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#, options: .regularExpression) {
+        let word = text[range].lowercased()
+        if functionWords.contains(word), !dictionary.contains(where: { $0.text.caseInsensitiveCompare(word) == .orderedSame }) {
+            adjusted.replaceSubrange(range, with: word)
+        }
+    }
+    if adjusted.last == ".", after.prefix(while: { !$0.isNewline }).contains(where: { !$0.isWhitespace }) {
+        adjusted.removeLast()
+    }
+    if let last = before.last, !adjusted.isEmpty,
+       last.isLetter || last.unicodeScalars.allSatisfy(CharacterSet.decimalDigits.contains) || ".,!?;:)]}\"'”’".contains(last) {
+        adjusted.insert(" ", at: adjusted.startIndex)
+    }
+    return adjusted
+}
+
 private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry]) -> String {
     let variants = dictionary.flatMap { entry in
         (entry.heardAs ?? []).map { (phrase: collapseWhitespace(in: $0), term: entry.text) }

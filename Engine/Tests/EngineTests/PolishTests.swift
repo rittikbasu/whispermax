@@ -84,3 +84,49 @@ func supportsDictionaryJSONWithoutHeardAs() throws {
     entry.heardAs = ["fluid audio"]
     #expect(try decoder.decode(WordDictionaryEntry.self, from: encoder.encode(entry)) == entry)
 }
+
+@Test(arguments: Array("é١.,!?:;)]}\"'”’"))
+func addsSpaceAfterLettersDigitsAndClosingPunctuation(character: Character) {
+    #expect(adjustForInsertion("Hello.", before: String(character), after: "", dictionary: []) == " Hello.")
+}
+
+@Test(arguments: ["word ", "word\t", "word\n", "(", "—"])
+func skipsSpaceAfterWhitespaceAndOtherPunctuation(before: String) {
+    #expect(adjustForInsertion("Hello.", before: before, after: "", dictionary: []) == "Hello.")
+}
+
+@Test
+func dropsFullStopOnlyWhenTextFollowsOnTheSameLine() {
+    #expect(adjustForInsertion("Hello.", before: "", after: " today", dictionary: []) == "Hello")
+    #expect(adjustForInsertion("Hello!", before: "", after: " today", dictionary: []) == "Hello!")
+    #expect(adjustForInsertion("Hello.", before: "", after: " \t", dictionary: []) == "Hello.")
+    #expect(adjustForInsertion("Hello.", before: "", after: " \r\nTomorrow", dictionary: []) == "Hello.")
+}
+
+@Test
+func lowercasesOnlyCommonFunctionWordsInTheMiddleOfASentence() {
+    #expect(adjustForInsertion("The test.", before: "Run", after: " again", dictionary: []) == " the test")
+    #expect(adjustForInsertion("And wait.", before: "Run, ", after: "", dictionary: []) == "and wait.")
+    #expect(adjustForInsertion("The test.", before: "Run. ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "Run! ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "Run? ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "Run\n ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: " \t", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("Testing now.", before: "Run ", after: "", dictionary: []) == "Testing now.")
+    #expect(adjustForInsertion("I will.", before: "Maybe ", after: "", dictionary: []) == "I will.")
+    #expect(adjustForInsertion("I'm ready.", before: "Maybe ", after: "", dictionary: []) == "I'm ready.")
+}
+
+@Test
+func preservesDictionaryWordCasingDuringInsertion() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "THE", createdAt: Date())
+
+    #expect(adjustForInsertion("THE test.", before: "Run", after: "", dictionary: [entry]) == " THE test.")
+}
+
+@Test
+func leavesTranscriptUnchangedWithMissingContextOrAnEmptyField() {
+    #expect(adjustForInsertion("The test.", before: "Run", after: nil, dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: nil, after: " again", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "", after: "", dictionary: []) == "The test.")
+}

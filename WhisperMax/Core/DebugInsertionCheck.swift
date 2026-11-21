@@ -14,7 +14,7 @@ extension WhisperMaxApp {
         }
 
         guard arguments.indices.contains(option + 1) else {
-            FileHandle.standardError.write(Data("Usage: --whispermax-e2e <path-to-wav>\n".utf8))
+            FileHandle.standardError.write(Data("Usage: --whispermax-e2e <path-to-wav> [expected-prefix]\n".utf8))
             exit(EXIT_FAILURE)
         }
 
@@ -22,7 +22,8 @@ extension WhisperMaxApp {
         app.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                try await runInsertionCheck(wav: URL(fileURLWithPath: arguments[option + 1]))
+                try await runInsertionCheck(wav: URL(fileURLWithPath: arguments[option + 1]),
+                                            expectedPrefix: arguments.dropFirst(option + 2).first)
                 exit(EXIT_SUCCESS)
             } catch {
                 let message = (error as? RecorderIssue)?.statusMessage ?? error.localizedDescription
@@ -37,7 +38,7 @@ extension WhisperMaxApp {
         application.main()
     }
 
-    private static func runInsertionCheck(wav: URL) async throws {
+    private static func runInsertionCheck(wav: URL, expectedPrefix: String?) async throws {
         guard AXIsProcessTrusted() else {
             throw RecorderIssue.generic("Accessibility access is required for the installed app.")
         }
@@ -50,10 +51,28 @@ extension WhisperMaxApp {
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = Library(directory: directory)
         let controller = AppController(library: library)
-        let result = try await controller.runInsertionCheck(samples: samples, using: engine)
+        var prefilledField: AXUIElement?
+        if let expectedPrefix {
+            var focused: CFTypeRef?
+            var range = CFRange(location: expectedPrefix.utf16.count, length: 0)
+            if AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID(), let selection = AXValueCreate(.cfRange, &range) {
+                let field = unsafeDowncast(focused, to: AXUIElement.self)
+                if AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success {
+                    prefilledField = field
+                }
+            }
+            guard prefilledField != nil else { throw RecorderIssue.generic("Could not place the cursor after the test prefix.") }
+        }
+        var result = try await controller.runInsertionCheck(samples: samples, using: engine)
         guard let entry = library.load(limit: 1).first,
               entry.text == result["transcript"] as? String else {
             throw RecorderIssue.generic("Could not save dictation to the temporary history.")
+        }
+        if let prefilledField, let expectedPrefix {
+            var value: CFTypeRef?
+            result["fieldMatchesExpectedText"] = AXUIElementCopyAttributeValue(prefilledField, kAXValueAttribute as CFString, &value) == .success
+                && (value as? String) == expectedPrefix + " " + entry.text
         }
 
         var json = try JSONSerialization.data(withJSONObject: result, options: .sortedKeys)
