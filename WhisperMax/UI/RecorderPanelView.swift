@@ -60,7 +60,17 @@ struct RecorderPanelView: View {
                         isError: controller.phase.isErrorPhase,
                         transcribingStartTime: controller.transcribingAnimationStartTime
                     )
-                        .frame(height: waveHeight)
+                    .frame(height: waveHeight)
+                    .overlay {
+                        if let notice = controller.learnedNotice {
+                            HStack(spacing: 12) {
+                                Text("Learned \(notice.pair.preferred)")
+                                Button("Undo", action: controller.undoLearnedCorrection)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(RecorderTheme.waveBottom)
+                        }
+                    }
 
                     Rectangle()
                         .fill(Color.white.opacity(0.09))

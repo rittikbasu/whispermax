@@ -75,6 +75,21 @@ final class TextInsertionService {
         var outcome: InsertionOutcome { landing == .notLanded ? .notLanded : .pasted }
     }
 
+    private struct FieldWatch {
+        let field: AXUIElement
+        let span: PastedSpan
+        var latest: String
+        let observer: AXObserver?
+        let activation: NSObjectProtocol
+        let poll: Task<Void, Never>
+        let complete: (Correction) -> Void
+    }
+
+    private var fieldWatch: FieldWatch?
+    private var learnsFromCorrections: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "LearnFromCorrections") == nil || defaults.bool(forKey: "LearnFromCorrections")
+    }
     private var pendingPasteboardRestore: PendingPasteboardRestore?
     private var accessibilityTreeProbedProcesses = Set<pid_t>()
     private var inserting = false
@@ -95,7 +110,9 @@ final class TextInsertionService {
         )
     }
 
-    func insert(_ text: String, dictionary: [WordDictionaryEntry], log: Bool = false) async throws -> Result {
+    func insert(
+        _ text: String, dictionary: [WordDictionaryEntry], log: Bool = false, onCorrection: ((Correction) -> Void)? = nil
+    ) async throws -> Result {
         while inserting {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -110,7 +127,8 @@ final class TextInsertionService {
         let field = focusedElement(in: app)
         let focus = field.map(captureFocusedElementSnapshot)
         let looksLikeText = focusSnapshotLooksLikeTextInsertionTarget(focus)
-        let before = field.flatMap { looksLikeText ? fingerprint($0) : nil }
+        let mayRead = looksLikeText && field.map { permitsTextRead(in: app, field: $0, snapshot: focus) } == true
+        let before = field.flatMap { mayRead ? fingerprint($0) : nil }
         let canCheckLanding = looksLikeText && field.map(hasWritableTextAttributes(on:)) == true
         var pasteText = text
         if let field, let selection = before?.selection,
@@ -120,13 +138,15 @@ final class TextInsertionService {
             pasteText = adjustForInsertion(text, before: String(value[..<range.lowerBound].suffix(200)),
                                            after: String(value[range.upperBound...].prefix(200)), dictionary: dictionary)
         }
-        let snapshot = looksLikeText ? takePasteboardSnapshotForTransientWrite() : nil
+        let defaults = UserDefaults.standard
+        let restoreClipboard = defaults.object(forKey: "RestoreClipboard") == nil || defaults.bool(forKey: "RestoreClipboard")
+        let snapshot = restoreClipboard && looksLikeText ? takePasteboardSnapshotForTransientWrite() : nil
         let changeCount: Int
         if let snapshot {
             changeCount = writeTransientToClipboard(pasteText)
             pendingPasteboardRestore = PendingPasteboardRestore(snapshot: snapshot, changeCount: changeCount)
         } else {
-            copyToClipboard(text)
+            copyToClipboard(restoreClipboard ? text : pasteText)
             changeCount = NSPasteboard.general.changeCount
         }
 
@@ -168,12 +188,22 @@ final class TextInsertionService {
             }
         }
         if log { appendLog(result, looksLikeText: looksLikeText) }
+        if let onCorrection, landing == .landed, learnsFromCorrections, mayRead, let field, let start = before?.selection?.location,
+           let app, isStillFocused(field, in: app), permitsTextRead(in: app, field: field),
+           let after = fingerprint(field, requireCount: true), let cursor = after.selection,
+           (0...after.count).contains(start), pasteText.utf16.count <= after.count - start,
+           (cursor.location == start + pasteText.utf16.count && cursor.length == 0
+               || cursor.location == start && cursor.length == pasteText.utf16.count),
+           let value = stringValue(for: kAXValueAttribute as CFString, on: field), value.utf16.count <= 20_000,
+           let span = PastedSpan(text: pasteText, in: value, at: start) {
+            watchCorrection(in: field, app: app, span: span, complete: onCorrection)
+        }
         return result
     }
 
-    private func fingerprint(_ field: AXUIElement) -> (count: Int, selection: CFRange?)? {
+    private func fingerprint(_ field: AXUIElement, requireCount: Bool = false) -> (count: Int, selection: CFRange?)? {
         let count = attribute(kAXNumberOfCharactersAttribute as CFString, on: field) as? Int
-            ?? stringValue(for: kAXValueAttribute as CFString, on: field)?.utf16.count
+            ?? (requireCount ? nil : stringValue(for: kAXValueAttribute as CFString, on: field)?.utf16.count)
         guard let count, (0...20_000).contains(count) else { return nil }
         var selection = CFRange()
         if let value = attribute(kAXSelectedTextRangeAttribute as CFString, on: field),
@@ -182,6 +212,101 @@ final class TextInsertionService {
             return (count, selection)
         }
         return (count, nil)
+    }
+
+    private func watchCorrection(in field: AXUIElement, app: NSRunningApplication, span: PastedSpan, complete: @escaping (Correction) -> Void) {
+        var observer: AXObserver?
+        if AXObserverCreate(app.processIdentifier, { _, _, _, context in
+            guard let context else { return }
+            let service = Unmanaged<TextInsertionService>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { service.readWatchedField() }
+        }, &observer) == .success, let observer {
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            AXObserverAddNotification(observer, field, kAXValueChangedNotification as CFString, context)
+            AXObserverAddNotification(observer, AXUIElementCreateApplication(app.processIdentifier),
+                                      kAXFocusedUIElementChangedNotification as CFString, context)
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        let activation = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.readWatchedField() }
+        }
+        var timeout: Duration = .seconds(60)
+#if DEBUG
+        if CommandLine.arguments.contains("--whispermax-e2e-learning") { timeout = .seconds(5) }
+#endif
+        let deadline = ContinuousClock.now + timeout
+        let poll = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                let next = min(deadline, ContinuousClock.now + .seconds(1))
+                do {
+                    try await Task.sleep(until: next, clock: .continuous)
+                } catch { return }
+                guard let self else { return }
+                readWatchedField()
+                if ContinuousClock.now >= deadline {
+                    finishFieldWatch()
+                    return
+                }
+            }
+        }
+        fieldWatch = FieldWatch(field: field, span: span, latest: span.text, observer: observer, activation: activation,
+                                poll: poll, complete: complete)
+    }
+
+    func stopWatchingForCorrection() {
+        readWatchedField()
+        finishFieldWatch()
+    }
+
+    private func readWatchedField() {
+        guard let watch = fieldWatch else { return }
+        guard learnsFromCorrections, let app = NSWorkspace.shared.frontmostApplication,
+              isStillFocused(watch.field, in: app),
+              permitsTextRead(in: app, field: watch.field) else {
+            finishFieldWatch()
+            return
+        }
+        guard let count = attribute(kAXNumberOfCharactersAttribute as CFString, on: watch.field) as? Int else { return }
+        guard (1...20_000).contains(count) else { finishFieldWatch(); return }
+        guard let value = stringValue(for: kAXValueAttribute as CFString, on: watch.field) else { return }
+        guard value.utf16.count <= 20_000, let edited = watch.span.edit(in: value) else { finishFieldWatch(); return }
+        fieldWatch?.latest = edited
+    }
+
+    private func finishFieldWatch() {
+        guard let watch = fieldWatch else { return }
+        fieldWatch = nil
+        watch.poll.cancel()
+        NSWorkspace.shared.notificationCenter.removeObserver(watch.activation)
+        if let observer = watch.observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        if learnsFromCorrections, let pair = correction(from: watch.span.text, to: watch.latest) {
+            watch.complete(pair)
+        }
+    }
+
+    private func isStillFocused(_ field: AXUIElement, in app: NSRunningApplication) -> Bool {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(field, &pid) == .success && pid == app.processIdentifier
+            && focusedElement(in: app).map { CFEqual(field, $0) } == true
+    }
+
+    private func permitsTextRead(in app: NSRunningApplication?, field: AXUIElement, snapshot: FocusedElementSnapshot? = nil) -> Bool {
+        guard let app, let id = app.bundleIdentifier, !IsSecureEventInputEnabled() else { return false }
+        let identity = (id + " " + (app.localizedName ?? "")).lowercased()
+        guard ![
+            "terminal", "iterm", "ghostty", "warp", "hyper", "kitty", "wezterm", "alacritty", "tabby", "rioterm", " rio",
+            "1password", "bitwarden", "keychain", "com.apple.passwords", "keepass", "dashlane", "lastpass",
+            "screensharing", "remote desktop", "remotedesktop", "com.microsoft.rdc", "windows app", "realvnc",
+            "teamviewer", "anydesk", "rustdesk", "citrix", "vmware", "parallels", "virtualbox", "utmapp",
+        ].contains(where: { identity.contains($0) }),
+              let role = snapshot?.role ?? stringValue(for: kAXRoleAttribute as CFString, on: field),
+              role != "AXSecureTextField" else { return false }
+        let subrole = snapshot?.subrole ?? stringValue(for: kAXSubroleAttribute as CFString, on: field)
+        return subrole != "AXSecureTextField"
     }
 
     private func checkLanding(in field: AXUIElement, before: (count: Int, selection: CFRange?)) async -> Landing {
@@ -221,13 +346,20 @@ final class TextInsertionService {
     }
 
 #if DEBUG
-    func focusedFieldContains(_ text: String) -> Bool? {
-        focusedElement(in: NSWorkspace.shared.frontmostApplication)
-            .flatMap { stringValue(for: kAXValueAttribute as CFString, on: $0)?.contains(text) }
+    func focusedFieldContains(_ text: String, role: String? = nil) -> Bool? {
+        let app = NSWorkspace.shared.frontmostApplication
+        guard let field = focusedElement(in: app), permitsTextRead(in: app, field: field) else { return nil }
+        if let role, stringValue(for: kAXRoleAttribute as CFString, on: field) != role { return nil }
+        if let count = attribute(kAXNumberOfCharactersAttribute as CFString, on: field) as? Int, count > 20_000 { return nil }
+        return stringValue(for: kAXValueAttribute as CFString, on: field).map { text.isEmpty || $0.contains(text) }
     }
 
     func waitForClipboardRestore() async {
         await pendingPasteboardRestore?.task?.value
+    }
+
+    func waitForFieldWatch() async {
+        await fieldWatch?.poll.value
     }
 #endif
 

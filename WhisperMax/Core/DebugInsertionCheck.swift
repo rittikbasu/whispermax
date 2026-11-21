@@ -8,12 +8,15 @@ import SwiftUI
 extension WhisperMaxApp {
     static func main() {
         let arguments = CommandLine.arguments
-        guard let option = arguments.firstIndex(of: "--whispermax-e2e") else {
+        let learning = arguments.contains("--whispermax-e2e-learning")
+        let option = arguments.firstIndex(of: "--whispermax-e2e")
+        guard learning || option != nil else {
             launchSwiftUI(Self.self)
             return
         }
 
-        guard arguments.indices.contains(option + 1) else {
+        let wav = option.flatMap { arguments.dropFirst($0 + 1).first }.map { URL(fileURLWithPath: $0) }
+        guard learning || wav != nil else {
             FileHandle.standardError.write(Data("Usage: --whispermax-e2e <path-to-wav> [expected-prefix]\n".utf8))
             exit(EXIT_FAILURE)
         }
@@ -22,8 +25,8 @@ extension WhisperMaxApp {
         app.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                try await runInsertionCheck(wav: URL(fileURLWithPath: arguments[option + 1]),
-                                            expectedPrefix: arguments.dropFirst(option + 2).first)
+                try await runInsertionCheck(wav: learning ? nil : wav,
+                                            expectedPrefix: option.flatMap { arguments.dropFirst($0 + 2).first })
                 exit(EXIT_SUCCESS)
             } catch {
                 let message = (error as? RecorderIssue)?.statusMessage ?? error.localizedDescription
@@ -38,14 +41,14 @@ extension WhisperMaxApp {
         application.main()
     }
 
-    private static func runInsertionCheck(wav: URL, expectedPrefix: String?) async throws {
+    private static func runInsertionCheck(wav: URL?, expectedPrefix: String?) async throws {
         guard AXIsProcessTrusted() else {
             throw RecorderIssue.generic("Accessibility access is required for the installed app.")
         }
 
-        let samples = try readSamples(wav)
+        let samples = try wav.map(readSamples) ?? []
         let engine = FluidSpeechProEngine(modelURL: ModelLocator.fluidSpeechProModelURL)
-        try await engine.prepare()
+        if wav != nil { try await engine.prepare() }
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -64,7 +67,8 @@ extension WhisperMaxApp {
             }
             guard prefilledField != nil else { throw RecorderIssue.generic("Could not place the cursor after the test prefix.") }
         }
-        var result = try await controller.runInsertionCheck(samples: samples, using: engine)
+        let fixedText = wav == nil ? "Please call Kworra today." : nil
+        var result = try await controller.runInsertionCheck(samples: samples, using: engine, fixedText: fixedText)
         guard let entry = library.load(limit: 1).first,
               entry.text == result["transcript"] as? String else {
             throw RecorderIssue.generic("Could not save dictation to the temporary history.")
@@ -73,6 +77,11 @@ extension WhisperMaxApp {
             var value: CFTypeRef?
             result["fieldMatchesExpectedText"] = AXUIElementCopyAttributeValue(prefilledField, kAXValueAttribute as CFString, &value) == .success
                 && (value as? String) == expectedPrefix + " " + entry.text
+        }
+        if fixedText != nil {
+            result["learnedVariant"] = WordDictionaryStore(directory: directory).load().contains {
+                $0.text == "Quorra" && $0.heardAs == ["Kworra"] && $0.learnedAt != nil
+            }
         }
 
         var json = try JSONSerialization.data(withJSONObject: result, options: .sortedKeys)

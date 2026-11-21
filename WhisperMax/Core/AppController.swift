@@ -114,7 +114,9 @@ final class AppController {
     private let libraryDirectory: URL
     private let isRender: Bool
     private var recordingPlayer: AVAudioPlayer?
-    private let wordDictionaryStore = WordDictionaryStore()
+    private let wordDictionaryStore: WordDictionaryStore
+    @ObservationIgnored private lazy var correctionLearning = wordDictionaryStore.loadLearning()
+    @ObservationIgnored private var learnedNoticeTask: Task<Void, Never>?
     private let inputDeviceService = AudioInputDeviceService()
     private let inputPreferenceStore = AudioInputPreferenceStore()
     private let updateController: AppUpdateController
@@ -145,8 +147,13 @@ final class AppController {
             } else if phase != .transcribing {
                 transcribingAnimationStartTime = nil
             }
-            phaseDidChange?(phase)
+            phaseDidChange?(panelPhase)
         }
+    }
+
+    private var panelPhase: RecordingPhase {
+        if learnedNotice != nil, phase == .ready || phase == .loadingModel { return .inserted(.pasted) }
+        return phase
     }
 
     var phaseDidChange: ((RecordingPhase) -> Void)?
@@ -301,6 +308,9 @@ final class AppController {
     var history: [TranscriptEntry] = []
     var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
+    private(set) var learnedNotice: CorrectionLearning.Learned? {
+        didSet { phaseDidChange?(panelPhase) }
+    }
     var inputDevices: [AudioInputDevice] = []
     var statusText: String = "Loading local model..."
     var modelPreparationError: String?
@@ -342,6 +352,7 @@ final class AppController {
     ) {
         self.updateController = updateController
         self.libraryDirectory = libraryDirectory
+        self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
         self.isRender = isRender
         guard !isRender else { return }
         configureInputDeviceObservation()
@@ -478,6 +489,9 @@ final class AppController {
         inputPreference = inputPreferenceStore.load()
         loadHistory()
         wordDictionary = wordDictionaryStore.load()
+        let previousLearning = correctionLearning
+        correctionLearning.discardExpired(at: .now)
+        if correctionLearning != previousLearning { wordDictionaryStore.saveLearning(correctionLearning) }
         refreshInputDevices()
         refreshPermissions()
         startPermissionMonitoring()
@@ -632,6 +646,7 @@ final class AppController {
             return
         }
 
+        insertionService.stopWatchingForCorrection()
         phase = .starting
         statusText = "Starting…"
         let stop = StopSignal()
@@ -679,14 +694,19 @@ final class AppController {
     }
 
     private func makeDictation(using engine: FluidSpeechProEngine) -> Dictation<TextInsertionService.Result> {
-        Dictation(
+        let id = UUID()
+        return Dictation(
             record: { try await self.record(until: $0) },
             transcribe: { try await self.transcribe(samples: $0, using: engine) },
             polish: { polish($0, dictionary: self.wordDictionary) },
-            insert: { try await self.insertionService.insert($0, dictionary: self.wordDictionary, log: true) },
+            insert: {
+                try await self.insertionService.insert($0, dictionary: self.wordDictionary,
+                                                       log: self.libraryDirectory == ModelLocator.appSupportDirectory) { [weak self] pair in
+                    self?.observeCorrection(pair, dictation: id)
+                }
+            },
             save: { samples, _, text, insertion in
                 self.lastTranscript = text
-                let id = UUID()
                 if let insertion {
                     let entry = TranscriptEntry(
                         id: id,
@@ -710,14 +730,50 @@ final class AppController {
         )
     }
 
+    private func observeCorrection(_ pair: Correction, dictation: UUID) {
+        let previousLearning = correctionLearning
+        let learned = correctionLearning.observe(pair, dictation: dictation, at: .now, isRealWord: { word in
+            NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
+                                                inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        }, dictionary: &wordDictionary)
+        if correctionLearning != previousLearning { wordDictionaryStore.saveLearning(correctionLearning) }
+        guard let learned else { return }
+        wordDictionaryStore.save(wordDictionary)
+        learnedNotice = learned
+        learnedNoticeTask?.cancel()
+        learnedNoticeTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            self?.learnedNotice = nil
+        }
+    }
+
+    func undoLearnedCorrection() {
+        guard let learnedNotice else { return }
+        correctionLearning.undo(learnedNotice, dictionary: &wordDictionary)
+        wordDictionaryStore.saveLearning(correctionLearning)
+        wordDictionaryStore.save(wordDictionary)
+        learnedNoticeTask?.cancel()
+        self.learnedNotice = nil
+    }
+
 #if DEBUG
-    func runInsertionCheck(samples: [Float], using engine: FluidSpeechProEngine) async throws -> [String: Any] {
+    func runInsertionCheck(samples: [Float], using engine: FluidSpeechProEngine, fixedText: String? = nil) async throws -> [String: Any] {
         wordDictionary = wordDictionaryStore.load()
         var dictation = makeDictation(using: engine)
         dictation.record = { _ in
             self.insertionService.enableExpandedAccessibilityTree()
+            if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "company.thebrowser.Browser" {
+                let deadline = ContinuousClock.now + .seconds(3)
+                while self.insertionService.focusedFieldContains("", role: "AXTextArea") != true {
+                    guard ContinuousClock.now < deadline else {
+                        throw RecorderIssue.generic("Arc's test textarea did not get focus.")
+                    }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+            }
             return samples
         }
+        if let fixedText { dictation.transcribe = { _ in fixedText } }
         guard let insertion = try await dictation.run(until: StopSignal()) else {
             throw RecorderIssue.noSpeechDetected
         }
@@ -731,6 +787,7 @@ final class AppController {
             "fieldContainsTranscript": insertionService.focusedFieldContains(lastTranscript) as Any? ?? NSNull(),
         ]
         await insertionService.waitForClipboardRestore()
+        if fixedText != nil { await insertionService.waitForFieldWatch() }
         return result
     }
 
