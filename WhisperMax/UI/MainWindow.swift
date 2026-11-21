@@ -180,6 +180,7 @@ private struct DeletionNotice: View {
     var body: some View {
         let shell = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let edge = contrast == .increased ? WindowStyle.tertiary : Color(white: 0.22)
+        let actionDescription = deletion.restoreFailed ? "Retry restoring transcripts" : "Undo deletion"
         HStack(spacing: 0) {
             Text(deletion.title)
                 .font(.system(size: size))
@@ -203,8 +204,8 @@ private struct DeletionNotice: View {
             .buttonStyle(.plain)
             .focused($focused)
             .keyboardShortcut(editing ? nil : KeyboardShortcut("z", modifiers: .command))
-            .help(editing ? "Undo deletion" : "Undo deletion (⌘Z)")
-            .accessibilityLabel(deletion.restoreFailed ? "Retry restoring transcripts" : "Undo deletion")
+            .help(editing ? actionDescription : "\(actionDescription) (⌘Z)")
+            .accessibilityLabel(actionDescription)
             .accessibilityFocused($reading, equals: .action)
         }
         .background(Color(white: 0.095), in: shell)
