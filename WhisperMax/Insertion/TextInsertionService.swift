@@ -77,6 +77,15 @@ final class TextInsertionService {
 
     private var pendingPasteboardRestore: PendingPasteboardRestore?
     private var accessibilityTreeProbedProcesses = Set<pid_t>()
+    private var inserting = false
+    private static let nonTextRoles: Set<String> = [
+        "AXList", "AXOutline", "AXTable", "AXBrowser", "AXButton", "AXWindow", "AXImage", "AXRow", "AXCell",
+        "AXMenu", "AXMenuBar", "AXCheckBox", "AXRadioButton", "AXSlider", "AXToolbar",
+    ]
+
+    init() {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
+    }
 
     func enableExpandedAccessibilityTree() {
         guard AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication,
@@ -87,7 +96,12 @@ final class TextInsertionService {
     }
 
     func insert(_ text: String, dictionary: [WordDictionaryEntry], log: Bool = false) async throws -> Result {
+        while inserting {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         try Task.checkCancellation()
+        inserting = true
+        defer { inserting = false }
         let started = ContinuousClock.now
         let app = NSWorkspace.shared.frontmostApplication
         let bundleID = app?.bundleIdentifier
@@ -129,9 +143,10 @@ final class TextInsertionService {
         }
         let landing: Landing
         if posted {
-            if let field, let before, canCheckLanding {
+            if let field, let before, canCheckLanding,
+               focusedElement(in: NSWorkspace.shared.frontmostApplication).map({ CFEqual($0, field) }) == true {
                 landing = await checkLanding(in: field, before: before)
-            } else if !looksLikeText, let role = focus?.role, role != kAXUnknownRole as String {
+            } else if !looksLikeText, let role = focus?.role, Self.nonTextRoles.contains(role) {
                 landing = .notLanded
             } else {
                 landing = .unknown

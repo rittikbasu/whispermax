@@ -1096,7 +1096,7 @@ final class AppController {
             try Task.checkCancellation()
             let recorder = AudioRecorderService(
                 deviceID: prepareInputDeviceForRecording(),
-                onDeviceLost: { stop.fire() }
+                onDeviceLost: { [weak self] in if self?.phase == .recording { stop.fire() } }
             ) { [weak self] level, duration in
                 guard let self else { return }
                 self.recordingDuration = duration
