@@ -8,29 +8,26 @@ import SwiftUI
 extension WhisperMaxApp {
     static func main() {
         let arguments = CommandLine.arguments
-        let learning = arguments.contains("--whispermax-e2e-learning")
-        let option = arguments.firstIndex(of: "--whispermax-e2e")
-        guard learning || option != nil else {
+        guard let option = arguments.firstIndex(of: "--whispermax-e2e") else {
             launchSwiftUI(Self.self)
             return
         }
-
-        let wav = option.flatMap { arguments.dropFirst($0 + 1).first }.map { URL(fileURLWithPath: $0) }
-        guard learning || wav != nil else {
-            FileHandle.standardError.write(Data("Usage: --whispermax-e2e <path-to-wav> [expected-prefix]\n".utf8))
+        guard let path = arguments.dropFirst(option + 1).first else {
+            FileHandle.standardError.write(Data("Usage: --whispermax-e2e <path-to-wav>\n".utf8))
             exit(EXIT_FAILURE)
         }
-
+        let wav = URL(fileURLWithPath: path)
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                try await runInsertionCheck(wav: learning ? nil : wav,
-                                            expectedPrefix: option.flatMap { arguments.dropFirst($0 + 2).first })
+                try await runInsertionCheck(wav: wav)
                 exit(EXIT_SUCCESS)
+            } catch let issue as RecorderIssue {
+                FileHandle.standardError.write(Data((issue.statusMessage + "\n").utf8))
+                exit(EXIT_FAILURE)
             } catch {
-                let message = (error as? RecorderIssue)?.statusMessage ?? error.localizedDescription
-                FileHandle.standardError.write(Data("WhisperMax e2e: \(message)\n".utf8))
+                FileHandle.standardError.write(Data("Insertion check failed.\n".utf8))
                 exit(EXIT_FAILURE)
             }
         }
@@ -41,47 +38,44 @@ extension WhisperMaxApp {
         application.main()
     }
 
-    private static func runInsertionCheck(wav: URL?, expectedPrefix: String?) async throws {
-        guard AXIsProcessTrusted() else {
-            throw RecorderIssue.generic("Accessibility access is required for the installed app.")
+    private static func runInsertionCheck(wav: URL) async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard AXIsProcessTrusted() else { throw RecorderIssue.generic("Accessibility is unavailable for the insertion check.") }
+        guard let pid = env["E2E_TARGET_PID"].flatMap(pid_t.init), pid > 0,
+              let bundle = env["E2E_TARGET_BUNDLE"], !bundle.isEmpty,
+              let identity = env["E2E_TARGET_IDENTITY"], !identity.isEmpty,
+              let roles = env["E2E_TARGET_ROLES"], !roles.isEmpty,
+              let owner = env["E2E_CLIPBOARD_OWNER"], let fixture = env["E2E_FIXTURE"] else {
+            throw RecorderIssue.generic("No test target was configured.")
         }
-
-        let samples = try wav.map(readSamples) ?? []
-        let engine = FluidSpeechProEngine(modelURL: ModelLocator.fluidSpeechProModelURL)
-        if wav != nil { try await engine.prepare() }
-
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fixedText: String?
+        switch fixture {
+        case "learning": fixedText = "Please call Brinlow today."
+        case "literal": fixedText = identity
+        case "prefilled": fixedText = "The answer."
+        case "audio": fixedText = nil
+        default: throw RecorderIssue.generic("Unknown insertion fixture.")
+        }
+        let samples: [Float]
+        do {
+            let header = try FileHandle(forReadingFrom: wav).read(upToCount: 12)
+            let file = try AVAudioFile(forReading: wav, commonFormat: .pcmFormatFloat32, interleaved: false)
+            guard header?.prefix(4) == Data("RIFF".utf8), header?.suffix(4) == Data("WAVE".utf8),
+                  file.length > 0 else { throw RecorderIssue.generic("The insertion check needs a readable WAV.") }
+            samples = fixedText == nil ? try readSamples(file) : []
+        } catch { throw RecorderIssue.generic("Could not read the fixture WAV.") }
+        let clipboardOwner = URL(fileURLWithPath: owner)
+        let directory = clipboardOwner.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let library = Library(directory: directory)
         let controller = AppController(libraryDirectory: directory)
-        var prefilledField: AXUIElement?
-        if let expectedPrefix {
-            var focused: CFTypeRef?
-            var range = CFRange(location: expectedPrefix.utf16.count, length: 0)
-            if AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID(), let selection = AXValueCreate(.cfRange, &range) {
-                let field = unsafeDowncast(focused, to: AXUIElement.self)
-                if AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success {
-                    prefilledField = field
-                }
-            }
-            guard prefilledField != nil else { throw RecorderIssue.generic("Could not place the cursor after the test prefix.") }
-        }
-        let fixedText = wav == nil ? "Please call Kworra today." : nil
-        var result = try await controller.runInsertionCheck(samples: samples, using: engine, fixedText: fixedText)
-        guard let entry = library.load(limit: 1).first,
-              entry.text == result["transcript"] as? String else {
+        let result = try await controller.runInsertionCheck(
+            samples: samples, using: FluidSpeechProEngine(modelURL: ModelLocator.fluidSpeechProModelURL), fixedText: fixedText,
+            pid: pid, bundleID: bundle, identity: identity, roles: Set(roles.split(separator: ",").map(String.init)),
+            clipboardOwner: clipboardOwner, prefilled: fixture == "prefilled", learning: fixture == "learning",
+            activateFrom: fixture == "literal" ? env["E2E_ACTIVATE_FROM"].flatMap(pid_t.init) : nil
+        )
+        guard let entry = Library(directory: directory).load().first, entry.text == controller.lastTranscript else {
             throw RecorderIssue.generic("Could not save dictation to the temporary history.")
-        }
-        if let prefilledField, let expectedPrefix {
-            var value: CFTypeRef?
-            result["fieldMatchesExpectedText"] = AXUIElementCopyAttributeValue(prefilledField, kAXValueAttribute as CFString, &value) == .success
-                && (value as? String) == expectedPrefix + " " + entry.text
-        }
-        if fixedText != nil {
-            result["learnedVariant"] = WordDictionaryStore(directory: directory).load().contains {
-                $0.text == "Quorra" && $0.heardAs == ["Kworra"] && $0.learnedAt != nil
-            }
         }
 
         var json = try JSONSerialization.data(withJSONObject: result, options: .sortedKeys)
@@ -89,8 +83,7 @@ extension WhisperMaxApp {
         FileHandle.standardOutput.write(json)
     }
 
-    private static func readSamples(_ wav: URL) throws -> [Float] {
-        let file = try AVAudioFile(forReading: wav, commonFormat: .pcmFormatFloat32, interleaved: false)
+    private static func readSamples(_ file: AVAudioFile) throws -> [Float] {
         guard let frames = AVAudioFrameCount(exactly: file.length), frames > 0,
               let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames) else {
             throw RecorderIssue.generic("Could not read audio frames from the WAV.")

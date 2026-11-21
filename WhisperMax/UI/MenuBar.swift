@@ -48,8 +48,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         let record = add(active ? "Stop Dictating" : "Start Dictating", #selector(toggle))
         record.isEnabled = controller.hasCompletedOnboarding && controller.microphoneGranted
             && controller.phase != .loadingModel && controller.phase != .cancellingStart && controller.phase != .transcribing
-        let key = controller.shortcutModifier.symbol
-        record.badge = NSMenuItemBadge(string: active ? key : "\(key) \(key)")
+        let key = controller.hotkeyDisplay
+        record.badge = key == "Menu Bar" ? nil
+            : NSMenuItemBadge(string: !controller.usesOptionTapShortcut || active ? key : "\(key) \(key)")
 
         let paste = add("Paste Last Transcript", #selector(pasteLast), key: "v", modifiers: [.control, .command])
         paste.isEnabled = controller.canPasteLastTranscript

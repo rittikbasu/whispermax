@@ -44,6 +44,14 @@ func migratesLegacyHistoryAndSeedsTotalsOnce() throws {
     #expect(library.totals()["2026-03-10"]?.dictations == 2)
     #expect(library.load() == entries)
     #expect(library.totals()["2026-03-10"]?.dictations == 2)
+
+    let archive = directory.appendingPathComponent("history-migrated.json")
+    try encoder.encode(entries).write(to: legacyURL)
+    try encoder.encode(entries).write(to: archive)
+    let reopened = Library(directory: directory)
+    #expect(reopened.load(retention: .oneMonth, now: day) == entries)
+    #expect(!FileManager.default.fileExists(atPath: legacyURL.path) && !FileManager.default.fileExists(atPath: archive.path))
+    #expect(reopened.totals() == library.totals())
 }
 
 @Test
@@ -80,7 +88,19 @@ func skipsGarbageHistoryLines() throws {
     library.append(entry, to: &history)
     library.append(entry, to: &history)
 
-    #expect(library.load() == [entry, entry])
+    let bytes = try Data(contentsOf: historyURL) + Data("{\"text\":\"Private fragment\"".utf8)
+    try bytes.write(to: historyURL)
+    #expect(library.load() == [entry, entry] && !library.cleanupFailed)
+    for (retention, limit): (HistoryRetention, Int?) in [(.forever, 2), (.oneMonth, nil)] {
+        library.prune(&history, retention: retention, limit: limit, now: entry.createdAt)
+        #expect(history == [entry, entry] && library.cleanupFailed)
+        let reopened = Library(directory: directory)
+        #expect(reopened.load(retention: retention, limit: limit, now: entry.createdAt) == [entry, entry])
+        #expect(reopened.cleanupFailed && reopened.totals().values.first?.dictations == 2)
+        #expect(try Data(contentsOf: historyURL) == bytes)
+    }
+    #expect(!library.replace(with: []))
+    #expect(library.clearHistory() && !library.cleanupFailed)
 }
 
 @Test
@@ -92,7 +112,7 @@ func prunesByCalendarMonthsWhenLoadingAndSaving() throws {
     let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 31, hour: 12)))
     let monthAgo = try #require(calendar.date(byAdding: .month, value: -1, to: now))
     let threeMonthsAgo = try #require(calendar.date(byAdding: .month, value: -3, to: now))
-    let entries = [threeMonthsAgo.addingTimeInterval(-1), threeMonthsAgo, monthAgo].map(makeEntry)
+    let entries = [threeMonthsAgo.addingTimeInterval(-1), threeMonthsAgo, monthAgo].map { makeEntry($0) }
     var history: [TranscriptEntry] = []
     for entry in entries { library.append(entry, to: &history) }
 
@@ -134,8 +154,8 @@ func neverRemovesTextAndAudioAndStillCountsDictations() throws {
     #expect(library.totals().values.first == DailyTotal(words: 4, seconds: 3, dictations: 2))
 }
 
-private func makeEntry(_ date: Date) -> TranscriptEntry {
-    TranscriptEntry(id: UUID(), text: "Two words", createdAt: date, duration: 1.5, outcome: .pasted,
+private func makeEntry(_ date: Date, id: UUID = UUID(), text: String = "Two words") -> TranscriptEntry {
+    TranscriptEntry(id: id, text: text, createdAt: date, duration: 1.5, outcome: .pasted,
                     insertionTargetName: nil, insertionTargetBundleIdentifier: nil, modelName: "Model")
 }
 
@@ -204,4 +224,142 @@ func keepsTwentyNewestRecordingsAsPCM() throws {
     #expect(wav.prefix(4) == Data("RIFF".utf8))
     #expect(wav[20..<36] == Data([1, 0, 1, 0, 0x80, 0x3E, 0, 0, 0, 0x7D, 0, 0, 2, 0, 16, 0]))
     #expect(wav.dropFirst(44) == Data([0, 0x80, 0, 0xC0, 0, 0, 0, 0x40, 0xFF, 0x7F]))
+}
+
+@Test
+func retainsInOrderAcrossClockChangesWithoutDroppingAnInRangeEntry() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let entries = [60, 8, 50, 6, 4].map { makeEntry(now.addingTimeInterval(-Double($0) * 86_400)) }
+    let library = Library(directory: directory)
+    var history: [TranscriptEntry] = []
+    for entry in entries { library.append(entry, to: &history) }
+
+    #expect(history == [entries[4], entries[3], entries[1], entries[2], entries[0]])
+    #expect(library.load() == history)
+    let totals = library.totals()
+    history = library.load(retention: .oneMonth, now: now)
+    #expect(history == [entries[4], entries[3], entries[1]])
+    #expect(Library(directory: directory).load() == history)
+    #expect(library.totals() == totals)
+}
+
+@Test
+func neverStopsSavingBeforeTheFailedAudioPurgeCanBeRetried() throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let library = Library(directory: directory)
+    defer {
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: library.recordingsDirectory.path)
+        try? files.removeItem(at: directory)
+    }
+    let entry = makeEntry(Date(timeIntervalSince1970: 100))
+    var history: [TranscriptEntry] = []
+    library.append(entry, to: &history)
+    library.keepRecording([0.25], id: entry.id)
+    try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: library.recordingsDirectory.path)
+
+    history = library.load(retention: .never)
+    #expect(library.cleanupFailed)
+    #expect(history.isEmpty)
+    let new = makeEntry(Date(timeIntervalSince1970: 200))
+    library.append(new, to: &history, retention: .never)
+    library.keepRecording([0.25], id: new.id, retention: .never)
+    #expect(history.isEmpty)
+    #expect(!files.fileExists(atPath: directory.appendingPathComponent("history.jsonl").path))
+    #expect(!files.fileExists(atPath: library.recordingsDirectory.appendingPathComponent("\(new.id).wav").path))
+
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: library.recordingsDirectory.path)
+    let reopened = Library(directory: directory)
+    #expect(reopened.load(retention: .never).isEmpty)
+    #expect(!reopened.cleanupFailed)
+    #expect(!files.fileExists(atPath: library.recordingsDirectory.path))
+    #expect(reopened.totals().values.first == DailyTotal(words: 4, seconds: 3, dictations: 2))
+}
+
+@Test
+func retriesUnreadableLegacyMigrationWithoutLosingPrivateDictationTotals() throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let library = Library(directory: directory)
+    defer { try? files.removeItem(at: directory) }
+    let legacy = directory.appendingPathComponent("history.json")
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let old = try encoder.encode([makeEntry(now), makeEntry(now)])
+    try old.write(to: legacy)
+    try files.setAttributes([.posixPermissions: 0], ofItemAtPath: legacy.path)
+    var history = library.load(retention: .never)
+    #expect(library.cleanupFailed)
+    library.append(makeEntry(now), to: &history, retention: .never)
+    #expect(!files.fileExists(atPath: directory.appendingPathComponent("history.jsonl").path))
+    let retry = try String(contentsOf: directory.appendingPathComponent("daily-totals-retry.json"), encoding: .utf8)
+    #expect(!retry.contains("Two words"))
+
+    try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: legacy.path)
+    try Data("broken".utf8).write(to: legacy)
+    #expect(library.load(retention: .never).isEmpty)
+    #expect(library.cleanupFailed)
+    #expect(try Data(contentsOf: legacy) == Data("broken".utf8))
+    try old.write(to: legacy)
+    for _ in 0..<2 {
+        let reopened = Library(directory: directory)
+        #expect(reopened.load(retention: .never).isEmpty)
+        #expect(!reopened.cleanupFailed)
+        #expect(reopened.totals().values.first?.dictations == 3)
+    }
+}
+
+@Test(arguments: [false, true], [nil, 2] as [Int?])
+func appendsDespiteAnInRangeSourceConflict(legacy: Bool, limit: Int?) throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let library = Library(directory: directory)
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let entries = [-3, -2, -1].map { makeEntry(now.addingTimeInterval(Double($0))) }
+    var history: [TranscriptEntry] = []
+    for entry in entries { library.append(entry, to: &history) }
+    let kept = entries[1], old = makeEntry(kept.createdAt, id: kept.id, text: "Old content")
+    #expect(library.replace(with: [kept, entries[0]]))
+    let source = directory.appendingPathComponent(legacy ? "history.json" : "history-migrated.json")
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let bytes = try encoder.encode([legacy ? old : entries[2]])
+    try bytes.write(to: source)
+
+    history = library.load(retention: .oneMonth, limit: limit, now: now)
+    #expect(history == [kept, entries[0]] && library.cleanupFailed)
+    let new = makeEntry(now)
+    library.append(new, to: &history, retention: .oneMonth, limit: limit, now: now)
+    let expected = Array([new, kept, entries[0]].prefix(limit ?? 3))
+    #expect(history == expected && !library.appendFailed)
+    let reopened = Library(directory: directory)
+    #expect(reopened.load() == expected)
+    #expect(reopened.load(retention: .oneMonth, limit: limit, now: now) == expected)
+    #expect(reopened.cleanupFailed && reopened.totals().values.first?.dictations == 4)
+    #expect(try Data(contentsOf: source) == bytes)
+}
+
+@Test(arguments: [false, true])
+func recoversMissingTotalsBeforeErasingMigratedHistory(clear: Bool) throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let library = Library(directory: directory)
+    let entries = [makeEntry(Date(timeIntervalSince1970: 100)), makeEntry(Date(timeIntervalSince1970: 101))]
+    #expect(library.replace(with: entries))
+    let archive = directory.appendingPathComponent("history-migrated.json")
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    try encoder.encode(entries).write(to: archive)
+
+    if clear { #expect(library.clearHistory()) }
+    else { #expect(library.load(retention: .never).isEmpty) }
+    #expect(!library.cleanupFailed && !library.totalsFailed)
+    #expect(!FileManager.default.fileExists(atPath: archive.path))
+    #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("history.jsonl").path))
+    let reopened = Library(directory: directory)
+    #expect(reopened.load().isEmpty && !reopened.cleanupFailed)
+    #expect(reopened.totals().values.first == DailyTotal(words: 4, seconds: 3, dictations: 2))
 }

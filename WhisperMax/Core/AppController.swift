@@ -115,7 +115,8 @@ final class AppController {
     private let isRender: Bool
     private var recordingPlayer: AVAudioPlayer?
     private let wordDictionaryStore: WordDictionaryStore
-    @ObservationIgnored private lazy var correctionLearning = wordDictionaryStore.loadLearning()
+    @ObservationIgnored private var correctionLearning = CorrectionLearning()
+    @ObservationIgnored private var dictionaryLoaded = false
     @ObservationIgnored private var learnedNoticeTask: Task<Void, Never>?
     private let inputDeviceService = AudioInputDeviceService()
     private let inputPreferenceStore = AudioInputPreferenceStore()
@@ -303,7 +304,11 @@ final class AppController {
     )
     var recordingDuration: TimeInterval = 0
     var lastTranscript: String = ""
-    var history: [TranscriptEntry] = [] { didSet { historyRevision += 1 } }
+    var history: [TranscriptEntry] {
+        get { retainedHistory }
+        set { retainedHistory = newValue }
+    }
+    private var retainedHistory: [TranscriptEntry] = [] { didSet { historyRevision += 1 } }
     private(set) var historyRevision = 0
     var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
@@ -316,6 +321,11 @@ final class AppController {
     var modelDisplayName: String = "Fluid Speech Pro"
     var modelPath: String = ""
     private(set) var historyRetention: HistoryRetention = .forever
+    private(set) var legacyHistoryLimit: Int?
+    private(set) var historyStorageMessage: String?
+    private(set) var historyRetryMessage: String?
+    private(set) var dictionaryCleanupNeeded = false
+    private(set) var dictionaryStorageMessage: String?
     var shortcutModifier: ShortcutModifier = .option {
         didSet { if !isRender { UserDefaults.standard.set(shortcutModifier.rawValue, forKey: "ShortcutModifier") } }
     }
@@ -392,17 +402,8 @@ final class AppController {
         inputPreference = inputPreferenceStore.load()
         let defaults = UserDefaults.standard
         shortcutModifier = defaults.string(forKey: "ShortcutModifier").flatMap(ShortcutModifier.init(rawValue:)) ?? .option
-        historyRetention = defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:)) ?? .forever
-        if defaults.object(forKey: "HistoryRetentionLimit") != nil {
-            defaults.set(historyRetention.rawValue, forKey: "HistoryRetention")
-            defaults.removeObject(forKey: "HistoryRetentionLimit")
-        }
-        history = library.load(retention: historyRetention)
-        dailyTotals = library.totals()
-        wordDictionary = wordDictionaryStore.load()
-        let previousLearning = correctionLearning
-        correctionLearning.discardExpired(at: .now)
-        if correctionLearning != previousLearning { wordDictionaryStore.saveLearning(correctionLearning) }
+        loadHistory(defaults: defaults)
+        _ = loadDictionary()
         refreshInputDevices()
         refreshPermissions()
         statusText = idleStatusText
@@ -411,6 +412,14 @@ final class AppController {
 
         startModelPreparation()
         Task { await requestInitialPermissionsIfNeeded() }
+    }
+
+    func loadHistory(defaults: UserDefaults) {
+        let retention = defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:))
+        let limit = defaults.integer(forKey: "HistoryRetentionLimit")
+        legacyHistoryLimit = retention == nil && [100, 500, 1000].contains(limit) ? limit : nil
+        historyRetention = retention ?? .forever
+        retryHistoryCleanup()
     }
 
     func refreshPermissions() {
@@ -556,7 +565,7 @@ final class AppController {
                 case .pasted:
                     statusText = insertionStatusText(targetName: insertionTargetName)
                 case .notLanded:
-                    statusText = "Didn't land. It's on your clipboard, press ⌘V."
+                    statusText = insertion.copiedOriginal ? "Didn't land. It's on your clipboard, press ⌘V." : "Didn't land."
                 }
                 phase = .inserted(insertion.outcome)
                 transitionToReady(after: 0.9)
@@ -581,9 +590,9 @@ final class AppController {
             polish: { polish($0, dictionary: self.wordDictionary) },
             insert: {
                 try await self.insertionService.insert($0, dictionary: self.wordDictionary,
-                                                       log: self.libraryDirectory == ModelLocator.appSupportDirectory) { [weak self] pair in
+                                                       log: self.libraryDirectory == ModelLocator.appSupportDirectory, onCorrection: { [weak self] pair in
                     self?.observeCorrection(pair, dictation: id)
-                }
+                })
             },
             save: { samples, _, text, insertion in
                 if self.historyRetention != .never { self.lastTranscript = text }
@@ -598,25 +607,67 @@ final class AppController {
                         insertionTargetBundleIdentifier: insertion.bundleID,
                         modelName: self.modelDisplayName
                     )
-                    self.library.append(entry, to: &self.history, retention: self.historyRetention)
-                    self.dailyTotals = self.library.totals()
+                    self.saveDictation(entry)
                 } else {
-                    self.library.prune(&self.history, retention: self.historyRetention)
+                    self.library.prune(&self.retainedHistory, retention: self.historyRetention, limit: self.legacyHistoryLimit)
+                    self.updateHistoryStorageStatus()
                 }
                 self.library.keepRecording(samples, id: id, retention: self.historyRetention)
             }
         )
     }
 
+    private func loadDictionary() -> Bool {
+        if dictionaryLoaded {
+            if dictionaryCleanupNeeded { retryDictionaryCleanup() }
+            return true
+        }
+        do {
+            var state = try wordDictionaryStore.load()
+            wordDictionary = state.entries
+            correctionLearning = state.learning
+            dictionaryLoaded = true
+            dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
+            dictionaryStorageMessage = nil
+            state.learning.discardExpired(at: .now)
+            if state.learning != correctionLearning { _ = saveDictionary(state.entries, learning: state.learning) }
+            return true
+        } catch {
+            dictionaryStorageMessage = "Could not load the dictionary. Changes were not saved."
+            return false
+        }
+    }
+
+    private func saveDictionary(_ entries: [WordDictionaryEntry], learning: CorrectionLearning? = nil) -> Bool {
+        let learning = learning ?? correctionLearning
+        do {
+            try wordDictionaryStore.save(.init(entries: entries, learning: learning))
+            dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
+            wordDictionary = entries
+            correctionLearning = learning
+            dictionaryStorageMessage = nil
+            return true
+        } catch {
+            dictionaryStorageMessage = "Could not save dictionary changes. Try again."
+            return false
+        }
+    }
+
+    func retryDictionaryCleanup() {
+        wordDictionaryStore.retryCleanup()
+        dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
+    }
+
     private func observeCorrection(_ pair: Correction, dictation: UUID) {
-        let previousLearning = correctionLearning
-        let learned = correctionLearning.observe(pair, dictation: dictation, at: .now, isRealWord: { word in
+        guard loadDictionary() else { return }
+        var learning = correctionLearning
+        var entries = wordDictionary
+        let learned = learning.observe(pair, dictation: dictation, at: .now, isRealWord: { word in
             NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
                                                 inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
-        }, dictionary: &wordDictionary)
-        if correctionLearning != previousLearning { wordDictionaryStore.saveLearning(correctionLearning) }
-        guard let learned else { return }
-        wordDictionaryStore.save(wordDictionary)
+        }, dictionary: &entries)
+        guard learning != correctionLearning || learned != nil, saveDictionary(entries, learning: learning),
+              let learned else { return }
         learnedNotice = learned
         learnedNoticeTask?.cancel()
         learnedNoticeTask = Task { @MainActor [weak self] in
@@ -627,46 +678,108 @@ final class AppController {
 
     func undoLearnedCorrection() {
         guard let learnedNotice else { return }
-        correctionLearning.undo(learnedNotice, dictionary: &wordDictionary)
-        wordDictionaryStore.saveLearning(correctionLearning)
-        wordDictionaryStore.save(wordDictionary)
+        var learning = correctionLearning
+        var entries = wordDictionary
+        learning.undo(learnedNotice, dictionary: &entries)
         learnedNoticeTask?.cancel()
+        guard saveDictionary(entries, learning: learning) else { return }
         self.learnedNotice = nil
     }
 
 #if DEBUG
-    func runInsertionCheck(samples: [Float], using engine: FluidSpeechProEngine, fixedText: String? = nil) async throws -> [String: Any] {
-        wordDictionary = wordDictionaryStore.load()
-        var dictation = makeDictation(using: engine)
-        dictation.record = { _ in
-            self.insertionService.enableExpandedAccessibilityTree()
-            if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "company.thebrowser.Browser" {
-                let deadline = ContinuousClock.now + .seconds(3)
-                while self.insertionService.focusedFieldContains("", role: "AXTextArea") != true {
-                    guard ContinuousClock.now < deadline else {
-                        throw RecorderIssue.generic("Arc's test textarea did not get focus.")
-                    }
-                    try await Task.sleep(for: .milliseconds(100))
-                }
+    func runInsertionCheck(samples: [Float], using engine: FluidSpeechProEngine, fixedText: String?,
+                           pid: pid_t, bundleID: String, identity: String, roles: Set<String>,
+                           clipboardOwner: URL, prefilled: Bool, learning: Bool, activateFrom: pid_t?) async throws -> [String: Any] {
+        let issue = RecorderIssue.generic("The bound test focus changed.")
+        let clipboardIssue = RecorderIssue.generic("Clipboard ownership changed or its receipt is unavailable.")
+        let readReceipt = { try? String(contentsOf: clipboardOwner, encoding: .utf8) }
+        let ownsClipboard = { readReceipt().flatMap(Int.init) == NSPasteboard.general.changeCount }
+        guard loadDictionary() else { throw RecorderIssue.generic("Could not load the temporary dictionary.") }
+        let deadline = ContinuousClock.now + .seconds(10)
+        var origin = activateFrom
+        var pinnedWindow: AXUIElement?, pinnedField: AXUIElement?
+        var bound: (() -> (NSRunningApplication, AXUIElement)?)?
+        while ContinuousClock.now < deadline {
+            guard ownsClipboard() else { throw clipboardIssue }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if front == pid { origin = nil }
+            guard front == pid || (origin != nil && front == origin) else { throw issue }
+            bound = insertionService.debugTarget(pid: pid, bundleID: bundleID, identity: identity, roles: roles,
+                                                 activateFrom: origin, deadline: deadline,
+                                                 pinnedWindow: &pinnedWindow, pinnedField: &pinnedField)
+            if bound != nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard let validate = bound else { throw RecorderIssue.generic("Could not bind the marked window and matching field.") }
+        var lostFocus = false
+        let checkTarget = {
+            let target = lostFocus ? nil : validate()
+            lostFocus = target == nil
+            return target
+        }
+        let activation = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { notification in
+            let activated = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            MainActor.assumeIsolated { if activated != pid { lostFocus = true } }
+        }
+        let poll = Task { @MainActor in
+            while !Task.isCancelled && !lostFocus {
+                if validate() == nil { lostFocus = true; return }
+                try? await Task.sleep(for: .milliseconds(40))
             }
-            return samples
         }
-        if let fixedText { dictation.transcribe = { _ in fixedText } }
+        defer {
+            poll.cancel()
+            NSWorkspace.shared.notificationCenter.removeObserver(activation)
+        }
+        if fixedText == nil {
+            do { try await engine.prepare() }
+            catch { throw RecorderIssue.generic("Could not prepare the transcription model.") }
+        }
+        guard checkTarget() != nil else { throw issue }
+        guard ownsClipboard() else { throw clipboardIssue }
+        if prefilled, !insertionService.debugFieldMatches("Hello world", validate: checkTarget, moveCursor: true) {
+            throw RecorderIssue.generic("Could not verify the prefilled field and caret.")
+        }
+        var dictation = makeDictation(using: engine)
+        dictation.record = { _ in samples }
+        let transcribe = dictation.transcribe
+        dictation.transcribe = {
+            if let fixedText { return fixedText }
+            do { return try await transcribe($0) }
+            catch { throw RecorderIssue.generic("Could not transcribe the WAV.") }
+        }
+        let id = UUID()
+        dictation.insert = { text in
+            try await self.insertionService.insert(text, dictionary: self.wordDictionary, validateTarget: checkTarget,
+                mayWriteClipboard: ownsClipboard,
+                clipboardReceipt: { expected, count in
+                    guard readReceipt() == (count == nil ? String(expected) : "in-flight") else { return false }
+                    return (try? (count.map(String.init) ?? "in-flight")
+                        .write(to: clipboardOwner, atomically: true, encoding: .utf8)) != nil
+                },
+                onCorrection: learning ? { self.observeCorrection($0, dictation: id) } : nil)
+        }
         guard let insertion = try await dictation.run(until: StopSignal()) else {
-            throw RecorderIssue.noSpeechDetected
+            throw RecorderIssue.generic("The WAV yielded no dictation.")
         }
-        let result: [String: Any] = [
-            "transcript": lastTranscript,
-            "result": insertion.landing.rawValue,
-            "outcome": insertion.outcome.rawValue,
-            "bundleID": insertion.bundleID as Any? ?? NSNull(),
-            "role": insertion.role as Any? ?? NSNull(),
-            "insertMs": insertion.insertMs,
-            "fieldContainsTranscript": insertionService.focusedFieldContains(lastTranscript) as Any? ?? NSNull(),
-        ]
-        await insertionService.waitForClipboardRestore()
-        if fixedText != nil { await insertionService.waitForFieldWatch() }
-        return result
+        guard checkTarget() != nil else { throw issue }
+        guard ownsClipboard() else { throw clipboardIssue }
+        let expectedText = prefilled ? "Hello world the answer." : lastTranscript
+        let fieldMatches = insertionService.debugFieldMatches(expectedText, validate: checkTarget,
+                                                               replacement: learning ? "Please call Brynlow today." : nil)
+        let copied = insertion.copiedOriginal && ownsClipboard()
+            && NSPasteboard.general.string(forType: .string) == lastTranscript && ownsClipboard()
+        try await insertionService.waitForClipboardRestore()
+        if learning { await insertionService.waitForFieldWatch() }
+        guard checkTarget() != nil else { throw issue }
+        guard ownsClipboard() else { throw clipboardIssue }
+        let learned = try !learning || wordDictionaryStore.load().entries.contains {
+            $0.text == "Brynlow" && $0.heardAs == ["Brinlow"] && $0.learnedAt != nil
+        }
+        return ["result": insertion.landing.rawValue, "fieldMatches": fieldMatches, "copied": copied,
+                "learnedVariant": learned]
     }
 
     func runDelayedPhaseResetIntegrationCheck() async -> Bool {
@@ -700,19 +813,54 @@ final class AppController {
 
     func clearHistory() {
         discardPendingDeletion()
+        guard library.clearHistory(includingRecordings: historyRetention == .never) else {
+            historyStorageMessage = "Could not clear history. Try again."
+            return
+        }
         lastTranscript = ""
-        history.removeAll()
-        library.clearHistory()
+        retainedHistory.removeAll()
+        historyStorageMessage = nil
+        updateHistoryStorageStatus()
     }
 
-    func setHistoryRetention(_ retention: HistoryRetention) {
-        historyRetention = retention
-        UserDefaults.standard.set(retention.rawValue, forKey: "HistoryRetention")
-        if retention == .never {
-            discardPendingDeletion()
-            lastTranscript = ""
+    func setHistoryRetention(_ retention: HistoryRetention, defaults: UserDefaults = .standard) {
+        let now = Date()
+        if retention != .never,
+           legacyHistoryLimit != nil || (retention.cutoff(from: now) ?? .distantPast) < (historyRetention.cutoff(from: now) ?? .distantPast) {
+            retryHistoryCleanup()
+            guard !library.cleanupFailed, legacyHistoryLimit == nil || !library.appendFailed else { return }
         }
-        library.prune(&history, retention: retention)
+        discardPendingDeletion()
+        historyRetention = retention
+        legacyHistoryLimit = nil
+        defaults.set(retention.rawValue, forKey: "HistoryRetention")
+        defaults.removeObject(forKey: "HistoryRetentionLimit")
+        if retention == .never {
+            lastTranscript = ""
+            recordingPlayer?.stop()
+            recordingPlayer = nil
+        }
+        retryHistoryCleanup()
+    }
+
+    func retryHistoryCleanup() {
+        retainedHistory = library.load(retention: historyRetention, limit: legacyHistoryLimit)
+        updateHistoryStorageStatus()
+    }
+
+    func saveDictation(_ entry: TranscriptEntry, now: Date = Date()) {
+        library.append(entry, to: &retainedHistory, retention: historyRetention, limit: legacyHistoryLimit, now: now)
+        updateHistoryStorageStatus()
+    }
+
+    private func updateHistoryStorageStatus() {
+        dailyTotals = library.totals()
+        historyRetryMessage = [
+            library.cleanupFailed ? "Could not finish history cleanup." : nil,
+            library.appendFailed ? "Could not save the transcript." : nil,
+            library.totalsFailed ? "Could not save daily totals." : nil
+        ].compactMap { $0 }.joined(separator: " ")
+        if historyRetryMessage?.isEmpty == true { historyRetryMessage = nil }
     }
 
     func canAddWordDictionaryEntry(_ rawText: String) -> Bool {
@@ -737,51 +885,50 @@ final class AppController {
 
     func addWordDictionaryEntry(_ rawText: String) {
         let normalized = normalizedDictionaryTerm(rawText)
-        guard canAddWordDictionaryEntry(normalized) else {
+        guard loadDictionary(), canAddWordDictionaryEntry(normalized) else {
             return
         }
 
-        wordDictionary.append(
-            WordDictionaryEntry(
-                id: UUID(),
-                text: normalized,
-                createdAt: Date()
-            )
-        )
-        wordDictionaryStore.save(wordDictionary)
+        _ = saveDictionary(wordDictionary + [WordDictionaryEntry(id: UUID(), text: normalized, createdAt: Date())])
     }
 
     @discardableResult
     func updateDictionaryEntry(_ id: UUID, word: String? = nil, forms: [String]? = nil) -> Bool {
-        guard let index = wordDictionary.firstIndex(where: { $0.id == id }) else { return false }
+        guard loadDictionary(), let index = wordDictionary.firstIndex(where: { $0.id == id }) else { return false }
         let entry = wordDictionary[index]
         let word = word.map(normalizedDictionaryTerm) ?? entry.text
         guard !word.isEmpty, !wordDictionary.contains(where: {
             $0.id != id && $0.text.compare(word, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
         }) else { return false }
-        wordDictionary[index] = WordDictionaryEntry(
+        var entries = wordDictionary
+        entries[index] = WordDictionaryEntry(
             id: id, text: word, createdAt: entry.createdAt,
             heardAs: forms ?? entry.heardAs, learnedAt: entry.learnedAt
         )
-        wordDictionaryStore.save(wordDictionary)
-        return true
+        return saveDictionary(entries)
     }
 
     func fixWord(in entry: TranscriptEntry, range: NSRange, replacement: String) {
         let word = normalizedDictionaryTerm(replacement)
-        guard !word.isEmpty, let index = history.firstIndex(where: { $0.id == entry.id }),
-              history[index].text == entry.text, let range = Range(range, in: entry.text) else { return }
+        guard loadDictionary(), !word.isEmpty, let index = retainedHistory.firstIndex(where: { $0.id == entry.id }),
+              retainedHistory[index].text == entry.text, let range = Range(range, in: entry.text) else { return }
         var corrected = entry.text
         corrected.replaceSubrange(range, with: word)
-        recordCorrection(word, for: String(entry.text[range]), in: &wordDictionary, at: Date())
-        wordDictionaryStore.save(wordDictionary)
-        history[index] = TranscriptEntry(
+        var entries = wordDictionary
+        recordCorrection(word, for: String(entry.text[range]), in: &entries, at: Date())
+        guard saveDictionary(entries) else { return }
+        var revised = retainedHistory
+        revised[index] = TranscriptEntry(
             id: entry.id, text: corrected, createdAt: entry.createdAt, duration: entry.duration,
             outcome: entry.outcome, insertionTargetName: entry.insertionTargetName,
             insertionTargetBundleIdentifier: entry.insertionTargetBundleIdentifier, modelName: entry.modelName
         )
+        guard library.replace(with: revised) else {
+            historyStorageMessage = "Could not save the transcript. Try again."
+            return
+        }
+        retainedHistory = revised
         if index == 0 && lastTranscript == entry.text { lastTranscript = corrected }
-        library.replace(with: history)
     }
 
     func recordingURL(for entry: TranscriptEntry) -> URL? {
@@ -797,22 +944,20 @@ final class AppController {
     }
 
     func deleteWordDictionaryEntry(_ entry: WordDictionaryEntry) {
-        wordDictionary.removeAll { $0.id == entry.id }
-        wordDictionaryStore.save(wordDictionary)
+        guard loadDictionary() else { return }
+        _ = saveDictionary(wordDictionary.filter { $0.id != entry.id })
     }
 
     func deleteEntry(_ entry: TranscriptEntry) {
-        history.removeAll { $0.id == entry.id }
-        library.replace(with: history)
-
-        if let pendingTranscriptDeletion {
-            self.pendingTranscriptDeletion = PendingTranscriptDeletion(
-                entries: pendingTranscriptDeletion.entries + [entry]
-            )
-        } else {
-            pendingTranscriptDeletion = PendingTranscriptDeletion(entries: [entry])
+        guard retainedHistory.contains(where: { $0.id == entry.id }) else { return }
+        let remaining = retainedHistory.filter { $0.id != entry.id }
+        guard library.replace(with: remaining) else {
+            historyStorageMessage = "Could not delete the transcript. Try again."
+            return
         }
-
+        retainedHistory = remaining
+        historyStorageMessage = nil
+        pendingTranscriptDeletion = PendingTranscriptDeletion(entries: (pendingTranscriptDeletion?.entries ?? []) + [entry])
         schedulePendingDeletionDismissal()
     }
 
@@ -821,11 +966,17 @@ final class AppController {
             return
         }
 
+        var restored = (retainedHistory + pendingTranscriptDeletion.entries).sorted { $0.createdAt > $1.createdAt }
+        if let cutoff = historyRetention.cutoff(from: Date()) { restored.removeAll { $0.createdAt < cutoff } }
+        if let limit = legacyHistoryLimit, restored.count > limit { restored.removeSubrange(limit...) }
+        guard library.replace(with: restored) else {
+            pendingDeleteResetTask?.cancel()
+            historyStorageMessage = "Could not restore the transcript. Try again."
+            return
+        }
+        retainedHistory = restored
+        historyStorageMessage = nil
         discardPendingDeletion()
-        history.append(contentsOf: pendingTranscriptDeletion.entries)
-        history.sort { $0.createdAt > $1.createdAt }
-        library.prune(&history, retention: historyRetention)
-        library.replace(with: history)
     }
 
     func copy(_ entry: TranscriptEntry) {

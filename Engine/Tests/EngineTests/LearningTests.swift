@@ -88,3 +88,28 @@ func undoRemovesOnlyTheLearnedVariantAndBlocksThePair() throws {
 func similarity(heard: String, preferred: String, expected: Bool) {
     #expect(correctionsSoundSimilar(heard, preferred) == expected)
 }
+
+@Test
+func preservesThePhraseAndLeavesOrdinaryCloudAlone() throws {
+    let pair = try #require(correction(from: "Use cloud garden today.", to: "Use Claude Garden today."))
+    #expect(pair.heard == "cloud garden")
+    #expect(pair.preferred == "Claude Garden")
+    var learning = CorrectionLearning()
+    var dictionary: [WordDictionaryEntry] = []
+    #expect(learning.observe(pair, dictation: UUID(), at: .now, isRealWord: { _ in true }, dictionary: &dictionary) == nil)
+    #expect(learning.observe(pair, dictation: UUID(), at: .now, isRealWord: { _ in true }, dictionary: &dictionary) != nil)
+    #expect(polish("The cloud blocks the sun. Use cloud garden here.", dictionary: dictionary)
+            == "The cloud blocks the sun. Use Claude Garden here.")
+}
+
+@Test
+func coalescesRepeatedCorrectionsAndRejectsMixedOrAmbiguousEdits() throws {
+    let repeated = try #require(correction(from: "Check the cash and then the cash again.",
+                                           to: "Check the cache and then the cache again."))
+    #expect(repeated == correction(from: "Check the cash again.", to: "Check the cache again."))
+    #expect(correction(from: "Call Brinlow and then Kordel.", to: "Call Brynlow and then Kerdel.") == nil)
+    #expect(correction(from: "Let's visit Brinlow", to: "Let's visit Brynlow at") == nil)
+    let joined = try #require(correction(from: "Let's visit Brin Lowe today.", to: "Let's visit Brynlow today."))
+    #expect(joined.heard == "Brin Lowe")
+    #expect(joined.preferred == "Brynlow")
+}

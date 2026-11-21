@@ -244,7 +244,8 @@ final class GlobalHotkeyMonitor {
         modifierTapDetector.modifier = controller.shortcutModifier
         let pressed = Set(ShortcutModifier.allCases.filter { event.modifierFlags.contains($0.eventFlag) })
         if modifierTapDetector.modifiersChanged(
-            to: pressed, key: key, at: event.timestamp, recording: controller.phase == .recording
+            to: pressed, key: key, at: event.timestamp,
+            recording: controller.phase == .recording || controller.phase == .starting
         ) != nil {
             triggerToggle()
         }

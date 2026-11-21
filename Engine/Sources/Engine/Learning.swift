@@ -52,29 +52,53 @@ public func correction(from pasted: String, to edited: String) -> Correction? {
     func words(in text: String) -> [(key: String, range: Range<String.Index>)] {
         wordPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
             guard let range = Range(match.range, in: text) else { return nil }
-            return (similarityKey(String(text[range])), range)
+            return (String(text[range].filter { $0.isLetter || $0.isNumber }), range)
         }
     }
 
-    var old = words(in: pasted)[...]
-    var new = words(in: edited)[...]
-    var hasNeighbour = false
-    while let first = old.first, first.key == new.first?.key {
-        old.removeFirst()
-        new.removeFirst()
-        hasNeighbour = true
+    let old = words(in: pasted), new = words(in: edited)
+    var i = 0, j = 0, hasNeighbour = false
+    var result: Correction?
+    func phrase(_ text: String, _ ranges: [Range<String.Index>]) -> String {
+        text[ranges.first!.lowerBound..<ranges.last!.upperBound].split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
-    while let last = old.last, last.key == new.last?.key {
-        old.removeLast()
-        new.removeLast()
-        hasNeighbour = true
-    }
-    guard hasNeighbour, (1...3).contains(old.count), (1...3).contains(new.count) else { return nil }
 
-    let heard = pasted[old.first!.range.lowerBound..<old.last!.range.upperBound].split(whereSeparator: \.isWhitespace).joined(separator: " ")
-    let preferred = edited[new.first!.range.lowerBound..<new.last!.range.upperBound].split(whereSeparator: \.isWhitespace).joined(separator: " ")
-    guard correctionsSoundSimilar(heard, preferred) else { return nil }
-    return Correction(heard: heard, preferred: preferred)
+    while i < old.count || j < new.count {
+        if i < old.count, j < new.count, old[i].key == new[j].key {
+            i += 1; j += 1; hasNeighbour = true
+            continue
+        }
+        guard i < old.count, j < new.count else { return nil }
+        var end: (Int, Int)?
+        for a in (i + 1)...min(i + 3, old.count) {
+            for b in (j + 1)...min(j + 3, new.count) {
+                guard (a == old.count && b == new.count)
+                    || (a < old.count && b < new.count && old[a].key == new[b].key),
+                    !old[i..<a].contains(where: { word in new[j..<b].contains { $0.key == word.key } })
+                else { continue }
+                guard end == nil else { return nil }
+                end = (a, b)
+            }
+        }
+        guard let (a, b) = end else { return nil }
+        let heard = phrase(pasted, old[i..<a].map(\.range))
+        let preferred = phrase(edited, new[j..<b].map(\.range))
+        defer { i = a; j = b }
+        if similarityKey(heard) == similarityKey(preferred) { continue }
+        guard correctionsSoundSimilar(heard, preferred) else { return nil }
+        if a - i != b - j {
+            let ranges = a - i > b - j ? old[i..<a].map(\.range) : new[j..<b].map(\.range)
+            let (text, other) = a - i > b - j ? (pasted, preferred) : (edited, heard)
+            for cut in 1..<ranges.count {
+                if correctionsSoundSimilar(phrase(text, Array(ranges.prefix(cut))), other)
+                    || correctionsSoundSimilar(phrase(text, Array(ranges.suffix(cut))), other) { return nil }
+            }
+        }
+        let pair = Correction(heard: heard, preferred: preferred)
+        if let result, !result.matches(pair) { return nil }
+        result = pair
+    }
+    return hasNeighbour ? result : nil
 }
 
 private func similarityKey(_ form: String) -> String {

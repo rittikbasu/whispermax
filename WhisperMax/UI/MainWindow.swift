@@ -32,6 +32,39 @@ struct MainWindow: View {
                           selection: controller.sidebarSelection, searching: controller.isSearchingHistory,
                           query: $query, resultCount: $resultCount, displayedCount: resultCount)
         }
+        .overlay(alignment: .bottomTrailing) {
+            VStack(alignment: .trailing, spacing: 6) {
+                if let message = controller.historyStorageMessage {
+                    Text(message).padding(10).background(WindowStyle.raised, in: WindowStyle.row)
+                }
+                if let message = controller.historyRetryMessage {
+                    HStack {
+                        Text(message)
+                        Button("Retry", action: controller.retryHistoryCleanup)
+                    }
+                    .padding(10).background(WindowStyle.raised, in: WindowStyle.row)
+                }
+                if let message = controller.dictionaryStorageMessage { Text(message).padding(10).background(WindowStyle.raised, in: WindowStyle.row) }
+                if controller.dictionaryCleanupNeeded {
+                    HStack {
+                        Text("Could not remove old dictionary learning data.")
+                        Button("Retry", action: controller.retryDictionaryCleanup)
+                    }
+                    .padding(10).background(WindowStyle.raised, in: WindowStyle.row)
+                }
+                if let deletion = controller.pendingTranscriptDeletion {
+                    HStack(spacing: 12) {
+                        Text(deletion.title)
+                        Button("Undo", action: controller.undoPendingDeletion)
+                            .keyboardShortcut("z", modifiers: .command)
+                    }
+                    .padding(10)
+                    .background(WindowStyle.raised, in: WindowStyle.row)
+                }
+            }
+            .font(WindowStyle.small)
+            .padding(16)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in today = Date() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             if (notification.object as? NSWindow)?.toolbar?.identifier == "MainWindow" {
@@ -118,6 +151,7 @@ final class MainWindowChrome: NSObject, NSToolbarDelegate, NSSearchFieldDelegate
     private var query: Binding<String>?
     private var resultCount: Binding<Int?>?
     private var searching = false
+    private var searchKeyMonitor: Any?
     private weak var window: NSWindow?
     private var initialFrame: NSRect?
     private var configuredOnboarding: Bool?
@@ -193,13 +227,26 @@ final class MainWindowChrome: NSObject, NSToolbarDelegate, NSSearchFieldDelegate
             }
             if searching {
                 window?.makeFirstResponder(searchField)
+                searchKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self, event.window === self.window else { return event }
+                    return self.handleSearchUndo(event) ? nil : event
+                }
             } else {
+                if let searchKeyMonitor { NSEvent.removeMonitor(searchKeyMonitor) }
+                searchKeyMonitor = nil
                 self.query = nil
                 resultCount = nil
                 window?.makeFirstResponder(nil)
             }
         }
         resizeSearch()
+    }
+
+    func handleSearchUndo(_ event: NSEvent) -> Bool {
+        guard controller.pendingTranscriptDeletion != nil, event.charactersIgnoringModifiers == "z",
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return false }
+        controller.undoPendingDeletion()
+        return true
     }
 
     @objc private func resizeSearch() {

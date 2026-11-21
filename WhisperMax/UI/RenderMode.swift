@@ -35,6 +35,9 @@ enum RenderMode {
         app.appearance = NSAppearance(named: .darkAqua)
         let calendar = Calendar.current
         let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 12))!
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let first = id(1)
         let selection = (fixText as NSString).range(of: "cloud code")
         let scenes: [Scene] = [
@@ -53,24 +56,28 @@ enum RenderMode {
             .init(name: "settings", page: .settings),
             .init(name: "settings-bluetooth", page: .settings, bluetooth: true),
             .init(name: "search-results", search: "pipeline"),
+            .init(name: "search-deletion", search: "pipeline"),
             .init(name: "search-empty", search: "not in any transcript")
         ]
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for scene in scenes {
                 try autoreleasepool {
-                    try render(scene, now: now, in: directory)
+                    try render(scene, now: now, in: directory, defaults: defaults)
                 }
             }
             checkMenu(in: directory)
+            try checkRetention(in: directory, now: now, defaults: defaults)
         } catch {
             FileHandle.standardError.write(Data("Render failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
     }
 
-    private static func render(_ scene: Scene, now: Date, in directory: URL) throws {
-        let controller = AppController(libraryDirectory: directory, isRender: true)
+    private static func render(_ scene: Scene, now: Date, in directory: URL, defaults: UserDefaults) throws {
+        let scratch = directory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let controller = AppController(libraryDirectory: scratch, isRender: true)
         controller.hasCompletedOnboarding = true
         controller.microphoneGranted = true
         controller.accessibilityGranted = true
@@ -94,6 +101,11 @@ enum RenderMode {
         }
         controller.history = entries(for: scene, now: now)
         if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
+        let deleted = scene.name == "search-deletion" ? controller.history.first : nil
+        if let deleted {
+            precondition(Library(directory: scratch).replace(with: controller.history))
+            controller.deleteEntry(deleted)
+        }
         let matches = scene.search.map { SearchResults.find($0, in: controller.history) }
         let start = ContinuousClock.now
         let size = MainWindowChrome.initialSize
@@ -110,7 +122,7 @@ enum RenderMode {
             fixedDate: now, scene: scene.history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
             chrome: chrome, renderLogin: true, initialMatches: matches ?? [],
             query: scene.search ?? "", resultCount: matches?.count
-        ).environment(controller).environment(\.locale, Locale(identifier: "en_US")))
+        ).environment(controller).environment(\.locale, Locale(identifier: "en_US")).defaultAppStorage(defaults))
         hosting.sizingOptions = []
         window.contentView = hosting
         let frame = window.contentView!.superview!
@@ -132,6 +144,17 @@ enum RenderMode {
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
         if scene.entryCount == 50_000, CommandLine.arguments.contains("--whispermax-search-timing") {
             measureSearch(controller, chrome: chrome, frame: frame, bitmap: bitmap)
+        }
+        if let deleted {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                         timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                         characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6)!
+            precondition(!controller.history.contains(deleted) && controller.pendingTranscriptDeletion != nil)
+            precondition(chrome.handleSearchUndo(event))
+            precondition(controller.history.contains(deleted) && controller.isSearchingHistory
+                         && controller.pendingTranscriptDeletion == nil)
+            precondition(Library(directory: scratch).load().contains(deleted))
+            print("Search deletion: Command-Z restored the result without dismissing search")
         }
         window.close()
     }
@@ -206,11 +229,67 @@ enum RenderMode {
         controller.accessibilityGranted = false
         bar.menuNeedsUpdate(menu)
         precondition(titles().dropLast().last == "Accessibility Is Off…")
+        precondition(menu.items[0].badge?.stringValue == "⌃⌥⇧ Space")
+        controller.setGlobalHotkeyRegistrationFailure(status: 1)
+        bar.menuNeedsUpdate(menu)
+        precondition(menu.items[0].badge == nil && controller.hotkeyDisplay == "Menu Bar")
         controller.accessibilityGranted = true
         controller.microphoneGranted = false
         bar.menuNeedsUpdate(menu)
         precondition(titles().dropLast().last == "Microphone Is Off…")
         print("Native menu: item order, shortcut labels and equivalents, checked Automatic, and both permission items passed")
+    }
+
+    private static func checkRetention(in output: URL, now: Date, defaults: UserDefaults) throws {
+        let files = FileManager.default
+        let scratch = output.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: scratch) }
+        let controller = AppController(libraryDirectory: scratch, isRender: true)
+        let history = entries(for: .init(name: "retention", entryCount: 104), now: now)
+        controller.loadHistory(defaults: defaults)
+        for entry in history.dropFirst(3).reversed() { controller.saveDictation(entry, now: now) }
+        precondition(controller.historyRetention == .forever && Library(directory: scratch).load().count == 101)
+
+        defaults.set(100, forKey: "HistoryRetentionLimit")
+        let reopened = AppController(libraryDirectory: scratch, isRender: true)
+        reopened.loadHistory(defaults: defaults)
+        precondition(reopened.legacyHistoryLimit == 100 && Library(directory: scratch).load() == Array(history[3..<103]))
+        reopened.deleteEntry(history[3])
+        reopened.saveDictation(history[2], now: now)
+        reopened.undoPendingDeletion()
+        precondition(Library(directory: scratch).load() == Array(history[2..<102]))
+        reopened.setHistoryRetention(.forever, defaults: defaults)
+        precondition(reopened.legacyHistoryLimit == nil && reopened.history == Array(history[2..<102]))
+
+        let jsonl = scratch.appendingPathComponent("history.jsonl")
+        let totalsURL = scratch.appendingPathComponent("daily-totals.json")
+        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: jsonl.path)
+        reopened.saveDictation(history[1], now: now)
+        precondition(reopened.historyRetryMessage?.contains("save the transcript") == true && reopened.history.count == 100)
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: jsonl.path)
+        let goodTotals = reopened.dailyTotals
+        let saved = try Data(contentsOf: totalsURL)
+        try Data("broken".utf8).write(to: totalsURL)
+        reopened.saveDictation(history[0], now: now)
+        precondition(reopened.historyRetryMessage?.contains("save daily totals") == true && reopened.dailyTotals == goodTotals)
+        try saved.write(to: totalsURL)
+        let repaired = Library(directory: scratch)
+        precondition(repaired.load() == Array(history.prefix(102)))
+        reopened.retryHistoryCleanup()
+        precondition(reopened.historyRetryMessage == nil)
+        precondition(repaired.totals().values.reduce(0) { $0 + $1.dictations } == 104)
+
+        reopened.deleteEntry(history[1])
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: scratch.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path) }
+        reopened.clearHistory()
+        precondition(reopened.historyStorageMessage != nil && reopened.history.count == 101 && reopened.pendingTranscriptDeletion == nil)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path)
+        reopened.clearHistory()
+        reopened.undoPendingDeletion()
+        let last = Library(directory: scratch)
+        precondition(reopened.historyStorageMessage == nil && last.load().isEmpty && last.totals() == repaired.totals())
+        print("Storage: 101 uncapped, capped load/append/Undo leave 100, Forever preserves the cap's deletions; append, totals and Clear failures recover")
     }
 
     private static func totals(_ days: Int, now: Date) -> [String: DailyTotal] {

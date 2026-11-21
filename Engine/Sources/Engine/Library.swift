@@ -76,7 +76,7 @@ public enum HistoryRetention: String, CaseIterable {
         }
     }
 
-    fileprivate func cutoff(from now: Date) -> Date? {
+    public func cutoff(from now: Date) -> Date? {
         switch self {
         case .forever: nil
         case .threeMonths: Calendar.current.date(byAdding: .month, value: -3, to: now)
@@ -111,124 +111,236 @@ public final class Library {
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
-    public func load(retention: HistoryRetention = .forever, now: Date = Date()) -> [TranscriptEntry] {
-        var entries = readEntries()
-        prune(&entries, retention: retention, now: now)
+    public private(set) var cleanupFailed = false
+    public private(set) var totalsFailed = false
+    public var appendFailed: Bool { !pendingText.isEmpty }
+    private var loadedWithBounds: Bool?
+    private var pendingText: [TranscriptEntry] = []
+    private var bufferedTotals: [String: DailyTotal] = [:]
+    private var lastTotals: [String: DailyTotal] = [:]
+    private var legacyURL: URL { directory.appendingPathComponent("history.json") }
+    private var archiveURL: URL { directory.appendingPathComponent("history-migrated.json") }
+    private var retryURL: URL { directory.appendingPathComponent("daily-totals-retry.json") }
+
+    private struct TotalsRetry: Codable {
+        var pending: [String: DailyTotal] = [:]
+        var commit: [String: DailyTotal]?
+    }
+
+    public func load(retention: HistoryRetention = .forever, limit: Int? = nil, now: Date = Date()) -> [TranscriptEntry] {
+        loadedWithBounds = nil
+        var entries: [TranscriptEntry] = []
+        prune(&entries, retention: retention, limit: limit, now: now)
         return entries
     }
 
-#if DEBUG
-    public func load(limit: Int) -> [TranscriptEntry] {
-        Array(readEntries().prefix(limit))
-    }
-#endif
-
-    private func readEntries() -> [TranscriptEntry] {
-        let legacyURL = directory.appendingPathComponent("history.json")
-        if !fileManager.fileExists(atPath: historyURL.path),
-           let data = try? Data(contentsOf: legacyURL),
-           let entries = try? decoder.decode([TranscriptEntry].self, from: data) {
-            replace(with: entries)
-            if fileManager.fileExists(atPath: historyURL.path) {
-                if !fileManager.fileExists(atPath: totalsURL.path) {
-                    let totals = Dictionary(grouping: entries, by: { dayFormatter.string(from: $0.createdAt) })
-                        .mapValues { day in
-                            DailyTotal(
-                                words: day.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count },
-                                seconds: day.reduce(0) { $0 + $1.duration },
-                                dictations: day.count
-                            )
-                        }
-                    if let data = try? encoder.encode(totals) {
-                        try? data.write(to: totalsURL, options: .atomic)
-                    }
+    public func prune(_ entries: inout [TranscriptEntry], retention: HistoryRetention,
+                      limit: Int? = nil, now: Date = Date()) {
+        let cutoff = retention.cutoff(from: now)
+        func keep(_ entry: TranscriptEntry) -> Bool {
+            retention != .never && (cutoff.map { entry.createdAt >= $0 } ?? true)
+        }
+        pendingText.removeAll { !keep($0) }
+        let bounded = cutoff != nil || limit != nil
+        if loadedWithBounds == nil || cleanupFailed || totalsFailed || retention == .never || (bounded && loadedWithBounds == false) {
+            let (clean, canAppend) = reconcile(&entries, clearing: retention == .never, cleanArchive: bounded,
+                                               limit: limit, keep: keep)
+            cleanupFailed = !clean
+            if retention == .never && !remove(recordingsDirectory) { cleanupFailed = true }
+            loadedWithBounds = bounded
+            guard canAppend else { return }
+        } else {
+            let totalsSaved = saveTotals(seeding: { [] })
+            if entries.count > (limit ?? Int.max) || entries.last.map({ !keep($0) }) == true {
+                entries = Array(entries.lazy.filter(keep).prefix(limit ?? Int.max))
+                cleanupFailed = !writeEntries(entries)
+            }
+            guard !cleanupFailed, totalsSaved || !lastTotals.isEmpty else { return }
+        }
+        while let entry = pendingText.first {
+            let index = entries.firstIndex { $0.createdAt <= entry.createdAt } ?? entries.endIndex
+            if let limit, entries.count == limit {
+                if index < limit {
+                    var kept = Array(entries.dropLast())
+                    kept.insert(entry, at: index)
+                    guard writeEntries(kept) else { return }
+                    entries = kept
                 }
-                try? fileManager.removeItem(at: legacyURL)
+            } else {
+                guard appendLine(entry) else { return }
+                entries.insert(entry, at: index)
             }
-        }
-
-        guard let data = try? Data(contentsOf: historyURL) else { return [] }
-        return data.split(separator: 0x0A).reversed().compactMap {
-            try? decoder.decode(TranscriptEntry.self, from: $0)
+            pendingText.removeFirst()
         }
     }
 
-    public func prune(_ entries: inout [TranscriptEntry], retention: HistoryRetention, now: Date = Date()) {
-        guard let cutoff = retention.cutoff(from: now) else { return }
-        try? fileManager.removeItem(at: directory.appendingPathComponent("history-migrated.json"))
-        if retention == .never {
-            if !entries.isEmpty { entries.removeAll() }
-            try? fileManager.removeItem(at: historyURL)
-            try? fileManager.removeItem(at: directory.appendingPathComponent("history.json"))
-            try? fileManager.removeItem(at: recordingsDirectory)
-        } else if let oldest = entries.last, oldest.createdAt < cutoff {
-            var low = 0
-            var high = entries.count
-            while low < high {
-                let middle = (low + high) / 2
-                if entries[middle].createdAt >= cutoff { low = middle + 1 }
-                else { high = middle }
+    private func reconcile(_ entries: inout [TranscriptEntry], clearing: Bool, cleanArchive: Bool, limit: Int?,
+                           keep: (TranscriptEntry) -> Bool) -> (clean: Bool, canAppend: Bool) {
+        var malformed = false
+        func readCanonical() throws -> [TranscriptEntry]? {
+            guard let data = try dataIfPresent(historyURL) else { return nil }
+            let lines = data.split(separator: 0x0A)
+            let rows = lines.reversed().compactMap { try? decoder.decode(TranscriptEntry.self, from: $0) }
+            malformed = rows.count != lines.count
+            return rows.sorted { $0.createdAt > $1.createdAt }
+        }
+        var canonicalReady = false
+        do {
+            let canonical = clearing ? nil : try readCanonical()
+            entries = Array((canonical ?? []).lazy.filter(keep).prefix(limit ?? Int.max))
+            canonicalReady = canonical?.count == entries.count && !(cleanArchive && malformed)
+            let legacy = try dataIfPresent(legacyURL).map { try decoder.decode([TranscriptEntry].self, from: $0) }
+            let archive = try (!clearing && cleanArchive ? dataIfPresent(archiveURL) : nil)
+                .map { try decoder.decode([TranscriptEntry].self, from: $0) }
+            let totalsSaved = saveTotals { [self] in
+                let current = try (clearing ? readCanonical() : canonical) ?? []
+                let archived = try archive ?? dataIfPresent(archiveURL)
+                    .map { try decoder.decode([TranscriptEntry].self, from: $0) }
+                var ids: Set<UUID> = []
+                return (current + (legacy ?? []) + (archived ?? [])).filter { ids.insert($0.id).inserted }
             }
-            entries.removeSubrange(low...)
-            replace(with: entries)
+            if clearing {
+                return (totalsSaved && remove(archiveURL) && remove(legacyURL) && remove(historyURL), false)
+            }
+            let source = canonical ?? legacy?.sorted { $0.createdAt > $1.createdAt } ?? []
+            let kept = Array(source.lazy.filter(keep).prefix(limit ?? Int.max))
+            entries = kept
+            guard !(cleanArchive && malformed) else { return (false, false) }
+            if (canonical == nil && legacy != nil) || kept.count != source.count {
+                guard totalsSaved, writeEntries(kept) else { return (false, false) }
+            }
+            let canAppend = totalsSaved || !lastTotals.isEmpty
+            if (canonical != nil && legacy != nil) || archive != nil {
+                let rows = Set(source)
+                // A unique in-range row may be unmigrated or intentionally deleted. Keep the source for recovery.
+                if ((legacy ?? []) + (archive ?? [])).contains(where: { row in
+                    keep(row) && !rows.contains(row) && !(limit == kept.count && (kept.last.map { row.createdAt < $0.createdAt } ?? false))
+                }) {
+                    return (false, canAppend)
+                }
+            }
+            let clean = (archive == nil || (totalsSaved && remove(archiveURL)))
+                && (legacy == nil || (totalsSaved && remove(legacyURL)))
+            return (clean, canAppend)
+        } catch {
+            let totalsSaved = saveTotals(seeding: nil)
+            return (false, canonicalReady && totalsSaved)
         }
     }
 
-    public func clearHistory() {
-        replace(with: [])
-        try? fileManager.removeItem(at: directory.appendingPathComponent("history.json"))
-        try? fileManager.removeItem(at: directory.appendingPathComponent("history-migrated.json"))
+    @discardableResult
+    public func clearHistory(includingRecordings: Bool = false) -> Bool {
+        pendingText.removeAll()
+        var entries: [TranscriptEntry] = []
+        let (textRemoved, _) = reconcile(&entries, clearing: true, cleanArchive: true, limit: nil, keep: { _ in false })
+        loadedWithBounds = nil
+        let audioRemoved = !includingRecordings || remove(recordingsDirectory)
+        cleanupFailed = !textRemoved || !audioRemoved
+        return !cleanupFailed
+    }
+
+    private func remove(_ url: URL) -> Bool {
+        do { try fileManager.removeItem(at: url); return true }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { return true }
+        catch { return false }
     }
 
     public func append(
         _ entry: TranscriptEntry, to entries: inout [TranscriptEntry],
-        retention: HistoryRetention = .forever, now: Date = Date()
+        retention: HistoryRetention = .forever, limit: Int? = nil, now: Date = Date()
     ) {
-        if retention != .never, entry.createdAt >= (retention.cutoff(from: now) ?? .distantPast) {
-            entries.insert(entry, at: 0)
-            appendLine(entry)
-        }
-        prune(&entries, retention: retention, now: now)
-
-        let day = dayFormatter.string(from: entry.createdAt)
-        var totals = totals()
-        var total = totals[day, default: DailyTotal(words: 0, seconds: 0, dictations: 0)]
-        total.words += entry.text.split(whereSeparator: \.isWhitespace).count
-        total.seconds += entry.duration
-        total.dictations += 1
-        totals[day] = total
-        if let data = try? encoder.encode(totals) {
-            try? data.write(to: totalsURL, options: .atomic)
-        }
+        if retention != .never { pendingText.append(entry) }
+        add(entry, to: &bufferedTotals)
+        prune(&entries, retention: retention, limit: limit, now: now)
     }
 
-    private func appendLine(_ entry: TranscriptEntry) {
-        guard var line = try? encoder.encode(entry) else { return }
-        line.append(0x0A)
-        if !fileManager.fileExists(atPath: historyURL.path) {
-            try? line.write(to: historyURL, options: .atomic)
-        } else if let file = try? FileHandle(forWritingTo: historyURL) {
-            defer { try? file.close() }
-            if (try? file.seekToEnd()) != nil {
-                try? file.write(contentsOf: line)
+    private func appendLine(_ entry: TranscriptEntry) -> Bool {
+        do {
+            var line = try encoder.encode(entry)
+            line.append(0x0A)
+            if !fileManager.fileExists(atPath: historyURL.path) {
+                try line.write(to: historyURL, options: .atomic)
+            } else {
+                let file = try FileHandle(forUpdating: historyURL)
+                defer { try? file.close() }
+                let end = try file.seekToEnd()
+                if end > 0 {
+                    try file.seek(toOffset: end - 1)
+                    if try file.read(upToCount: 1)?.first != 0x0A { line.insert(0x0A, at: line.startIndex) }
+                }
+                do { try file.write(contentsOf: line) }
+                catch { try? file.truncate(atOffset: end); throw error }
             }
-        }
+            return true
+        } catch { return false }
     }
 
-    public func replace(with entries: [TranscriptEntry]) {
-        var data = Data()
-        for entry in entries.sorted(by: { $0.createdAt > $1.createdAt }).reversed() {
-            if let line = try? encoder.encode(entry) {
-                data.append(line)
+    @discardableResult
+    public func replace(with entries: [TranscriptEntry]) -> Bool {
+        !cleanupFailed && writeEntries(entries)
+    }
+
+    private func writeEntries(_ entries: [TranscriptEntry]) -> Bool {
+        do {
+            var data = Data()
+            for entry in entries.sorted(by: { $0.createdAt > $1.createdAt }).reversed() {
+                data.append(try encoder.encode(entry))
                 data.append(0x0A)
             }
-        }
-        try? data.write(to: historyURL, options: .atomic)
+            try data.write(to: historyURL, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     public func totals() -> [String: DailyTotal] {
-        guard let data = try? Data(contentsOf: totalsURL) else { return [:] }
-        return (try? decoder.decode([String: DailyTotal].self, from: data)) ?? [:]
+        if let stored = try? readTotals() { lastTotals = stored }
+        return lastTotals
+    }
+
+    private func add(_ entry: TranscriptEntry, to totals: inout [String: DailyTotal]) {
+        let total = DailyTotal(words: entry.text.split(whereSeparator: \.isWhitespace).count,
+                               seconds: entry.duration, dictations: 1)
+        totals.merge([dayFormatter.string(from: entry.createdAt): total], uniquingKeysWith: sum)
+    }
+
+    private func sum(_ a: DailyTotal, _ b: DailyTotal) -> DailyTotal {
+        DailyTotal(words: a.words + b.words, seconds: a.seconds + b.seconds, dictations: a.dictations + b.dictations)
+    }
+
+    private func saveTotals(seeding baseline: (() throws -> [TranscriptEntry])?) -> Bool {
+        totalsFailed = true
+        do {
+            var retry = try dataIfPresent(retryURL).map { try decoder.decode(TotalsRetry.self, from: $0) } ?? TotalsRetry()
+            if !bufferedTotals.isEmpty {
+                retry.pending.merge(bufferedTotals, uniquingKeysWith: sum)
+                try encoder.encode(retry).write(to: retryURL, options: .atomic)
+                bufferedTotals.removeAll()
+            }
+            let stored = try retry.commit ?? readTotals()
+            guard let seed = try (stored == nil ? baseline?() : []) else { return false }
+            var result = stored ?? [:]
+            for entry in seed { add(entry, to: &result) }
+            if !retry.pending.isEmpty {
+                result.merge(retry.pending, uniquingKeysWith: sum)
+                // Replay an absolute total after interruption; pending additions never become part of the legacy baseline.
+                try encoder.encode(TotalsRetry(commit: result)).write(to: retryURL, options: .atomic)
+            }
+            if retry.commit != nil || !retry.pending.isEmpty || !seed.isEmpty {
+                try encoder.encode(result).write(to: totalsURL, options: .atomic)
+            }
+            if stored != nil || !result.isEmpty { lastTotals = result }
+            totalsFailed = !remove(retryURL)
+            return !totalsFailed
+        } catch { return false }
+    }
+
+    private func readTotals() throws -> [String: DailyTotal]? {
+        try dataIfPresent(totalsURL).map { try decoder.decode([String: DailyTotal].self, from: $0) }
+    }
+
+    private func dataIfPresent(_ url: URL) throws -> Data? {
+        do { return try Data(contentsOf: url) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 
     public func keepRecording(_ samples: [Float], id: UUID, retention: HistoryRetention = .forever) {

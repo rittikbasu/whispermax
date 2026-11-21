@@ -68,19 +68,6 @@ struct HistoryPage: View {
                 }
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if let deletion = controller.pendingTranscriptDeletion {
-                HStack(spacing: 12) {
-                    Text(deletion.title)
-                    Button("Undo", action: controller.undoPendingDeletion)
-                        .keyboardShortcut("z", modifiers: .command)
-                }
-                .font(WindowStyle.small)
-                .padding(10)
-                .background(WindowStyle.raised, in: WindowStyle.row)
-                .padding(16)
-            }
-        }
         .onChange(of: more || scene.more, initial: true) { _, expanded in
             if expanded { facts = summary.facts(in: entries) }
         }
@@ -122,7 +109,7 @@ struct HistoryPage: View {
                     if let sentence = summary.sentence {
                         let lead = Text(sentence.emphasis).foregroundStyle(WindowStyle.primary).fontWeight(.medium)
                         Text("\(lead)\(sentence.continuation)")
-                    } else {
+                    } else if controller.usesOptionTapShortcut {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             Text("Your year starts here. Tap").fixedSize()
                             ShortcutKeycaps(modifier: controller.shortcutModifier)
@@ -130,6 +117,10 @@ struct HistoryPage: View {
                         }
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Your year starts here. Tap \(controller.shortcutModifier.title) twice in any app and start talking.")
+                    } else if controller.hotkeyDisplay == "Menu Bar" {
+                        Text("Your year starts here. Choose Start Dictating in the menu bar.")
+                    } else {
+                        Text("Your year starts here. Press \(controller.hotkeyDisplay) in any app and start talking.")
                     }
                     Spacer(minLength: 0)
                     if summary.busiestDay != nil {

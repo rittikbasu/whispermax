@@ -2,6 +2,12 @@ import Engine
 import Foundation
 
 final class WordDictionaryStore {
+    struct State: Codable {
+        var entries: [WordDictionaryEntry] = []
+        var learning = CorrectionLearning()
+    }
+
+    private(set) var cleanupFailed = false
     private let directory: URL
     private var dictionaryURL: URL { directory.appendingPathComponent(ModelLocator.wordDictionaryFileURL.lastPathComponent) }
     private var learningURL: URL { directory.appendingPathComponent("learning.json") }
@@ -23,34 +29,40 @@ final class WordDictionaryStore {
         return decoder
     }()
 
-    func load() -> [WordDictionaryEntry] {
-        do {
-            let data = try Data(contentsOf: dictionaryURL)
-            return try decoder.decode([WordDictionaryEntry].self, from: data)
-        } catch {
-            return []
+    func load() throws -> State {
+        let data = try dataIfPresent(at: dictionaryURL)
+        if let data, let state = try? decoder.decode(State.self, from: data) {
+            retryCleanup()
+            return state
         }
-    }
-
-    func save(_ entries: [WordDictionaryEntry]) {
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let data = try encoder.encode(entries)
-            try data.write(to: dictionaryURL, options: .atomic)
-        } catch {
-            NSLog("Failed to save word dictionary: \(error.localizedDescription)")
-        }
-    }
-
-    func loadLearning() -> CorrectionLearning {
-        guard let data = try? Data(contentsOf: learningURL),
-              let state = try? decoder.decode(CorrectionLearning.self, from: data) else { return CorrectionLearning() }
+        let entries = try data.map { try decoder.decode([WordDictionaryEntry].self, from: $0) } ?? []
+        let learning = try dataIfPresent(at: learningURL).map { try decoder.decode(CorrectionLearning.self, from: $0) }
+        let state = State(entries: entries, learning: learning ?? CorrectionLearning())
+        if learning != nil { try save(state) }
         return state
     }
 
-    func saveLearning(_ state: CorrectionLearning) {
-        guard let data = try? encoder.encode(state) else { return }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? data.write(to: learningURL, options: .atomic)
+    func save(_ state: State) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try encoder.encode(state)
+        _ = try decoder.decode(State.self, from: data)
+        try data.write(to: dictionaryURL, options: .atomic)
+        retryCleanup()
+    }
+
+    func retryCleanup() {
+        do {
+            try FileManager.default.removeItem(at: learningURL)
+            cleanupFailed = false
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            cleanupFailed = false
+        } catch {
+            cleanupFailed = true
+        }
+    }
+
+    private func dataIfPresent(at url: URL) throws -> Data? {
+        do { return try Data(contentsOf: url) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 }

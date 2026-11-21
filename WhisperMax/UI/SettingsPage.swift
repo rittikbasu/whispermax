@@ -9,7 +9,7 @@ struct SettingsPage: View {
     @State private var openAtLogin = false
     @State private var confirmClear = false
     @State private var shortcutMonitor: Any?
-    @State private var candidate: ShortcutModifier?
+    @State private var candidate: UInt16?
     var renderLogin: Bool?
 
     var body: some View {
@@ -44,9 +44,11 @@ struct SettingsPage: View {
                 hairline
                 row("Keep what I said", "Your daily totals are kept either way. They hold numbers, not words.") {
                     Picker("Keep what I said", selection: Binding(
-                        get: { controller.historyRetention }, set: { controller.setHistoryRetention($0) }
+                        get: { controller.legacyHistoryLimit == nil ? controller.historyRetention : nil },
+                        set: { if let retention = $0 { controller.setHistoryRetention(retention) } }
                     )) {
-                        ForEach(HistoryRetention.allCases, id: \.self) { Text($0.title).tag($0) }
+                        if let limit = controller.legacyHistoryLimit { Text("Last \(limit) transcripts").tag(nil as HistoryRetention?) }
+                        ForEach(HistoryRetention.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
                     }
                     .labelsHidden()
                     .buttonStyle(.borderless)
@@ -184,14 +186,15 @@ struct SettingsPage: View {
         controller.isRecordingShortcut = true
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
             if event.type == .keyDown {
+                candidate = nil
                 if event.keyCode == 53 { stopShortcutRecording() }
                 return nil
             }
-            guard let modifier = ShortcutModifier(keyCode: event.keyCode) else { return event }
+            guard let modifier = ShortcutModifier(keyCode: event.keyCode) else { candidate = nil; return event }
             let flags = event.modifierFlags.intersection([.option, .command, .control, .shift, .function])
-            if flags == modifier.eventFlag {
-                candidate = modifier
-            } else if flags.isEmpty, candidate == modifier {
+            if flags == modifier.eventFlag, candidate == nil {
+                candidate = event.keyCode
+            } else if flags.isEmpty, candidate == event.keyCode {
                 controller.shortcutModifier = modifier
                 stopShortcutRecording()
             } else {
