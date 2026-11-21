@@ -61,13 +61,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     static func routeRecorderAction(_ issue: RecorderIssue, controller: AppController, openWindow: ((Bool) -> Void)?) {
         switch issue {
-        case .microphonePermissionRequired: controller.beginMicrophonePermissionFlow()
-        case .accessibilityPermissionRequired: controller.beginAccessibilityPermissionFlow()
+        case .microphonePermissionRequired: controller.permissions.beginMicrophonePermissionFlow()
+        case .accessibilityPermissionRequired: controller.permissions.beginAccessibilityPermissionFlow()
         case .microphoneDisconnected:
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension?input")!)
         case .trialDeliveryFailed:
             openWindow?(false)
-            if let editor = controller.onboardingEditor { editor.window?.makeFirstResponder(editor) }
+            if let editor = controller.onboarding.editor { editor.window?.makeFirstResponder(editor) }
         case .unsent:
             controller.sidebarSelection = .home
             controller.isSearchingHistory = false
@@ -77,11 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        controller.refreshPermissions()
+        controller.permissions.refresh()
     }
 
     func applicationDidResignActive(_ notification: Notification) {
-        if !controller.hasCompletedOnboarding { hotkeyMonitor?.resetTapSequence() }
+        if !controller.onboarding.isComplete { hotkeyMonitor?.resetTapSequence() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

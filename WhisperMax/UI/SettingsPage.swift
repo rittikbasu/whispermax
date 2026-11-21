@@ -109,7 +109,7 @@ struct SettingsPage: View {
             Text("This deletes the text of everything you have dictated. Your totals stay.")
         }
         .onAppear {
-            controller.refreshInputDevices()
+            controller.audioInput.refresh()
             refreshLogin()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -128,28 +128,28 @@ struct SettingsPage: View {
     }
 
     private var microphoneDetail: String? {
-        controller.usesBuiltInInputFallback ? "Uses the built-in mic instead of Bluetooth." : nil
+        controller.audioInput.usesBuiltInInputFallback ? "Uses the built-in mic instead of Bluetooth." : nil
     }
 
     private var microphonePicker: some View {
         Picker("Microphone", selection: Binding<String?>(
             get: {
-                if controller.prefersSystemDefaultInput { return nil }
-                return controller.inputDevices.first(where: controller.isPreferredInput)?.uid ?? ""
+                if controller.audioInput.prefersSystemDefaultInput { return nil }
+                return controller.audioInput.devices.first(where: controller.audioInput.isPreferredInput)?.uid ?? ""
             },
             set: { uid in
                 if let uid {
-                    if let device = controller.inputDevices.first(where: { $0.uid == uid }) {
-                        controller.pinInputDevice(device)
+                    if let device = controller.audioInput.devices.first(where: { $0.uid == uid }) {
+                        controller.audioInput.pinInputDevice(device)
                     }
                 } else {
-                    controller.useSystemDefaultInput()
+                    controller.audioInput.useSystemDefaultInput()
                 }
             }
         )) {
             Text("Automatic").tag(nil as String?)
-            ForEach(controller.inputDevices) { Text($0.name).tag(Optional($0.uid)) }
-            if let pinned = controller.preferredPinnedInput, !controller.inputDevices.contains(where: pinned.matches) {
+            ForEach(controller.audioInput.devices) { Text($0.name).tag(Optional($0.uid)) }
+            if let pinned = controller.audioInput.preferredPinnedInput, !controller.audioInput.devices.contains(where: pinned.matches) {
                 Text("\(pinned.name) unavailable").tag(Optional("")).disabled(true)
             }
         }

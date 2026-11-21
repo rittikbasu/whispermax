@@ -14,7 +14,7 @@ struct OnboardingView: View {
     var body: some View {
         ScrollView {
             Group {
-                if controller.onboardingReady { trial } else { setup }
+                if controller.onboarding.isReady { trial } else { setup }
             }
             .frame(maxWidth: WindowStyle.width, alignment: .leading)
             .padding(.horizontal, 24)
@@ -38,20 +38,20 @@ struct OnboardingView: View {
                 .frame(maxWidth: 431, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 24)
-            step("Microphone", complete: controller.microphoneGranted,
-                 detail: controller.microphoneGranted ? nil : "Hears you only while you dictate.") {
-                if !controller.microphoneGranted {
-                    firstRunButton(controller.microphonePermissionState == .notDetermined ? "Allow" : "Open System Settings",
-                                   action: controller.beginMicrophonePermissionFlow)
-                        .accessibilityLabel(controller.microphonePermissionState == .notDetermined
+            step("Microphone", complete: controller.permissions.microphoneGranted,
+                 detail: controller.permissions.microphoneGranted ? nil : "Hears you only while you dictate.") {
+                if !controller.permissions.microphoneGranted {
+                    firstRunButton(controller.permissions.microphonePermissionState == .notDetermined ? "Allow" : "Open System Settings",
+                                   action: controller.permissions.beginMicrophonePermissionFlow)
+                        .accessibilityLabel(controller.permissions.microphonePermissionState == .notDetermined
                                             ? "Allow Microphone Access" : "Open Microphone Settings")
                 }
             }
-            step("Accessibility", complete: controller.accessibilityGranted,
-                 detail: controller.microphoneGranted && !controller.accessibilityGranted
+            step("Accessibility", complete: controller.permissions.accessibilityGranted,
+                 detail: controller.permissions.microphoneGranted && !controller.permissions.accessibilityGranted
                  ? "Lets it type into your apps and notice the \(symbol) key." : nil) {
-                if controller.microphoneGranted, !controller.accessibilityGranted {
-                    firstRunButton("Open System Settings", action: controller.beginAccessibilityPermissionFlow)
+                if controller.permissions.microphoneGranted, !controller.permissions.accessibilityGranted {
+                    firstRunButton("Open System Settings", action: controller.permissions.beginAccessibilityPermissionFlow)
                         .accessibilityLabel("Open Accessibility Settings")
                 }
             }
@@ -123,8 +123,8 @@ struct OnboardingView: View {
             .padding(.bottom, 16)
             ZStack(alignment: .topLeading) {
                 TrialEditor(controller: controller, size: editorSize)
-                    .frame(minHeight: controller.onboardingTrialSucceeded ? 0 : 88, alignment: .topLeading)
-                if controller.onboardingText.isEmpty {
+                    .frame(minHeight: controller.onboarding.trialSucceeded ? 0 : 88, alignment: .topLeading)
+                if controller.onboarding.text.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 5) { tapKeys; Text("and say anything.") }.fixedSize()
                         VStack(alignment: .leading, spacing: 3) { tapKeys; Text("and say anything.") }
@@ -137,7 +137,7 @@ struct OnboardingView: View {
                     .accessibilityHidden(true)
                 }
             }
-            if controller.onboardingTrialSucceeded {
+            if controller.onboarding.trialSucceeded {
                 HStack {
                     Text("That's the whole app.")
                     Spacer()
@@ -157,13 +157,13 @@ struct OnboardingView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(controller.shortcutModifier.title) once stops. Escape cancels."
                                     + (controller.historyRetention == .never ? "" : " After setup, Control Command V pastes from History."))
-                if controller.onboardingReceiptFailed {
+                if controller.onboarding.receiptFailed {
                     Text("Your trial is complete, but setup couldn’t be marked finished. Try Done again.")
                         .font(.system(size: smallSize))
                         .foregroundStyle(WindowStyle.secondary)
                         .padding(.top, 8)
                 }
-            } else if controller.onboardingTrialNeedsSave {
+            } else if controller.onboarding.trialNeedsSave {
                 HStack {
                     Text(controller.historyPreparing ? "Waiting for History…" : "Couldn’t save your trial to History.")
                     if !controller.historyPreparing { firstRunButton("Retry", action: controller.retryHistoryCleanup) }
@@ -182,8 +182,8 @@ struct OnboardingView: View {
     private var tapKeys: some View {
         HStack(spacing: 5) {
             Text("Tap")
-            Keycap(symbol, size: editorSize * 0.77, lit: controller.onboardingTaps >= 1, muted: true)
-            Keycap(symbol, size: editorSize * 0.77, lit: controller.onboardingTaps >= 2, muted: true)
+            Keycap(symbol, size: editorSize * 0.77, lit: controller.onboarding.taps >= 1, muted: true)
+            Keycap(symbol, size: editorSize * 0.77, lit: controller.onboarding.taps >= 2, muted: true)
         }
     }
 
@@ -237,7 +237,7 @@ private struct TrialEditor: NSViewRepresentable {
         editor.insertionPointColor = NSColor(WindowStyle.filled)
         editor.textColor = NSColor(WindowStyle.primary)
         editor.setAccessibilityLabel("Try dictation")
-        editor.string = controller.onboardingText
+        editor.string = controller.onboarding.text
         return editor
     }
 
@@ -249,7 +249,7 @@ private struct TrialEditor: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: Editor, context: Context) -> CGSize? {
         guard let width = proposal.width else { return nil }
-        let text = controller.onboardingText
+        let text = controller.onboarding.text
         let font = NSFont.systemFont(ofSize: size, weight: .medium)
         let bounds = ((text + " ") as NSString)
             .boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
@@ -264,8 +264,8 @@ private struct TrialEditor: NSViewRepresentable {
             if newWindow !== window {
                 NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
                 NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
-                if controller?.onboardingEditor === self {
-                    controller?.onboardingEditor = nil
+                if controller?.onboarding.editor === self {
+                    controller?.onboarding.editor = nil
                     controller?.shortcutScopeDidChange?()
                 }
             }
@@ -275,7 +275,7 @@ private struct TrialEditor: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
-            controller?.onboardingEditor = self
+            controller?.onboarding.editor = self
             NotificationCenter.default.addObserver(self, selector: #selector(focus),
                                                    name: NSWindow.didBecomeKeyNotification, object: window)
             NotificationCenter.default.addObserver(self, selector: #selector(loseFocus),
@@ -303,7 +303,7 @@ private struct TrialEditor: NSViewRepresentable {
 
         override func didChangeText() {
             super.didChangeText()
-            controller?.onboardingText = string
+            controller?.onboarding.text = string
         }
     }
 }

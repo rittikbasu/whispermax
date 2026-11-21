@@ -119,26 +119,24 @@ enum RenderMode {
         let scratch = directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let controller = AppController(libraryDirectory: scratch, isRender: true)
-        controller.hasCompletedOnboarding = true
-        controller.microphoneGranted = true
-        controller.accessibilityGranted = true
+        controller.onboarding.setCompleteForFixture(true)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         controller.sidebarSelection = scene.page
         controller.isSearchingHistory = scene.search != nil
         controller.phase = .ready
         controller.modelSetup = .ready
         if scene.page == .settings {
-            controller.inputDevices = [
+            var devices = [
                 AudioInputDevice(audioObjectID: 1, uid: "built-in", name: "MacBook Pro Microphone",
                                  transportType: kAudioDeviceTransportTypeBuiltIn)
             ]
-            controller.defaultInputDeviceID = 1
             if scene.bluetooth {
-                controller.inputDevices.append(
+                devices.append(
                     AudioInputDevice(audioObjectID: 2, uid: "bluetooth", name: "AirPods Pro",
                                      transportType: kAudioDeviceTransportTypeBluetooth)
                 )
-                controller.defaultInputDeviceID = 2
             }
+            controller.audioInput.setFixtureDevices(devices, defaultDeviceID: scene.bluetooth ? 2 : 1)
         }
         let fixture = entries(for: scene, now: now)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -548,7 +546,7 @@ enum RenderMode {
         precondition(board.setString("Synthetic manual paste", forType: .string))
         let service = TextInsertionService(pasteboard: board)
         let controller = AppController(libraryDirectory: scratch, isRender: true, insertionService: service)
-        controller.loadOnboardingState()
+        controller.onboarding.load()
         controller.loadHistory(defaults: defaults)
         let existing = TranscriptEntry(id: UUID(), text: "Earlier fixture text.", createdAt: .now - 60, duration: 1,
                                        outcome: .pasted, insertionTargetName: nil, insertionTargetBundleIdentifier: nil,
@@ -581,8 +579,8 @@ enum RenderMode {
         controller.phaseDidChange = { [weak monitor, weak presenter, weak controller] phase in
             monitor?.updateEscapeMonitor(for: phase)
             presenter?.update(for: phase)
-            if phase == .transcribing, controller?.focusedOnboardingEditor != nil {
-                remainedReadyWhileTranscribing = controller?.onboardingReady == true
+            if phase == .transcribing, controller?.onboarding.focusedEditor != nil {
+                remainedReadyWhileTranscribing = controller?.onboarding.isReady == true
             }
         }
         monitor.start()
@@ -612,11 +610,11 @@ enum RenderMode {
                 .write(to: output.appendingPathComponent("onboarding-\(name).png"))
         }
         runLoop { attempts == 1 }
-        precondition(controller.modelSetup == .preparing && !controller.microphoneGranted && !controller.onboardingReady)
+        precondition(controller.modelSetup == .preparing && !controller.permissions.microphoneGranted && !controller.onboarding.isReady)
         try draw("setup-microphone")
         releaseModel = true
         runLoop { controller.modelSetup == .missing }
-        controller.updatePermissions(microphone: .authorized, accessibility: false)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: false)
         try draw("setup-missing")
 
         releaseModel = false
@@ -624,32 +622,32 @@ enum RenderMode {
         controller.retryModelPreparation()
         runLoop { attempts == 2 }
         try draw("setup-preparing")
-        controller.updatePermissions(microphone: .authorized, accessibility: true)
-        precondition(!controller.onboardingReady && controller.onboardingEditor == nil)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
+        precondition(!controller.onboarding.isReady && controller.onboarding.editor == nil)
         releaseModel = true
         runLoop { controller.modelSetup == .failed }
         try draw("setup-retry")
         controller.retryModelPreparation()
         runLoop {
             window.contentView?.layoutSubtreeIfNeeded()
-            return controller.focusedOnboardingEditor != nil && window.minSize == MainWindowChrome.minimumSize
+            return controller.onboarding.focusedEditor != nil && window.minSize == MainWindowChrome.minimumSize
         }
         precondition(attempts == 3 && window.toolbar == nil)
         try draw("trial-ready")
         controller.completeOnboarding()
-        precondition(!controller.hasCompletedOnboarding && controller.historyCount == 1)
+        precondition(!controller.onboarding.isComplete && controller.historyCount == 1)
 
-        let draft = controller.focusedOnboardingEditor!
+        let draft = controller.onboarding.focusedEditor!
         draft.insertText("A synthetic draft.", replacementRange: draft.selectedRange())
         window.drawAsKey = false
         window.resignKey()
         window.close()
         window.contentView = nil
-        precondition(controller.focusedOnboardingEditor == nil)
+        precondition(controller.onboarding.focusedEditor == nil)
         (window, chrome) = makeWindow(for: controller)
-        runLoop { controller.focusedOnboardingEditor != nil }
-        precondition(attempts == 3 && !controller.onboardingTrialSucceeded)
-        var editor = controller.focusedOnboardingEditor!
+        runLoop { controller.onboarding.focusedEditor != nil }
+        precondition(attempts == 3 && !controller.onboarding.trialSucceeded)
+        var editor = controller.onboarding.focusedEditor!
         precondition(editor.string == "A synthetic draft." && editor !== draft)
         editor.selectAll(nil)
         var trialOpens = 0
@@ -663,13 +661,13 @@ enum RenderMode {
             recorder.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
             precondition(recorder.button.accessibilityLabel() == "Try again")
             recorder.button.performClick(nil)
-            runLoop { controller.phase == .ready && controller.focusedOnboardingEditor != nil }
+            runLoop { controller.phase == .ready && controller.onboarding.focusedEditor != nil }
             precondition(recorder.state == .hidden)
-            editor = controller.focusedOnboardingEditor!
+            editor = controller.onboarding.focusedEditor!
         }
         editor.insertText("Typed text.", replacementRange: editor.selectedRange())
         precondition(editor.readSelection(from: board, type: .string))
-        precondition(!controller.onboardingTrialSucceeded && controller.historyCount == 1)
+        precondition(!controller.onboarding.trialSucceeded && controller.historyCount == 1)
         editor.selectAll(nil)
         editor.insertText("", replacementRange: editor.selectedRange())
         let foreign = ForeignTrialItem()
@@ -704,27 +702,27 @@ enum RenderMode {
         let speech = "This is the first thing I have said to my Mac."
         controller.trialSpeechFixture = { transcriptions += 1; return speech }
         tap(.option, code: kVK_Option)
-        precondition(controller.onboardingTaps == 1)
+        precondition(controller.onboarding.taps == 1)
         try draw("trial-first-tap")
-        runLoop { controller.onboardingTaps == 0 }
+        runLoop { controller.onboarding.taps == 0 }
         tap(.option, code: kVK_Option)
         let typing = key(.keyDown, code: UInt16(kVK_ANSI_X))
-        precondition(monitor.handleLocalEvent(typing) === typing && controller.onboardingTaps == 0)
+        precondition(monitor.handleLocalEvent(typing) === typing && controller.onboarding.taps == 0)
         tap(.option, code: kVK_Option)
         window.makeFirstResponder(nil)
         tap(.option, code: kVK_Option)
         tap(.option, code: kVK_Option)
-        precondition(controller.phase == .ready && controller.onboardingTaps == 0)
+        precondition(controller.phase == .ready && controller.onboarding.taps == 0)
         window.makeFirstResponder(editor)
 
         window.makeFirstResponder(nil)
         _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option), flags: .option))
         window.makeFirstResponder(editor)
         _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option)))
-        precondition(controller.onboardingTaps == 0)
+        precondition(controller.onboarding.taps == 0)
         tap(.option, code: kVK_Option)
-        precondition(controller.onboardingTaps == 1 && controller.phase == .ready)
-        runLoop { controller.onboardingTaps == 0 }
+        precondition(controller.onboarding.taps == 1 && controller.phase == .ready)
+        runLoop { controller.onboarding.taps == 0 }
         _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option), flags: .option))
         window.makeFirstResponder(nil)
         _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option)))
@@ -737,16 +735,16 @@ enum RenderMode {
 
         controller.shortcutModifier = .command
         tap(.option, code: kVK_Option)
-        precondition(controller.onboardingTaps == 0)
+        precondition(controller.onboarding.taps == 0)
         tap(.command, code: kVK_Command)
         try draw("trial-custom-shortcut")
         tap(.command, code: kVK_Command)
         runLoop { controller.phase == .recording }
-        precondition(recorder.state == .listening && controller.onboardingTaps == 2 && controller.onboardingReady)
+        precondition(recorder.state == .listening && controller.onboarding.taps == 2 && controller.onboarding.isReady)
         try draw("trial-both-taps")
         precondition(monitor.handleLocalEvent(key(.keyDown, code: UInt16(kVK_Escape))) == nil)
         runLoop { controller.phase == .ready }
-        precondition(!controller.onboardingTrialSucceeded && controller.onboardingTaps == 0 && transcriptions == 0)
+        precondition(!controller.onboarding.trialSucceeded && controller.onboarding.taps == 0 && transcriptions == 0)
 
         tap(.command, code: kVK_Command)
         tap(.command, code: kVK_Command)
@@ -754,7 +752,7 @@ enum RenderMode {
         window.makeFirstResponder(nil)
         tap(.command, code: kVK_Command)
         runLoop { controller.phase == .error(.trialDeliveryFailed) }
-        precondition(!controller.onboardingTrialSucceeded && editor.string.isEmpty && controller.historyCount == 2)
+        precondition(!controller.onboarding.trialSucceeded && editor.string.isEmpty && controller.historyCount == 2)
         precondition(controller.historyEntry(at: 0)?.outcome == .notSent)
         window.drawAsKey = false
         window.resignKey()
@@ -769,7 +767,7 @@ enum RenderMode {
         runLoop { controller.phase == .recording }
         tap(.command, code: kVK_Command)
         runLoop { controller.phase == .error(.trialDeliveryFailed) }
-        precondition(!controller.onboardingTrialSucceeded && editor.string.isEmpty && controller.historyCount == 3
+        precondition(!controller.onboarding.trialSucceeded && editor.string.isEmpty && controller.historyCount == 3
                      && controller.historyEntry(at: 0)?.outcome == .notLanded && controller.missedCopyChangeCount == nil)
         editor.delegate = nil
         clickTrialRetry()
@@ -778,7 +776,7 @@ enum RenderMode {
             precondition(scoped.name != board.name && privateNames.insert(scoped.name).inserted)
             return false
         }
-        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.focusedOnboardingEditor }) }
+        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.onboarding.focusedEditor }) }
         runLoop { controller.phase == .error(.trialDeliveryFailed) }
         precondition(controller.historyCount == 4 && editor.string.isEmpty && controller.historyEntry(at: 0)?.outcome == .notSent)
         clickTrialRetry()
@@ -788,7 +786,7 @@ enum RenderMode {
             window.makeFirstResponder(nil)
             return wrote
         }
-        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.focusedOnboardingEditor }) }
+        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.onboarding.focusedEditor }) }
         runLoop { controller.phase == .error(.trialDeliveryFailed) }
         precondition(controller.historyCount == 5 && editor.string.isEmpty && controller.historyEntry(at: 0)?.outcome == .notSent)
         clickTrialRetry()
@@ -804,22 +802,22 @@ enum RenderMode {
         runLoop { controller.phase == .recording }
         let listening = ContinuousClock.now
         tap(.command, code: kVK_Command)
-        runLoop { controller.onboardingTrialNeedsSave || controller.phase.dismissesRecorderNotice }
-        precondition(controller.onboardingTrialNeedsSave, "Trial: \(controller.phase), field: \(editor.string)")
+        runLoop { controller.onboarding.trialNeedsSave || controller.phase.dismissesRecorderNotice }
+        precondition(controller.onboarding.trialNeedsSave, "Trial: \(controller.phase), field: \(editor.string)")
         let arrival = ContinuousClock.now
         precondition(remainedReadyWhileTranscribing && transcriptions == 3
-                     && controller.onboardingText == speech && editor.string == speech)
-        precondition(!controller.onboardingTrialSucceeded && controller.historyCount == 5
+                     && controller.onboarding.text == speech && editor.string == speech)
+        precondition(!controller.onboarding.trialSucceeded && controller.historyCount == 5
                      && controller.historyEntry(at: 0)?.text == speech && controller.historyEntry(at: 0)?.outcome == .notSent)
         let countsBeforeRetry = controller.dailyTotals
         controller.completeOnboarding()
-        precondition(!controller.hasCompletedOnboarding && !controller.onboardingReceiptFailed)
+        precondition(!controller.onboarding.isComplete && !controller.onboarding.receiptFailed)
         try draw("trial-save-retry")
         try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
         controller.retryHistoryCleanup()
         controller.retryHistoryCleanup()
         let beforeDone = Library(directory: scratch).load()
-        precondition(controller.onboardingTrialSucceeded && beforeDone.count == 6 && beforeDone.first?.text == speech
+        precondition(controller.onboarding.trialSucceeded && beforeDone.count == 6 && beforeDone.first?.text == speech
                      && beforeDone.first?.outcome == .pasted && controller.dailyTotals == countsBeforeRetry)
         precondition(board.changeCount == foreignCount && foreign.reads == 0 && privateNames.count == 4
                      && !editor.allowsUndo && window.undoManager?.canUndo != true)
@@ -829,7 +827,7 @@ enum RenderMode {
         try files.createDirectory(at: receipt, withIntermediateDirectories: true)
         try Data().write(to: receipt.appendingPathComponent("fixture"))
         controller.completeOnboarding()
-        precondition(!controller.hasCompletedOnboarding && controller.onboardingReceiptFailed && controller.onboardingTrialSucceeded)
+        precondition(!controller.onboarding.isComplete && controller.onboarding.receiptFailed && controller.onboarding.trialSucceeded)
         try draw("trial-receipt-retry")
         try files.removeItem(at: receipt)
         var frameBeforeDone = window.frame
@@ -851,22 +849,22 @@ enum RenderMode {
         precondition(controller.sidebarSelection == .home && Library(directory: scratch).load() == beforeDone)
         precondition(registrations.last?.0 == UInt32(kVK_ANSI_V) && registrations.last?.1 == UInt32(controlKey | cmdKey))
         try draw("history-after-done")
-        controller.updatePermissions(microphone: .authorized, accessibility: false)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: false)
         precondition(registrations.last?.0 == UInt32(kVK_Space)
                      && registrations.last?.1 == UInt32(optionKey | controlKey | shiftKey))
         let afterRevocation = registrations.count
         monitor.refreshModifierTapMonitoring()
         precondition(registrations.count == afterRevocation)
-        controller.updatePermissions(microphone: .authorized, accessibility: true)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
 
         let returning = AppController(libraryDirectory: scratch, isRender: true, insertionService: service)
-        returning.loadOnboardingState()
+        returning.onboarding.load()
         returning.loadHistory(defaults: defaults)
         returning.prepareModelFixture = { false }
-        returning.updatePermissions(microphone: .needsSettings, accessibility: false)
+        returning.permissions.setFixture(microphone: .needsSettings, accessibility: false)
         returning.beginOnboardingSetup()
         runLoop { returning.modelSetup == .missing }
-        precondition(returning.hasCompletedOnboarding && returning.historyCount == 6 && returning.onboardingEditor == nil)
+        precondition(returning.onboarding.isComplete && returning.historyCount == 6 && returning.onboarding.editor == nil)
         returning.prepareModelFixture = { true }
         returning.retryModelPreparation()
         runLoop { returning.modelSetup == .ready }
@@ -880,13 +878,13 @@ enum RenderMode {
         let never = AppController(libraryDirectory: neverDir, isRender: true, insertionService: service)
         never.loadHistory(defaults: defaults)
         never.modelSetup = .ready
-        never.updatePermissions(microphone: .authorized, accessibility: true)
+        never.permissions.setFixture(microphone: .authorized, accessibility: true)
         let (neverWindow, _) = makeWindow(for: never)
-        runLoop { never.focusedOnboardingEditor != nil }
-        let neverEditor = never.focusedOnboardingEditor!
+        runLoop { never.onboarding.focusedEditor != nil }
+        let neverEditor = never.onboarding.focusedEditor!
         neverEditor.delegate = rejected
         let beforeNeverCopy = board.changeCount
-        Task { await never.runRecorderInsertionFixture(text: speech, trialTarget: { never.focusedOnboardingEditor }) }
+        Task { await never.runRecorderInsertionFixture(text: speech, trialTarget: { never.onboarding.focusedEditor }) }
         runLoop { never.phase == .error(.trialDeliveryFailed) }
         never.prepareTrialRetry()
         precondition(never.recorderRecoveryText == speech && board.changeCount == beforeNeverCopy)
@@ -894,10 +892,10 @@ enum RenderMode {
         precondition(never.recorderRecoveryText == nil && board.changeCount != beforeNeverCopy
                      && board.string(forType: .string) == speech)
         neverEditor.delegate = nil
-        Task { await never.runRecorderInsertionFixture(text: speech, trialTarget: { never.focusedOnboardingEditor }) }
-        runLoop { never.onboardingTrialSucceeded }
+        Task { await never.runRecorderInsertionFixture(text: speech, trialTarget: { never.onboarding.focusedEditor }) }
+        runLoop { never.onboarding.trialSucceeded }
         let reopened = Library(directory: neverDir)
-        precondition(never.onboardingText == speech && never.historyCount == 0 && reopened.load().isEmpty
+        precondition(never.onboarding.text == speech && never.historyCount == 0 && reopened.load().isEmpty
                      && reopened.totals().values.first?.dictations == 2
                      && !FileManager.default.fileExists(atPath: reopened.recordingsDirectory.path))
         precondition(neverWindow.undoManager?.canUndo != true && neverWindow.undoManager?.canRedo != true)
@@ -905,12 +903,12 @@ enum RenderMode {
         runLoop { neverWindow.toolbar != nil }
         neverWindow.undoManager?.undo()
         neverWindow.undoManager?.redo()
-        precondition(neverEditor.string.isEmpty && never.onboardingText.isEmpty && never.recorderRecoveryText == nil)
+        precondition(neverEditor.string.isEmpty && never.onboarding.text.isEmpty && never.recorderRecoveryText == nil)
         neverWindow.close()
         neverWindow.contentView = nil
         let (reopenedNeverWindow, _) = makeWindow(for: never)
         runLoop { reopenedNeverWindow.toolbar != nil }
-        precondition(never.focusedOnboardingEditor == nil && never.historyCount == 0
+        precondition(never.onboarding.focusedEditor == nil && never.historyCount == 0
                      && reopenedNeverWindow.undoManager?.canUndo != true && reopenedNeverWindow.undoManager?.canRedo != true
                      && neverEditor.string.isEmpty)
         print(String(format: "Synthetic trial: second tap to listening %.2f ms; stop to local delivery with write blocked %.2f ms",
@@ -931,24 +929,24 @@ enum RenderMode {
         controller.beforeHistoryMigrationCommit = { await release.wait() }
         controller.loadHistory(defaults: defaults, migrateInBackground: true)
         controller.modelSetup = .ready
-        controller.updatePermissions(microphone: .authorized, accessibility: true)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         let window = makeWindow(controller)
-        runLoop { controller.focusedOnboardingEditor != nil }
-        let editor = controller.focusedOnboardingEditor!
+        runLoop { controller.onboarding.focusedEditor != nil }
+        let editor = controller.onboarding.focusedEditor!
         editor.insertText("Hello world", replacementRange: editor.selectedRange())
-        Task { await controller.runRecorderInsertionFixture(text: "The answer.", trialTarget: { controller.focusedOnboardingEditor }) }
-        runLoop { controller.onboardingTrialNeedsSave }
+        Task { await controller.runRecorderInsertionFixture(text: "The answer.", trialTarget: { controller.onboarding.focusedEditor }) }
+        runLoop { controller.onboarding.trialNeedsSave }
         precondition(controller.historyPreparing && editor.string == "Hello world the answer.")
         controller.completeOnboarding()
-        precondition(!controller.hasCompletedOnboarding && !controller.onboardingReceiptFailed)
+        precondition(!controller.onboarding.isComplete && !controller.onboarding.receiptFailed)
         release.fire()
-        runLoop { controller.onboardingTrialSucceeded }
+        runLoop { controller.onboarding.trialSucceeded }
         let library = Library(directory: directory)
         let rows = library.load()
         precondition(rows.map(\.text) == ["The answer.", old.text] && rows[0].outcome == .pasted
                      && library.totals().values.reduce(0) { $0 + $1.dictations } == 2)
         controller.completeOnboarding()
-        precondition(controller.hasCompletedOnboarding && library.entry(id: rows[0].id) == rows[0])
+        precondition(controller.onboarding.isComplete && library.entry(id: rows[0].id) == rows[0])
         withExtendedLifetime(window) {}
         print("Trial migration: local delivery waited for queued History, then the exact entry and totals appeared once")
     }
@@ -973,7 +971,7 @@ enum RenderMode {
             presenter?.update(for: $0)
         }
         controller.recorderDidDismiss = { [weak presenter] in presenter?.retract() }
-        controller.updatePermissions(microphone: .authorized, accessibility: false)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: false)
         monitor.start()
         defer { monitor.stop(); presenter.retract(); defaults.removeObject(forKey: "HistoryRetention") }
         precondition(registered && controller.hotkeyDisplay == "⌃⌥⇧ Space")
@@ -1087,9 +1085,8 @@ enum RenderMode {
 
     private static func checkMenu(in directory: URL) {
         let controller = AppController(libraryDirectory: directory, isRender: true)
-        controller.hasCompletedOnboarding = true
-        controller.accessibilityGranted = true
-        controller.microphoneGranted = true
+        controller.onboarding.setCompleteForFixture(true)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         controller.phase = .ready
         let bar = MenuBar(controller: controller)
         let menu = bar.menu
@@ -1100,8 +1097,7 @@ enum RenderMode {
                                             transportType: kAudioDeviceTransportTypeBluetooth)
         let wiredMic = AudioInputDevice(audioObjectID: 3, uid: "wired", name: "USB Microphone",
                                          transportType: kAudioDeviceTransportTypeUSB)
-        controller.inputDevices = [wirelessMic, internalMic, wiredMic]
-        controller.defaultInputDeviceID = wirelessMic.audioObjectID
+        controller.audioInput.setFixtureDevices([wirelessMic, internalMic, wiredMic], defaultDeviceID: wirelessMic.audioObjectID)
         let mic = "Microphone: Built-in Microphone"
         let normal = ["Start Dictating", "Paste Last Transcript", mic, "Open whispermax", "Settings…", "Quit"]
         bar.menuNeedsUpdate(menu)
@@ -1111,28 +1107,27 @@ enum RenderMode {
         precondition(menu.item(withTitle: "Settings…")?.keyEquivalent == ",")
         precondition(menu.item(withTitle: "Quit")?.keyEquivalent == "q")
         precondition(menu.item(withTitle: mic)?.submenu?.items.first?.state == .on)
-        controller.inputPreference = .pinned(PinnedAudioInputPreference(device: wiredMic))
+        controller.audioInput.pinInputDevice(wiredMic)
         bar.menuNeedsUpdate(menu)
         precondition(menu.item(withTitle: "Microphone: USB Microphone") != nil)
-        controller.inputDevices.removeLast()
+        controller.audioInput.setFixtureDevices([wirelessMic, internalMic], defaultDeviceID: wirelessMic.audioObjectID)
         bar.menuNeedsUpdate(menu)
-        precondition(menu.item(withTitle: mic) != nil && controller.usesBuiltInInputFallback)
-        controller.inputDevices = [wirelessMic]
+        precondition(menu.item(withTitle: mic) != nil && controller.audioInput.usesBuiltInInputFallback)
+        controller.audioInput.setFixtureDevices([wirelessMic], defaultDeviceID: wirelessMic.audioObjectID)
         bar.menuNeedsUpdate(menu)
-        precondition(menu.item(withTitle: "Microphone: Wireless Microphone") != nil && !controller.usesBuiltInInputFallback)
+        precondition(menu.item(withTitle: "Microphone: Wireless Microphone") != nil && !controller.audioInput.usesBuiltInInputFallback)
         controller.phase = .recording
         controller.shortcutModifier = .command
         bar.menuNeedsUpdate(menu)
         precondition(menu.items[0].title == "Stop Dictating" && menu.items[0].badge?.stringValue == "⌘")
-        controller.accessibilityGranted = false
+        controller.permissions.setFixture(microphone: .authorized, accessibility: false)
         bar.menuNeedsUpdate(menu)
         precondition(titles().dropLast().last == "Accessibility Is Off…")
         precondition(menu.items[0].badge?.stringValue == "⌃⌥⇧ Space")
         controller.setGlobalHotkeyRegistrationFailure(status: 1)
         bar.menuNeedsUpdate(menu)
         precondition(menu.items[0].badge == nil && controller.hotkeyDisplay == "Menu Bar")
-        controller.accessibilityGranted = true
-        controller.microphoneGranted = false
+        controller.permissions.setFixture(microphone: .notDetermined, accessibility: true)
         bar.menuNeedsUpdate(menu)
         precondition(titles().dropLast().last == "Microphone Is Off…")
         print("Native menu: order, shortcuts, permission items, pinned microphone, missing pin and Bluetooth fallback passed")
@@ -1366,7 +1361,7 @@ enum RenderMode {
         let scratch = recorderDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let controller = AppController(libraryDirectory: scratch.appendingPathComponent("actions"), isRender: true)
-        controller.hasCompletedOnboarding = true
+        controller.onboarding.setCompleteForFixture(true)
         var clipboardCount = 18
         var opened: [RecorderIssue] = []
         let presenter = RecorderPanelController(controller: controller) { opened.append($0) }
@@ -1519,9 +1514,9 @@ enum RenderMode {
         controller.phase = .inserted(.notLanded)
         controller.phase = .starting
         precondition(view.state == .hidden)
-        controller.hasCompletedOnboarding = false
+        controller.onboarding.setCompleteForFixture(false)
         precondition(!monitor.handleEscape(plainEscape) && controller.phase == .starting)
-        controller.hasCompletedOnboarding = true
+        controller.onboarding.setCompleteForFixture(true)
         for active in [RecordingPhase.starting, .recording, .transcribing] {
             controller.phase = active
             precondition(!monitor.handleEscape(plainEscape, passive: true) && controller.phase == active)
@@ -1552,8 +1547,8 @@ enum RenderMode {
                     let stored = Library(directory: container)
                     precondition(stored.load() == (retention == .never ? [] : [entry]))
                     precondition(stored.totals().values.first?.dictations == 1)
-                    history.hasCompletedOnboarding = true
-                    history.accessibilityGranted = true
+                    history.onboarding.setCompleteForFixture(true)
+                    history.permissions.setFixture(microphone: .notDetermined, accessibility: true)
                     precondition(history.canPasteLastTranscript == (retention != .never))
                 }
                 print("Insertion routing: persistent anonymous copy without the paste callback, unknown focus reached the paste path, retention and Paste Last eligibility passed")
@@ -1642,7 +1637,7 @@ enum RenderMode {
                 precondition(board.setString(earlier, forType: .string))
                 let service = TextInsertionService(pasteboard: board)
                 let controller = AppController(libraryDirectory: container, isRender: true, insertionService: service)
-                controller.accessibilityGranted = true
+                controller.permissions.setFixture(microphone: .notDetermined, accessibility: true)
                 defaults.set(retention.rawValue, forKey: "HistoryRetention")
                 controller.loadHistory(defaults: defaults)
                 var opened: RecorderIssue?

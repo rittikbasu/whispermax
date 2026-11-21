@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import Observation
 
 struct AudioInputDevice: Identifiable, Hashable {
     let audioObjectID: AudioObjectID
@@ -38,15 +39,75 @@ enum AudioInputDeviceServiceError: LocalizedError {
     }
 }
 
+@MainActor
+@Observable
 final class AudioInputDeviceService {
-    private let listenerQueue = DispatchQueue(label: "com.whispermax.audio-input-listener")
-    private var propertyListener: AudioObjectPropertyListenerBlock?
-
-    deinit {
-        stopObserving()
+    private var snapshot = AudioInputDeviceSnapshot(devices: [], defaultDeviceID: kAudioObjectUnknown)
+    private var preference: AudioInputPreference = .systemDefault
+    private let preferenceStore = AudioInputPreferenceStore()
+    private let isOffscreen: Bool
+    @ObservationIgnored private lazy var deviceListeners = AudioInputDeviceListeners { @Sendable [weak self] in
+        Task { @MainActor [weak self] in self?.refresh() }
     }
 
-    func snapshot() throws -> AudioInputDeviceSnapshot {
+    init(isOffscreen: Bool) { self.isOffscreen = isOffscreen }
+
+    var devices: [AudioInputDevice] { snapshot.devices }
+    var prefersSystemDefaultInput: Bool { preference == .systemDefault }
+    var preferredPinnedInput: PinnedAudioInputPreference? {
+        if case .pinned(let pinned) = preference { return pinned }
+        return nil
+    }
+    var effectiveInput: AudioInputDevice? { recordingInputOverride ?? defaultInput }
+    var usesBuiltInInputFallback: Bool { resolvedPinnedInput == nil && builtInFallback != nil }
+
+    private var defaultInput: AudioInputDevice? { devices.first { $0.audioObjectID == snapshot.defaultDeviceID } }
+    private var resolvedPinnedInput: AudioInputDevice? { preferredPinnedInput?.resolvedDevice(in: devices) }
+    private var recordingInputOverride: AudioInputDevice? { resolvedPinnedInput ?? builtInFallback }
+    private var builtInFallback: AudioInputDevice? {
+        let transport = defaultInput?.transportType
+        guard transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else {
+            return nil
+        }
+        return devices.first { $0.transportType == kAudioDeviceTransportTypeBuiltIn }
+    }
+
+    func loadPreference() {
+        guard !isOffscreen else { return }
+        preference = preferenceStore.load()
+    }
+
+    func refresh() {
+        guard !isOffscreen else { return }
+        snapshot = (try? readSnapshot()) ?? AudioInputDeviceSnapshot(devices: [], defaultDeviceID: kAudioObjectUnknown)
+        if let pinned = preferredPinnedInput, pinned.needsUIDMigration, let resolvedPinnedInput {
+            setPreference(.pinned(pinned.migrated(using: resolvedPinnedInput)))
+        }
+    }
+
+    func prepareForRecording() -> AudioObjectID? {
+        refresh()
+        return recordingInputOverride?.audioObjectID
+    }
+
+    func useSystemDefaultInput() { setPreference(.systemDefault) }
+    func pinInputDevice(_ device: AudioInputDevice) { setPreference(.pinned(PinnedAudioInputPreference(device: device))) }
+    func isPreferredInput(_ device: AudioInputDevice) -> Bool { preferredPinnedInput?.matches(device) == true }
+
+    private func setPreference(_ newValue: AudioInputPreference) {
+        guard preference != newValue else { return }
+        preference = newValue
+        if !isOffscreen { preferenceStore.save(newValue) }
+    }
+
+#if DEBUG
+    func setFixtureDevices(_ devices: [AudioInputDevice], defaultDeviceID: AudioObjectID) {
+        precondition(isOffscreen)
+        snapshot = AudioInputDeviceSnapshot(devices: devices, defaultDeviceID: defaultDeviceID)
+    }
+#endif
+
+    private func readSnapshot() throws -> AudioInputDeviceSnapshot {
         let defaultDeviceID = try defaultInputDeviceID()
         var devices = try allDeviceIDs().compactMap { deviceID -> AudioInputDevice? in
             guard hasInputChannels(deviceID: deviceID) else {
@@ -92,82 +153,9 @@ final class AudioInputDeviceService {
         return AudioInputDeviceSnapshot(devices: devices, defaultDeviceID: defaultDeviceID)
     }
 
-    func startObserving(onChange: @escaping @Sendable () -> Void) {
-        guard propertyListener == nil else {
-            return
-        }
-
-        let listener: AudioObjectPropertyListenerBlock = { _, _ in
-            onChange()
-        }
-
-        let defaultInputAddress = makePropertyAddress(selector: kAudioHardwarePropertyDefaultInputDevice)
-        let devicesAddress = makePropertyAddress(selector: kAudioHardwarePropertyDevices)
-
-        let defaultStatus = withUnsafePointer(to: defaultInputAddress) { addressPointer in
-            AudioObjectAddPropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                addressPointer,
-                listenerQueue,
-                listener
-            )
-        }
-
-        guard defaultStatus == noErr else {
-            return
-        }
-
-        let devicesStatus = withUnsafePointer(to: devicesAddress) { addressPointer in
-            AudioObjectAddPropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                addressPointer,
-                listenerQueue,
-                listener
-            )
-        }
-
-        guard devicesStatus == noErr else {
-            _ = withUnsafePointer(to: defaultInputAddress) { addressPointer in
-                AudioObjectRemovePropertyListenerBlock(
-                    AudioObjectID(kAudioObjectSystemObject),
-                    addressPointer,
-                    listenerQueue,
-                    listener
-                )
-            }
-            return
-        }
-
-        propertyListener = listener
-    }
-
-    func stopObserving() {
-        guard let propertyListener else {
-            return
-        }
-
-        let defaultInputAddress = makePropertyAddress(selector: kAudioHardwarePropertyDefaultInputDevice)
-        let devicesAddress = makePropertyAddress(selector: kAudioHardwarePropertyDevices)
-
-        _ = withUnsafePointer(to: defaultInputAddress) { addressPointer in
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                addressPointer,
-                listenerQueue,
-                propertyListener
-            )
-        }
-
-        _ = withUnsafePointer(to: devicesAddress) { addressPointer in
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                addressPointer,
-                listenerQueue,
-                propertyListener
-            )
-        }
-
-        self.propertyListener = nil
+    func startObserving() {
+        guard !isOffscreen else { return }
+        deviceListeners.start()
     }
 
     private func makePropertyAddress(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {

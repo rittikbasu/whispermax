@@ -1,6 +1,5 @@
 import AppKit
 import AVFoundation
-import CoreAudio
 @_exported import Engine
 import Foundation
 import Observation
@@ -101,9 +100,17 @@ final class AppController {
     @ObservationIgnored private var correctionLearning = CorrectionLearning()
     @ObservationIgnored private var dictionaryLoaded = false
     @ObservationIgnored private var learnedNoticeTask: Task<Void, Never>?
-    private let inputDeviceService = AudioInputDeviceService()
-    private let inputPreferenceStore = AudioInputPreferenceStore()
-    let permissionsManager = PermissionsManager()
+    let audioInput: AudioInputDeviceService
+    let permissions: PermissionsManager
+    @ObservationIgnored private(set) lazy var onboarding = OnboardingState(
+        directory: libraryDirectory, isOffscreen: isRender, permissions: permissions,
+        modelReady: { [weak self] in self?.modelSetup == .ready },
+        isTrialSaved: { [weak self] id in
+            guard let self else { return false }
+            _ = historyRevision
+            return !historyPreparing && library.entry(id: id) != nil
+        }
+    )
     private let insertionService: TextInsertionService
 
     private var transcriptionEngine: FluidSpeechProEngine?
@@ -111,14 +118,13 @@ final class AppController {
     private var dictationTask: Task<Void, Never>?
     private var stopSignal: StopSignal?
     private weak var disconnectedStop: StopSignal?
-    private var accessibilityNotificationObserver: NSObjectProtocol?
     private var pendingDeleteResetTask: Task<Void, Never>?
     private var pendingPhaseResetTask: Task<Void, Never>?
 
     var phase: RecordingPhase = .loadingModel {
         didSet {
             if phase == .starting { recorderRecoveryText = nil }
-            if !phase.canCancelDictation, onboardingTaps == 2 { onboardingTaps = 0 }
+            if !phase.canCancelDictation, onboarding.taps == 2 { onboarding.taps = 0 }
             pendingPhaseResetTask?.cancel()
             pendingPhaseResetTask = nil
             if let duration = phase.noticeDuration { transitionToReady(after: duration) }
@@ -133,65 +139,19 @@ final class AppController {
     var hotkeyConfigurationDidChange: (() -> Void)?
     var shortcutScopeDidChange: (() -> Void)?
 
-    var hasCompletedOnboarding = false
     var modelSetup: ModelSetup = .idle
-    var onboardingText = ""
-    var onboardingTaps = 0
-    private var onboardingTrial: (id: UUID, retained: Bool)?
-    private(set) var onboardingReceiptFailed = false
-    @ObservationIgnored weak var onboardingEditor: NSTextView?
-    private var trialDictationActive = false
-
-    private var onboardingReceipt: URL {
-        libraryDirectory.appendingPathComponent(ModelLocator.onboardingCompleteFileURL.lastPathComponent)
-    }
-
-    var onboardingTrialSucceeded: Bool {
-        guard let trial = onboardingTrial else { return false }
-        _ = historyRevision
-        return !trial.retained || (!historyPreparing && library.entry(id: trial.id) != nil)
-    }
-
-    var onboardingTrialNeedsSave: Bool { onboardingTrial != nil && !onboardingTrialSucceeded }
-
-    var onboardingReady: Bool {
-        microphoneGranted && accessibilityGranted && modelSetup == .ready
-    }
-
-    var focusedOnboardingEditor: NSTextView? {
-        guard !hasCompletedOnboarding, onboardingReady, let editor = onboardingEditor,
-              let window = editor.window, window.isKeyWindow, window.firstResponder === editor,
-              isRender || NSApp.isActive else { return nil }
-        return editor
-    }
-
-    var canUseRecordingShortcut: Bool {
-        hasCompletedOnboarding || trialDictationActive || focusedOnboardingEditor != nil
-    }
 
     func beginOnboardingSetup() {
         if modelSetup == .idle { startModelPreparation() }
     }
 
-    func loadOnboardingState() {
-        hasCompletedOnboarding = FileManager.default.fileExists(atPath: onboardingReceipt.path)
-    }
-
     func completeOnboarding() {
-        guard !hasCompletedOnboarding, onboardingReady, onboardingTrialSucceeded,
-              !phase.canCancelDictation, phase != .cancellingStart else { return }
-        do {
-            try Data().write(to: onboardingReceipt, options: .atomic)
-        } catch {
-            onboardingReceiptFailed = true
-            return
+        guard !phase.canCancelDictation, phase != .cancellingStart else { return }
+        let completed = onboarding.complete {
+            recorderRecoveryText = nil
+            sidebarSelection = .home
         }
-        onboardingEditor?.string = ""
-        onboardingText = ""
-        onboardingTrial = nil
-        recorderRecoveryText = nil
-        sidebarSelection = .home
-        hasCompletedOnboarding = true
+        guard completed else { return }
         shortcutScopeDidChange?()
         hotkeyConfigurationDidChange?()
     }
@@ -230,7 +190,6 @@ final class AppController {
         didSet { phaseDidChange?(phase) }
     }
     var canUndoLearnedCorrection: Bool { learnedNotice != nil && (phase == .ready || phase == .loadingModel) }
-    var inputDevices: [AudioInputDevice] = []
     var statusText: String = "Loading local model..."
     private let modelDisplayName = "Fluid Speech Pro"
     private(set) var historyRetention: HistoryRetention = .forever
@@ -246,15 +205,10 @@ final class AppController {
         didSet { if isRecordingShortcut { shortcutScopeDidChange?() } }
     }
     private var hotkeyRegistrationFailure = false
-    var usesOptionTapShortcut: Bool { accessibilityGranted }
+    var usesOptionTapShortcut: Bool { permissions.accessibilityGranted }
     var hotkeyDisplay: String {
-        accessibilityGranted ? shortcutModifier.symbol : hotkeyRegistrationFailure ? "Menu Bar" : "⌃⌥⇧ Space"
+        permissions.accessibilityGranted ? shortcutModifier.symbol : hotkeyRegistrationFailure ? "Menu Bar" : "⌃⌥⇧ Space"
     }
-    var accessibilityGranted = false
-    var microphoneGranted = false
-    var microphonePermissionState: MicrophonePermissionState = .notDetermined
-    var defaultInputDeviceID: AudioObjectID = kAudioObjectUnknown
-    var inputPreference: AudioInputPreference = .systemDefault
     var pendingTranscriptDeletion: PendingTranscriptDeletion?
     private(set) var insertionTargetIcon: NSImage?
     private(set) var missedCopyChangeCount: Int?
@@ -273,33 +227,16 @@ final class AppController {
         self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
         self.isRender = isRender
         self.insertionService = insertionService ?? TextInsertionService(isOffscreen: isRender)
-        guard !isRender else { return }
-        configureInputDeviceObservation()
-        configurePermissionObservation()
+        self.audioInput = AudioInputDeviceService(isOffscreen: isRender)
+        self.permissions = PermissionsManager(isOffscreen: isRender)
+        permissions.didRefresh = { [weak self] in self?.permissionsDidRefresh(hadMicrophone: $0, hadAccessibility: $1) }
+        audioInput.startObserving()
+        permissions.startObserving()
     }
 
     var canPasteLastTranscript: Bool {
-        hasCompletedOnboarding && accessibilityGranted && !phase.canCancelDictation
+        onboarding.isComplete && permissions.accessibilityGranted && !phase.canCancelDictation
             && phase != .cancellingStart && historyCount > 0
-    }
-
-    var prefersSystemDefaultInput: Bool {
-        if case .systemDefault = inputPreference {
-            return true
-        }
-        return false
-    }
-
-    var preferredPinnedInput: PinnedAudioInputPreference? {
-        if case .pinned(let pinnedPreference) = inputPreference {
-            return pinnedPreference
-        }
-        return nil
-    }
-
-    var defaultInputIsBluetooth: Bool {
-        let transport = inputDevices.first { $0.audioObjectID == defaultInputDeviceID }?.transportType
-        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
     }
 
     func launch() {
@@ -310,17 +247,17 @@ final class AppController {
             return
         }
 
-        loadOnboardingState()
-        inputPreference = inputPreferenceStore.load()
+        onboarding.load()
+        audioInput.loadPreference()
         let defaults = UserDefaults.standard
         shortcutModifier = defaults.string(forKey: "ShortcutModifier").flatMap(ShortcutModifier.init(rawValue:)) ?? .option
         loadHistory(defaults: defaults)
         _ = loadDictionary()
-        refreshInputDevices()
-        refreshPermissions()
+        audioInput.refresh()
+        permissions.refresh()
         statusText = idleStatusText
 
-        guard hasCompletedOnboarding else { return }
+        guard onboarding.isComplete else { return }
 
         startModelPreparation()
     }
@@ -362,86 +299,6 @@ final class AppController {
         return true
     }
 
-    func refreshPermissions() {
-        guard !isRender else { return }
-        syncPermissionState()
-    }
-
-    func promptForAccessibility() {
-        permissionsManager.promptForAccessibility()
-        refreshPermissions()
-    }
-
-    func beginAccessibilityPermissionFlow() {
-        promptForAccessibility()
-        openAccessibilitySettings()
-    }
-
-    func refreshInputDevices() {
-        guard !isRender else { return }
-        do {
-            let snapshot = try inputDeviceService.snapshot()
-            inputDevices = snapshot.devices
-            defaultInputDeviceID = snapshot.defaultDeviceID
-            migratePinnedInputPreferenceIfNeeded()
-        } catch {
-            inputDevices = []
-            defaultInputDeviceID = kAudioObjectUnknown
-        }
-    }
-
-    func useSystemDefaultInput() {
-        guard !prefersSystemDefaultInput else {
-            return
-        }
-
-        inputPreference = .systemDefault
-        inputPreferenceStore.save(inputPreference)
-    }
-
-    func pinInputDevice(_ device: AudioInputDevice) {
-        let pinnedPreference = PinnedAudioInputPreference(device: device)
-
-        guard inputPreference != .pinned(pinnedPreference) else {
-            return
-        }
-
-        inputPreference = .pinned(pinnedPreference)
-        inputPreferenceStore.save(inputPreference)
-    }
-
-    func isPreferredInput(_ device: AudioInputDevice) -> Bool {
-        guard let preferredPinnedInput else {
-            return false
-        }
-
-        return preferredPinnedInput.matches(device)
-    }
-
-    func openAccessibilitySettings() {
-        permissionsManager.openAccessibilitySettings()
-        refreshPermissions()
-    }
-
-    func openMicrophoneSettings() {
-        permissionsManager.openMicrophoneSettings()
-    }
-
-    func beginMicrophonePermissionFlow() {
-        Task {
-            switch permissionsManager.microphonePermissionState {
-            case .authorized:
-                break
-            case .notDetermined:
-                _ = await permissionsManager.requestMicrophoneAccess()
-            case .needsSettings, .unavailable:
-                openMicrophoneSettings()
-            }
-
-            refreshPermissions()
-        }
-    }
-
     func toggleRecording() async {
         switch phase {
         case .starting:
@@ -456,8 +313,8 @@ final class AppController {
     }
 
     func startRecording() async {
-        let editor = focusedOnboardingEditor
-        guard dictationTask == nil, hasCompletedOnboarding || editor != nil else { return }
+        let editor = onboarding.focusedEditor
+        guard dictationTask == nil, onboarding.isComplete || editor != nil else { return }
 
         if modelSetup == .missing || modelSetup == .failed {
             setRecorderIssue(.modelUnavailable)
@@ -473,7 +330,7 @@ final class AppController {
               phase != .recording,
               phase != .transcribing else { return }
 
-        guard microphoneGranted else { setRecorderIssue(.microphonePermissionRequired); return }
+        guard permissions.microphoneGranted else { setRecorderIssue(.microphonePermissionRequired); return }
         let engine: FluidSpeechProEngine?
 #if DEBUG
         engine = transcriptionEngine ?? (trialSpeechFixture == nil ? nil : FluidSpeechProEngine(modelURL: libraryDirectory))
@@ -485,23 +342,17 @@ final class AppController {
             return
         }
 
-        trialDictationActive = editor != nil
+        let trialTarget = onboarding.beginTrial(at: editor)
         if canUndoLearnedCorrection { clearLearnedNotice() }
         phase = .starting
         insertionService.stopWatchingForCorrection()
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
-        let trialTarget: (() -> NSTextView?)? = editor.map { editor in
-            { [weak self, weak editor] in
-                guard let editor, self?.focusedOnboardingEditor === editor else { return nil }
-                return editor
-            }
-        }
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                trialDictationActive = false
+                onboarding.endTrial()
                 dictationTask = nil
                 stopSignal = nil
                 disconnectedStop = nil
@@ -554,7 +405,7 @@ final class AppController {
     private func makeDictation(using engine: FluidSpeechProEngine, stop: StopSignal? = nil,
                                trialTarget: (() -> NSTextView?)? = nil) -> Dictation<TextInsertionService.Result> {
         let id = UUID()
-        let canSend: (() -> Bool)? = trialTarget == nil ? { self.canSendDictation() } : nil
+        let canSend: (() -> Bool)? = trialTarget == nil ? { self.permissions.isAccessibilityTrusted } : nil
         var audioSeconds = 0.0
         var transcriptionMs = 0
         return Dictation(
@@ -603,8 +454,7 @@ final class AppController {
                     )
                     self.saveDictation(entry)
                     if trialTarget != nil, insertion?.landing == .landed, !Task.isCancelled {
-                        self.onboardingTrial = (id, retained)
-                        self.onboardingReceiptFailed = false
+                        self.onboarding.recordVerifiedDelivery(id: id, retained: retained)
                     }
                 } else {
                     self.lastTranscript = ""
@@ -1096,35 +946,12 @@ final class AppController {
 
     /// Pastes the last transcript into the focused app again (Control + Command + V).
     func pasteLastTranscript() {
-        refreshPermissions()
+        permissions.refresh()
         guard canPasteLastTranscript, let transcript = historyEntry(at: 0)?.text else { return }
         Task { @MainActor in
-            guard canSendDictation() else { return }
-            _ = try? await insertionService.insert(transcript, dictionary: wordDictionary, mayWriteClipboard: canSendDictation)
-        }
-    }
-
-    private func canSendDictation() -> Bool {
-        isRender ? accessibilityGranted : permissionsManager.isAccessibilityGranted
-    }
-
-    private func configureInputDeviceObservation() {
-        inputDeviceService.startObserving { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.refreshInputDevices()
-            }
-        }
-    }
-
-    private func configurePermissionObservation() {
-        accessibilityNotificationObserver = DistributedNotificationCenter.default().addObserver(
-            forName: NSNotification.Name("com.apple.accessibility.api"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.syncPermissionState()
-            }
+            guard permissions.isAccessibilityTrusted else { return }
+            _ = try? await insertionService.insert(transcript, dictionary: wordDictionary,
+                                                   mayWriteClipboard: { self.permissions.isAccessibilityTrusted })
         }
     }
 
@@ -1156,35 +983,10 @@ final class AppController {
         .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    var effectiveInput: AudioInputDevice? {
-        recordingInputOverride ?? inputDevices.first { $0.audioObjectID == defaultInputDeviceID }
-    }
-
-    var usesBuiltInInputFallback: Bool {
-        defaultInputIsBluetooth && preferredPinnedInput?.resolvedDevice(in: inputDevices) == nil
-            && recordingInputOverride != nil
-    }
-
-    private var recordingInputOverride: AudioInputDevice? {
-        if let pinnedDevice = preferredPinnedInput?.resolvedDevice(in: inputDevices) {
-            return pinnedDevice
-        }
-
-        if defaultInputIsBluetooth {
-            return inputDevices.first { $0.transportType == kAudioDeviceTransportTypeBuiltIn }
-        }
-        return nil
-    }
-
-    private func prepareInputDeviceForRecording() -> AudioObjectID? {
-        refreshInputDevices()
-        return recordingInputOverride?.audioObjectID
-    }
-
     private func record(until stop: StopSignal, expandAccessibility: Bool) async throws -> [Float] {
-        microphoneGranted = await permissionsManager.requestMicrophoneAccess()
+        let authorized = await permissions.authorizeRecording()
         try Task.checkCancellation()
-        guard microphoneGranted else { throw RecorderIssue.microphonePermissionRequired }
+        guard authorized else { throw RecorderIssue.microphonePermissionRequired }
 
         recordingDuration = 0
         lastTranscript = ""
@@ -1210,7 +1012,7 @@ final class AppController {
         while true {
             try Task.checkCancellation()
             let recorder = AudioRecorderService(
-                deviceID: prepareInputDeviceForRecording(),
+                deviceID: audioInput.prepareForRecording(),
                 onDeviceLost: { [weak self] in self?.recorderDeviceLost(for: stop) }
             ) { [weak self] level, duration in
                 self?.receiveRecorderMeter(level: CGFloat(level), duration: duration, for: stop)
@@ -1231,7 +1033,7 @@ final class AppController {
 
                 guard attempt < 2 else { throw RecorderIssue.recordingStartFailed }
 
-                refreshInputDevices()
+                audioInput.refresh()
                 try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
                 retryDelayMilliseconds *= 2
                 attempt += 1
@@ -1359,46 +1161,23 @@ final class AppController {
 
     private var idleStatusText: String {
         if modelSetup == .missing || modelSetup == .failed { return RecorderIssue.modelUnavailable.statusMessage }
-        if !microphoneGranted {
+        if !permissions.microphoneGranted {
             return "Grant microphone access to start dictation."
         }
 
         return modelSetup != .ready ? "Loading local model..." : "Ready when you are"
     }
 
-    private func syncPermissionState() {
-        updatePermissions(microphone: permissionsManager.microphonePermissionState,
-                          accessibility: permissionsManager.isAccessibilityGranted)
-    }
+    private func permissionsDidRefresh(hadMicrophone: Bool, hadAccessibility: Bool) {
+        if hadMicrophone, hadAccessibility, modelSetup == .ready, !onboarding.isReady { shortcutScopeDidChange?() }
+        if hadAccessibility != permissions.accessibilityGranted { hotkeyConfigurationDidChange?() }
 
-    func updatePermissions(microphone: MicrophonePermissionState, accessibility: Bool) {
-        let wasReady = onboardingReady
-        let accessibilityChanged = accessibilityGranted != accessibility
-        microphonePermissionState = microphone
-        microphoneGranted = microphone == .authorized
-        accessibilityGranted = accessibility
-        if wasReady, !onboardingReady { shortcutScopeDidChange?() }
-        if accessibilityChanged { hotkeyConfigurationDidChange?() }
-
-        if (microphoneGranted && phase == .error(.microphonePermissionRequired))
-            || (accessibilityGranted && phase == .error(.accessibilityPermissionRequired)) { dismissRecorderNotice() }
+        if (permissions.microphoneGranted && phase == .error(.microphonePermissionRequired))
+            || (permissions.accessibilityGranted && phase == .error(.accessibilityPermissionRequired)) { dismissRecorderNotice() }
         guard phase != .recording, phase != .transcribing, !phase.isInsertedPhase, !phase.dismissesRecorderNotice else {
             return
         }
 
         statusText = idleStatusText
-    }
-
-    private func migratePinnedInputPreferenceIfNeeded() {
-        guard case .pinned(let pinnedPreference) = inputPreference,
-              pinnedPreference.needsUIDMigration,
-              let resolvedDevice = pinnedPreference.resolvedDevice(in: inputDevices)
-        else {
-            return
-        }
-
-        let migratedPreference = PinnedAudioInputPreference(device: resolvedDevice)
-        inputPreference = .pinned(migratedPreference)
-        inputPreferenceStore.save(inputPreference)
     }
 }

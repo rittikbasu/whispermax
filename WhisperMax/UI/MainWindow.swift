@@ -17,7 +17,7 @@ struct MainWindow: View {
 
     var body: some View {
         Group {
-            if controller.hasCompletedOnboarding {
+            if controller.onboarding.isComplete {
                 pages
             } else {
                 OnboardingView()
@@ -31,7 +31,7 @@ struct MainWindow: View {
         .foregroundStyle(WindowStyle.primary)
         .tint(WindowStyle.filled)
         .background {
-            ConnectWindow(controller: controller, chrome: chrome, onboarded: controller.hasCompletedOnboarding,
+            ConnectWindow(controller: controller, chrome: chrome, onboarded: controller.onboarding.isComplete,
                           selection: controller.sidebarSelection, searching: controller.isSearchingHistory,
                           query: $query, titlebarHeight: $titlebarHeight)
         }
@@ -40,7 +40,7 @@ struct MainWindow: View {
                 if let message = controller.historyStorageMessage {
                     Text(message).padding(10).background(WindowStyle.raised, in: WindowStyle.row)
                 }
-                if let message = controller.historyRetryMessage, !controller.onboardingTrialNeedsSave {
+                if let message = controller.historyRetryMessage, !controller.onboarding.trialNeedsSave {
                     HStack {
                         Text(message)
                         Button("Retry", action: controller.retryHistoryCleanup)

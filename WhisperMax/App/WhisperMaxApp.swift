@@ -41,7 +41,7 @@ struct WhisperMaxApp: App {
                     NSApp.activate()
                 }
                 .keyboardShortcut(",", modifiers: .command)
-                .disabled(!appDelegate.controller.hasCompletedOnboarding)
+                .disabled(!appDelegate.controller.onboarding.isComplete)
             }
             CommandMenu("View") {
                 Button("Search") {
@@ -51,19 +51,19 @@ struct WhisperMaxApp: App {
                     NSApp.activate()
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(!appDelegate.controller.hasCompletedOnboarding || appDelegate.controller.sidebarSelection == .settings)
+                .disabled(!appDelegate.controller.onboarding.isComplete || appDelegate.controller.sidebarSelection == .settings)
                 Button("History") {
                     appDelegate.controller.sidebarSelection = .home
                     openWindow(id: "main")
                 }
                 .keyboardShortcut("1", modifiers: .command)
-                .disabled(!appDelegate.controller.hasCompletedOnboarding)
+                .disabled(!appDelegate.controller.onboarding.isComplete)
                 Button("Dictionary") {
                     appDelegate.controller.sidebarSelection = .dictionary
                     openWindow(id: "main")
                 }
                 .keyboardShortcut("2", modifiers: .command)
-                .disabled(!appDelegate.controller.hasCompletedOnboarding)
+                .disabled(!appDelegate.controller.onboarding.isComplete)
             }
         }
 

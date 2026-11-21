@@ -40,39 +40,39 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        controller.refreshPermissions()
-        controller.refreshInputDevices()
+        controller.permissions.refresh()
+        controller.audioInput.refresh()
         menu.removeAllItems()
 
         let active = controller.phase == .recording || controller.phase == .starting
         let record = add(active ? "Stop Dictating" : "Start Dictating", #selector(toggle))
-        record.isEnabled = controller.hasCompletedOnboarding && controller.microphoneGranted
+        record.isEnabled = controller.onboarding.isComplete && controller.permissions.microphoneGranted
             && controller.phase != .loadingModel && controller.phase != .cancellingStart && controller.phase != .transcribing
         let key = controller.hotkeyDisplay
         record.badge = !record.isEnabled || key == "Menu Bar" ? nil
             : NSMenuItemBadge(string: !controller.usesOptionTapShortcut || active ? key : "\(key) \(key)")
 
         let paste = add("Paste Last Transcript", #selector(pasteLast),
-                        key: controller.accessibilityGranted && controller.hasCompletedOnboarding ? "v" : "",
+                        key: controller.permissions.accessibilityGranted && controller.onboarding.isComplete ? "v" : "",
                         modifiers: [.control, .command])
         paste.isEnabled = controller.canPasteLastTranscript
         if controller.canUndoLearnedCorrection { add("Undo Learned Correction", #selector(undoLearned)) }
         if controller.recorderRecoveryText != nil { add("Copy Dictation", #selector(copyRecovery)) }
         menu.addItem(.separator())
 
-        let microphone = NSMenuItem(title: "Microphone: \(controller.effectiveInput?.name ?? "No input available")",
+        let microphone = NSMenuItem(title: "Microphone: \(controller.audioInput.effectiveInput?.name ?? "No input available")",
                                     action: nil, keyEquivalent: "")
         let inputs = NSMenu()
         inputs.autoenablesItems = false
         let automatic = NSMenuItem(title: "Automatic", action: #selector(chooseInput(_:)), keyEquivalent: "")
         automatic.target = self
-        automatic.state = controller.prefersSystemDefaultInput ? .on : .off
+        automatic.state = controller.audioInput.prefersSystemDefaultInput ? .on : .off
         inputs.addItem(automatic)
-        for device in controller.inputDevices {
+        for device in controller.audioInput.devices {
             let item = NSMenuItem(title: device.name, action: #selector(chooseInput(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = device
-            item.state = controller.isPreferredInput(device) ? .on : .off
+            item.state = controller.audioInput.isPreferredInput(device) ? .on : .off
             inputs.addItem(item)
         }
         microphone.submenu = inputs
@@ -81,9 +81,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
         add("Open whispermax", #selector(openMainWindow))
         add("Settings…", #selector(openSettings), key: ",")
-        if !controller.accessibilityGranted {
+        if !controller.permissions.accessibilityGranted {
             add("Accessibility Is Off…", #selector(fixAccessibility))
-        } else if !controller.microphoneGranted {
+        } else if !controller.permissions.microphoneGranted {
             add("Microphone Is Off…", #selector(fixMicrophone))
         }
         menu.addItem(.separator())
@@ -128,11 +128,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func copyRecovery() { controller.copyRecorderRecovery() }
     @objc private func openMainWindow() { openWindow?(false) }
     @objc private func openSettings() { openWindow?(true) }
-    @objc private func fixAccessibility() { controller.beginAccessibilityPermissionFlow() }
-    @objc private func fixMicrophone() { controller.beginMicrophonePermissionFlow() }
+    @objc private func fixAccessibility() { controller.permissions.beginAccessibilityPermissionFlow() }
+    @objc private func fixMicrophone() { controller.permissions.beginMicrophonePermissionFlow() }
 
     @objc private func chooseInput(_ item: NSMenuItem) {
-        if let device = item.representedObject as? AudioInputDevice { controller.pinInputDevice(device) }
-        else { controller.useSystemDefaultInput() }
+        if let device = item.representedObject as? AudioInputDevice { controller.audioInput.pinInputDevice(device) }
+        else { controller.audioInput.useSystemDefaultInput() }
     }
 }

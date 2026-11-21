@@ -28,6 +28,9 @@ targets:
   WhisperMax:
     type: application
     platform: macOS
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: WhisperMax/Audio/AudioInputDeviceListeners.h
     sources:
       - path: WhisperMax
     dependencies:
