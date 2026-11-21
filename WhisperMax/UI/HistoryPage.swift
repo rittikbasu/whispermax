@@ -6,6 +6,7 @@ struct HistoryScene {
     var hovered: UUID?
     var correction: NSRange?
     var replacement = ""
+    var jumpTo: Date?
 }
 
 struct HistoryPage: View {
@@ -14,46 +15,81 @@ struct HistoryPage: View {
     let now: Date
     let scene: HistoryScene
     @State private var more = false
-    @State private var facts: [String] = []
+    @State private var mostUsedApp: String?
     @State private var missing: HistorySummary.Day?
+    @State private var rows = 0..<Library.pageSize
+    @State private var anchor: (Int, UnitPoint) = (0, .top)
+    @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
+    @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .title3) private var figureSize: CGFloat = 21
 
     var body: some View {
         let summary = HistorySummary(totals: controller.dailyTotals, now: now, locale: locale)
-        let entries = controller.history
-        let missingIndex = missing.map { firstIndex(on: $0.date, in: entries) }
+        let facts = summary.facts(mostUsedApp: mostUsedApp)
+        let count = controller.historyCount
+        let revision = controller.historyRevision
+        let missingIndex = missing.map { firstIndex(on: $0.date) }
+        let lower = min(rows.lowerBound, count)
+        let upper = min(rows.upperBound, count)
         return ScrollViewReader { scroll in
-            ScrollView {
+            let choose: (HistorySummary.Day) -> Void = { day in
+                let index = firstIndex(on: day.date)
+                if let entry = controller.historyEntry(at: index),
+                   Calendar.current.isDate(entry.createdAt, inSameDayAs: day.date) {
+                    missing = nil
+                } else {
+                    missing = day
+                }
+                anchor = (index, .top)
+                rows = index..<(index + Library.pageSize * 2)
+                if index == lower { scroll.scrollTo(index, anchor: .top) }
+            }
+            return ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    headline(summary) { day in
-                        let index = firstIndex(on: day.date, in: entries)
-                        if index < entries.count, Calendar.current.isDate(entries[index].createdAt, inSameDayAs: day.date) {
-                            missing = nil
-                            scroll.scrollTo(index, anchor: .top)
-                        } else if missing?.id == day.id {
-                            scrollToMissing(at: index, entries: entries, with: scroll)
-                        } else {
-                            missing = day
-                        }
-                    }
-                    .zIndex(1)
-                    .padding(.bottom, 22)
+                    if controller.historyPreparing {
+                        Text("Preparing history…").font(.system(size: bodySize))
+                    } else {
+                        headline(summary, facts: facts, choose: choose)
+                            .zIndex(1)
+                            .padding(.bottom, 22)
 
-                    ForEach(entries.indices, id: \.self) { index in
-                        let entry = entries[index]
-                        VStack(alignment: .leading, spacing: 0) {
-                            if index == missingIndex, let missing { missingRow(missing) }
-                            if index == 0 || !Calendar.current.isDate(entry.createdAt, inSameDayAs: entries[index - 1].createdAt) {
-                                dayLabel(entry.createdAt)
-                                    .padding(.top, index == 0 ? 0 : 12)
-                                    .padding(.bottom, 6)
-                            }
-                            HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene())
-                                .id(entry.id)
+                        if lower > 0 {
+                            Color.clear.frame(height: 1).accessibilityHidden(true)
+                                .id("newer-\(lower)")
+                                .onAppear {
+                                    guard rows.lowerBound == lower else { return }
+                                    anchor = (lower, .top)
+                                    let start = max(0, lower - Library.pageSize)
+                                    rows = start..<min(upper, start + Library.pageSize * 4)
+                                }
                         }
-                    }
-                    if missingIndex == entries.count, let missing {
-                        missingRow(missing)
-                            .id("missing-day")
+                        ForEach(lower..<upper, id: \.self) { index in
+                            VStack(alignment: .leading, spacing: 0) {
+                                if index == missingIndex, let missing { missingRow(missing) }
+                                if let entry = controller.historyEntry(at: index) {
+                                    if index == lower || !Calendar.current.isDate(entry.createdAt, inSameDayAs:
+                                        controller.historyEntry(at: index - 1)?.createdAt ?? .distantPast) {
+                                        dayLabel(entry.createdAt)
+                                            .padding(.top, index == lower ? 0 : 12)
+                                            .padding(.bottom, 6)
+                                    }
+                                    HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene())
+                                        .id(entry.id)
+                                }
+                            }
+                            .id(index)
+                        }
+                        if upper < count {
+                            Color.clear.frame(height: 1).accessibilityHidden(true)
+                                .id("older-\(upper)")
+                                .onAppear {
+                                    guard rows.upperBound == upper else { return }
+                                    anchor = (upper - 1, .bottom)
+                                    let end = upper + Library.pageSize
+                                    rows = max(lower, end - Library.pageSize * 4)..<end
+                                }
+                        }
+                        if missingIndex == count, let missing { missingRow(missing).id(count) }
                     }
                 }
                 .frame(maxWidth: WindowStyle.width, alignment: .leading)
@@ -62,48 +98,50 @@ struct HistoryPage: View {
                 .padding(.bottom, 36)
                 .frame(maxWidth: .infinity, alignment: .top)
             }
-            .onChange(of: missing?.id) {
-                if let missingIndex {
-                    scrollToMissing(at: missingIndex, entries: entries, with: scroll)
+            .onChange(of: rows) {
+                scroll.scrollTo(anchor.0, anchor: anchor.1)
+            }
+            .onChange(of: scene.jumpTo, initial: true) {
+                if let date = scene.jumpTo, let day = summary.days.first(where: { $0.date == date }) { choose(day) }
+            }
+            .onChange(of: count) {
+                if rows.lowerBound > 0 && count <= rows.lowerBound {
+                    anchor = (0, .top)
+                    rows = 0..<Library.pageSize
                 }
             }
         }
-        .onChange(of: more || scene.more, initial: true) { _, expanded in
-            if expanded { facts = summary.facts(in: entries) }
-        }
-        .onChange(of: entries.count) {
-            if more || scene.more { facts = summary.facts(in: entries) }
-        }
-        .onChange(of: controller.dailyTotals) {
-            if more || scene.more { facts = summary.facts(in: entries) }
+        .task(id: (more || scene.more) ? revision : nil) {
+            mostUsedApp = nil
+            guard (more || scene.more), summary.busiestDay != nil else { return }
+            let app = await controller.mostUsedApp(since: summary.historyStart)
+            if !Task.isCancelled { mostUsedApp = app }
         }
     }
 
-    private func headline(_ summary: HistorySummary, choose: @escaping (HistorySummary.Day) -> Void) -> some View {
+    private func headline(_ summary: HistorySummary, facts: [String], choose: @escaping (HistorySummary.Day) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             YearStrip(summary: summary, choose: choose)
             if more || scene.more {
                 figures(summary)
                     .overlay(alignment: .topTrailing) {
                         Button("Less") { more = false }
-                            .font(WindowStyle.small)
+                            .font(.system(size: smallSize))
                             .foregroundStyle(WindowStyle.tertiary)
                             .buttonStyle(.plain)
                     }
                 .padding(.top, 16)
-                Rectangle().fill(WindowStyle.hairline).frame(height: 1)
-                    .padding(.top, 18)
-                    .padding(.bottom, 12)
                 HStack(alignment: .firstTextBaseline) {
                     Text(facts.joined(separator: " · "))
                         .foregroundStyle(WindowStyle.tertiary)
                     Spacer(minLength: 12)
-                    Button("Copy as image") { copySummary(summary) }
+                    Button("Copy as image") { copySummary(summary, facts: facts) }
                         .foregroundStyle(WindowStyle.secondary)
                         .buttonStyle(.plain)
                         .fixedSize()
                 }
-                .font(WindowStyle.small)
+                .font(.system(size: smallSize))
+                .padding(.top, 18)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     if let sentence = summary.sentence {
@@ -127,12 +165,12 @@ struct HistoryPage: View {
                         Button("More ›") { more = true }
                             .accessibilityLabel("More history statistics")
                             .buttonStyle(.plain)
-                            .font(WindowStyle.small)
+                            .font(.system(size: smallSize))
                             .foregroundStyle(WindowStyle.tertiary)
                             .fixedSize()
                     }
                 }
-                .font(WindowStyle.body)
+                .font(.system(size: bodySize))
                 .lineSpacing(4)
                 .foregroundStyle(WindowStyle.secondary)
                 .padding(.top, 13)
@@ -150,18 +188,18 @@ struct HistoryPage: View {
 
     private func figure(_ value: String, _ detail: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(value).font(WindowStyle.figure)
-            Text(detail).font(WindowStyle.small).foregroundStyle(WindowStyle.tertiary)
+            Text(value).font(.system(size: figureSize, weight: .medium).monospacedDigit())
+            Text(detail).font(.system(size: smallSize)).foregroundStyle(WindowStyle.tertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func copySummary(_ summary: HistorySummary) {
+    private func copySummary(_ summary: HistorySummary, facts: [String]) {
         let content = VStack(alignment: .leading, spacing: 16) {
             YearStrip(summary: summary)
             figures(summary)
             if !facts.isEmpty {
-                Text(facts.joined(separator: " · ")).font(WindowStyle.small).foregroundStyle(WindowStyle.tertiary)
+                Text(facts.joined(separator: " · ")).font(.system(size: smallSize)).foregroundStyle(WindowStyle.tertiary)
             }
         }
         .frame(width: WindowStyle.width)
@@ -183,7 +221,7 @@ struct HistoryPage: View {
             : calendar.isDate(date, inSameDayAs: yesterday) ? "Yesterday"
             : date.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "en_GB")))
         return Text(label)
-            .font(WindowStyle.small.weight(.medium))
+            .font(.system(size: smallSize, weight: .medium))
             .foregroundStyle(WindowStyle.tertiary)
             .accessibilityAddTraits(.isHeader)
     }
@@ -192,15 +230,10 @@ struct HistoryPage: View {
         VStack(alignment: .leading, spacing: 8) {
             dayLabel(day.date)
             Text(missingText(day))
-                .font(WindowStyle.body)
+                .font(.system(size: bodySize))
                 .foregroundStyle(WindowStyle.secondary)
         }
         .padding(.bottom, 14)
-    }
-
-    private func scrollToMissing(at index: Int, entries: [TranscriptEntry], with scroll: ScrollViewProxy) {
-        if index == entries.count { scroll.scrollTo("missing-day", anchor: .top) }
-        else { scroll.scrollTo(index, anchor: .top) }
     }
 
     private func missingText(_ day: HistorySummary.Day) -> String {
@@ -209,15 +242,7 @@ struct HistoryPage: View {
         return "\(day.words.formatted(.number.locale(locale))) \(day.words == 1 ? "word" : "words") on \(date). The text is no longer kept."
     }
 
-    private func firstIndex(on date: Date, in entries: [TranscriptEntry]) -> Int {
-        let end = Calendar.current.date(byAdding: .day, value: 1, to: date)!
-        var low = 0
-        var high = entries.count
-        while low < high {
-            let middle = (low + high) / 2
-            if entries[middle].createdAt >= end { low = middle + 1 }
-            else { high = middle }
-        }
-        return low
+    private func firstIndex(on date: Date) -> Int {
+        controller.historyIndex(before: Calendar.current.date(byAdding: .day, value: 1, to: date)!)
     }
 }

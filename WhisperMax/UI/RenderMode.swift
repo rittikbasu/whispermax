@@ -40,7 +40,7 @@ enum RenderMode {
         defer { defaults.removePersistentDomain(forName: suite) }
         let first = id(1)
         let selection = (fixText as NSString).range(of: "cloud code")
-        let scenes: [Scene] = [
+        var scenes: [Scene] = [
             .init(name: "history-50000", entryCount: 50_000),
             .init(name: "history-empty", days: 0, entryCount: 0),
             .init(name: "history-first-day", days: 1, entryCount: 1),
@@ -59,6 +59,7 @@ enum RenderMode {
             .init(name: "search-deletion", search: "pipeline"),
             .init(name: "search-empty", search: "not in any transcript")
         ]
+        if CommandLine.arguments.contains("--whispermax-warm-history") { scenes.append(scenes.removeFirst()) }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for scene in scenes {
@@ -67,7 +68,11 @@ enum RenderMode {
                 }
             }
             checkMenu(in: directory)
+            try checkColdRetention(in: directory, defaults: defaults)
+            try checkMigrationOrdering(in: directory, defaults: defaults)
             try checkRetention(in: directory, now: now, defaults: defaults)
+            try checkManualCorrection(in: directory, now: now, defaults: defaults)
+            try checkNumericLog()
         } catch {
             FileHandle.standardError.write(Data("Render failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
@@ -81,7 +86,6 @@ enum RenderMode {
         controller.hasCompletedOnboarding = true
         controller.microphoneGranted = true
         controller.accessibilityGranted = true
-        controller.dailyTotals = totals(scene.days, now: now)
         controller.sidebarSelection = scene.page
         controller.isSearchingHistory = scene.search != nil
         controller.phase = .ready
@@ -99,15 +103,36 @@ enum RenderMode {
                 controller.defaultInputDeviceID = 2
             }
         }
-        controller.history = entries(for: scene, now: now)
-        if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
-        let deleted = scene.name == "search-deletion" ? controller.history.first : nil
-        if let deleted {
-            precondition(Library(directory: scratch).replace(with: controller.history))
-            controller.deleteEntry(deleted)
+        let fixture = entries(for: scene, now: now)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(totals(scene.days, now: now)).write(to: scratch.appendingPathComponent("daily-totals.json"))
+        let source = scratch.appendingPathComponent("history.jsonl")
+        FileManager.default.createFile(atPath: source.path, contents: nil)
+        let lines = try FileHandle(forWritingTo: source)
+        for entry in fixture.reversed() {
+            var line = try encoder.encode(entry)
+            line.append(0x0A)
+            try lines.write(contentsOf: line)
         }
-        let matches = scene.search.map { SearchResults.find($0, in: controller.history) }
+        try lines.close()
+        if scene.entryCount == 50_000 {
+            let start = ContinuousClock.now
+            let migration = Library(directory: scratch)
+            precondition(migration.load().first == fixture.first && migration.count == 50_000 && !migration.cleanupFailed)
+            print(String(format: "50,000 entries: %.1f ms for first migration through first page",
+                         (ContinuousClock.now - start) / .milliseconds(1)))
+        }
         let start = ContinuousClock.now
+        controller.loadHistory(defaults: defaults)
+        precondition(controller.historyEntry(at: 0) == fixture.first)
+        let storageReady = ContinuousClock.now
+        if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
+        let deleted = scene.name == "search-deletion" ? controller.historyEntry(at: 0) : nil
+        if let deleted { controller.deleteEntry(deleted) }
+        let disk = Library(directory: scratch)
+        let matches = scene.search.map { disk.matches($0) }
         let size = MainWindowChrome.initialSize
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -118,15 +143,23 @@ enum RenderMode {
         let chrome = MainWindowChrome(controller: controller)
         chrome.attach(to: window, onboarded: true)
         window.setFrame(NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: size), display: false)
-        let hosting = NSHostingView(rootView: MainWindow(
-            fixedDate: now, scene: scene.history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
-            chrome: chrome, renderLogin: true, initialMatches: matches ?? [],
-            query: scene.search ?? "", resultCount: matches?.count
-        ).environment(controller).environment(\.locale, Locale(identifier: "en_US")).defaultAppStorage(defaults))
+        func content(_ history: HistoryScene) -> some View {
+            MainWindow(fixedDate: now, scene: history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
+                       chrome: chrome, renderLogin: true, initialMatches: matches ?? [],
+                       query: scene.search ?? "", resultCount: matches?.count
+            ).environment(controller).environment(\.locale, Locale(identifier: "en_US")).defaultAppStorage(defaults)
+        }
+        let hosting = NSHostingView(rootView: content(scene.history))
         hosting.sizingOptions = []
         window.contentView = hosting
         let frame = window.contentView!.superview!
+        let layoutStart = ContinuousClock.now
         frame.layoutSubtreeIfNeeded()
+        if scene.history.more {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            frame.layoutSubtreeIfNeeded()
+        }
+        let drawStart = ContinuousClock.now
         let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(frame.bounds.width * 2), pixelsHigh: Int(frame.bounds.height * 2),
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -138,20 +171,76 @@ enum RenderMode {
         if scene.entryCount == 50_000 {
             let parts = firstDraw.components
             let milliseconds = Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
-            print(String(format: "50,000 entries: %.1f ms from window creation to first draw", milliseconds))
+            precondition(controller.historyCount == 50_000)
+            precondition(transcript(in: frame)?.string == fixture.first?.text)
+            print(String(format: "50,000 entries: %.1f ms from reopening storage to first useful draw (storage %.1f, window %.1f, layout %.1f, draw %.1f)",
+                         milliseconds, (storageReady - start) / .milliseconds(1), (layoutStart - storageReady) / .milliseconds(1),
+                         (drawStart - layoutStart) / .milliseconds(1),
+                         (ContinuousClock.now - drawStart) / .milliseconds(1)))
         }
         let png = bitmap.representation(using: .png, properties: [:])!
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
         if scene.entryCount == 50_000, CommandLine.arguments.contains("--whispermax-search-timing") {
             measureSearch(controller, chrome: chrome, frame: frame, bitmap: bitmap)
         }
+        if scene.entryCount == 50_000, CommandLine.arguments.contains("--whispermax-history-navigation") {
+            let scroll = scrollView(in: frame)!
+            let started = ContinuousClock.now
+            for index in [31, 63, 95, 127, 159] {
+                let y = scroll.documentView!.frame.height - scroll.contentView.bounds.height
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                var remaining = 0.0
+                runLoop {
+                    frame.layoutSubtreeIfNeeded()
+                    frame.cacheDisplay(in: frame.bounds, to: bitmap)
+                    remaining = scroll.documentView!.frame.height - scroll.contentView.bounds.maxY
+                    return remaining > 400
+                }
+                precondition(controller.historyEntry(at: index)?.text == "Synthetic marker \(index).")
+            }
+            print(String(format: "Scrolled five pages past the initial range: %.1f ms", (ContinuousClock.now - started) / .milliseconds(1)))
+            let date = Calendar.current.date(byAdding: .day, value: -350, to: Calendar.current.startOfDay(for: now))!
+            let jump = ContinuousClock.now
+            hosting.rootView = content(HistoryScene(jumpTo: date))
+            precondition(controller.historyIndex(before: Calendar.current.date(byAdding: .day, value: 1, to: date)!) == 49_000)
+            runLoop {
+                frame.layoutSubtreeIfNeeded()
+                frame.cacheDisplay(in: frame.bounds, to: bitmap)
+                return transcripts(in: frame).contains { view in
+                    view.string == "Synthetic archive marker." && view.visibleRect.height > 0
+                }
+            }
+            print(String(format: "Year strip to day 350 (row 49,000): %.1f ms", (ContinuousClock.now - jump) / .milliseconds(1)))
+            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("history-archived-day.png"))
+        }
+        if scene.name == "history-over-a-year", CommandLine.arguments.contains("--whispermax-history-navigation") {
+            let text = transcript(in: frame)!
+            text.setSelectedRange(NSRange(location: 0, length: 0))
+            text.moveWordRightAndModifySelection(nil)
+            text.moveWordRightAndModifySelection(nil)
+            let range = text.selectedRange()
+            precondition((text.string as NSString).substring(with: range).split(separator: " ").count == 2)
+            precondition(text.textStorage!.attribute(.backgroundColor, at: 0, effectiveRange: nil) == nil)
+            let confirm = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                           charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+            text.keyDown(with: confirm)
+            runLoop {
+                frame.layoutSubtreeIfNeeded()
+                return text.textStorage!.attribute(.backgroundColor, at: 0, effectiveRange: nil) != nil
+            }
+            precondition(controller.historyEntry(at: 0) == fixture.first)
+            print("Keyboard correction: two word-selection commands accumulated before Return opened the draft")
+        }
         if let deleted {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                                          timestamp: 0, windowNumber: window.windowNumber, context: nil,
                                          characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6)!
-            precondition(!controller.history.contains(deleted) && controller.pendingTranscriptDeletion != nil)
+            precondition(controller.historyEntry(at: 0) != deleted && controller.pendingTranscriptDeletion != nil)
             precondition(chrome.handleSearchUndo(event))
-            precondition(controller.history.contains(deleted) && controller.isSearchingHistory
+            precondition(controller.historyEntry(at: 0) == deleted && controller.isSearchingHistory
                          && controller.pendingTranscriptDeletion == nil)
             precondition(Library(directory: scratch).load().contains(deleted))
             print("Search deletion: Command-Z restored the result without dismissing search")
@@ -190,6 +279,16 @@ enum RenderMode {
         frame.layoutSubtreeIfNeeded()
         precondition(historyScroll.contentView.bounds.origin == scrollBeforeSearch)
         print("Search: Escape restored the tabs and the previous History scroll position")
+    }
+
+    private static func transcript(in view: NSView) -> NSTextView? {
+        if let text = view as? NSTextView, text.accessibilityLabel() == "Transcript" { return text }
+        return view.subviews.lazy.compactMap { transcript(in: $0) }.first
+    }
+
+    private static func transcripts(in view: NSView) -> [NSTextView] {
+        if let text = view as? NSTextView, text.accessibilityLabel() == "Transcript" { return [text] }
+        return view.subviews.flatMap { transcripts(in: $0) }
     }
 
     private static func scrollView(in view: NSView) -> NSScrollView? {
@@ -245,28 +344,28 @@ enum RenderMode {
         let scratch = output.appendingPathComponent(UUID().uuidString)
         defer { try? files.removeItem(at: scratch) }
         let controller = AppController(libraryDirectory: scratch, isRender: true)
-        let history = entries(for: .init(name: "retention", entryCount: 104), now: now)
+        let history = Array(entries(for: .init(name: "retention", entryCount: 104), now: now))
         controller.loadHistory(defaults: defaults)
         for entry in history.dropFirst(3).reversed() { controller.saveDictation(entry, now: now) }
-        precondition(controller.historyRetention == .forever && Library(directory: scratch).load().count == 101)
+        precondition(controller.historyRetention == .forever && allHistory(in: scratch).count == 101)
 
         defaults.set(100, forKey: "HistoryRetentionLimit")
         let reopened = AppController(libraryDirectory: scratch, isRender: true)
         reopened.loadHistory(defaults: defaults)
-        precondition(reopened.legacyHistoryLimit == 100 && Library(directory: scratch).load() == Array(history[3..<103]))
+        precondition(reopened.legacyHistoryLimit == 100 && allHistory(in: scratch) == Array(history[3..<103]))
         reopened.deleteEntry(history[3])
         reopened.saveDictation(history[2], now: now)
         reopened.undoPendingDeletion()
-        precondition(Library(directory: scratch).load() == Array(history[2..<102]))
+        precondition(allHistory(in: scratch) == Array(history[2..<102]))
         reopened.setHistoryRetention(.forever, defaults: defaults)
-        precondition(reopened.legacyHistoryLimit == nil && reopened.history == Array(history[2..<102]))
+        precondition(reopened.legacyHistoryLimit == nil && allHistory(in: scratch) == Array(history[2..<102]))
 
-        let jsonl = scratch.appendingPathComponent("history.jsonl")
+        let database = scratch.appendingPathComponent("history.sqlite3")
         let totalsURL = scratch.appendingPathComponent("daily-totals.json")
-        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: jsonl.path)
+        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
         reopened.saveDictation(history[1], now: now)
-        precondition(reopened.historyRetryMessage?.contains("save the transcript") == true && reopened.history.count == 100)
-        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: jsonl.path)
+        precondition(reopened.historyRetryMessage?.contains("save the transcript") == true && reopened.historyCount == 100)
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
         let goodTotals = reopened.dailyTotals
         let saved = try Data(contentsOf: totalsURL)
         try Data("broken".utf8).write(to: totalsURL)
@@ -274,7 +373,7 @@ enum RenderMode {
         precondition(reopened.historyRetryMessage?.contains("save daily totals") == true && reopened.dailyTotals == goodTotals)
         try saved.write(to: totalsURL)
         let repaired = Library(directory: scratch)
-        precondition(repaired.load() == Array(history.prefix(102)))
+        precondition(allHistory(in: scratch) == Array(history.prefix(102)))
         reopened.retryHistoryCleanup()
         precondition(reopened.historyRetryMessage == nil)
         precondition(repaired.totals().values.reduce(0) { $0 + $1.dictations } == 104)
@@ -283,13 +382,178 @@ enum RenderMode {
         try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: scratch.path)
         defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path) }
         reopened.clearHistory()
-        precondition(reopened.historyStorageMessage != nil && reopened.history.count == 101 && reopened.pendingTranscriptDeletion == nil)
+        precondition(reopened.historyStorageMessage != nil && reopened.historyCount == 101 && reopened.pendingTranscriptDeletion == nil)
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path)
         reopened.clearHistory()
         reopened.undoPendingDeletion()
         let last = Library(directory: scratch)
         precondition(reopened.historyStorageMessage == nil && last.load().isEmpty && last.totals() == repaired.totals())
         print("Storage: 101 uncapped, capped load/append/Undo leave 100, Forever preserves the cap's deletions; append, totals and Clear failures recover")
+    }
+
+    private static func checkColdRetention(in output: URL, defaults: UserDefaults) throws {
+        let files = FileManager.default
+        let scratch = output.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? files.removeItem(at: scratch)
+            defaults.removeObject(forKey: "HistoryRetention")
+        }
+        let now = Date(), sentinel = "Expired transcript retention sentinel"
+        let recent = storageFixture("Recent transcript", date: now)
+        let expired = storageFixture(sentinel, date: now.addingTimeInterval(-60 * 86_400))
+        let initial = Library(directory: scratch)
+        initial.append(expired)
+        initial.append(recent)
+        let totals = scratch.appendingPathComponent("daily-totals.json")
+        let original = try Data(contentsOf: totals), broken = Data("Malformed totals".utf8)
+        try broken.write(to: totals)
+        defaults.set(HistoryRetention.oneMonth.rawValue, forKey: "HistoryRetention")
+        let cold = AppController(libraryDirectory: scratch, isRender: true)
+        cold.loadHistory(defaults: defaults)
+        precondition(cold.historyCount == 1 && cold.historyEntry(at: 0) == recent)
+        precondition(cold.historyRetryMessage?.contains("finish history cleanup") == true)
+        cold.setHistoryRetention(.forever, defaults: defaults)
+        precondition(cold.historyRetention == .oneMonth && defaults.string(forKey: "HistoryRetention") == "oneMonth")
+        let database = scratch.appendingPathComponent("history.sqlite3")
+        let beforeRepair = try Data(contentsOf: database)
+        let totalsBeforeRepair = try Data(contentsOf: totals)
+        precondition(beforeRepair.range(of: Data(sentinel.utf8)) != nil && totalsBeforeRepair == broken)
+        try original.write(to: totals)
+        cold.setHistoryRetention(.forever, defaults: defaults)
+        precondition(cold.historyRetention == .forever && cold.historyRetryMessage == nil)
+        let reopened = Library(directory: scratch)
+        precondition(reopened.load() == [recent] && reopened.totals() == initial.totals())
+        let afterRepair = try Data(contentsOf: database)
+        let names = try files.contentsOfDirectory(atPath: scratch.path).sorted()
+        precondition(afterRepair.range(of: Data(sentinel.utf8)) == nil && names == ["daily-totals.json", "history.sqlite3"])
+        print("Cold retention: corrupt totals stayed intact, Forever was refused until the expired text was erased on disk")
+    }
+
+    private static func checkMigrationOrdering(in output: URL, defaults: UserDefaults) throws {
+        let files = FileManager.default
+        defer { defaults.removeObject(forKey: "HistoryRetention") }
+        for mode in 0..<4 {
+            let scratch = output.appendingPathComponent(UUID().uuidString)
+            let source = scratch.appendingPathComponent("history.json")
+            defer {
+                try? files.setAttributes([.immutable: false], ofItemAtPath: source.path)
+                try? files.removeItem(at: scratch)
+            }
+            let library = Library(directory: scratch)
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let original = storageFixture("Original transcript", date: now.addingTimeInterval(-2))
+            let saved = storageFixture("Queued transcript", date: now.addingTimeInterval(-1))
+            let hidden = storageFixture("Private queued transcript sentinel", date: now)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode([original]).write(to: source)
+            if mode == 3 { try files.setAttributes([.immutable: true], ofItemAtPath: source.path) }
+            let controller = AppController(libraryDirectory: scratch, isRender: true)
+            controller.loadHistory(defaults: defaults, migrateInBackground: true)
+            precondition(controller.historyPreparing)
+            if mode == 1 { controller.clearHistory() }
+            controller.saveDictation(saved, now: now)
+            controller.saveRecording([0.5], id: saved.id)
+            if mode == 0 { controller.clearHistory() }
+            if mode >= 2 {
+                controller.setHistoryRetention(.oneMonth, defaults: defaults)
+                controller.setHistoryRetention(.never, defaults: defaults)
+                precondition(defaults.string(forKey: "HistoryRetention") == "never" && controller.lastTranscript.isEmpty)
+                controller.saveDictation(hidden, now: now)
+                controller.saveRecording([0.75], id: hidden.id)
+                controller.clearHistory()
+                controller.undoPendingDeletion()
+                controller.setHistoryRetention(.forever, defaults: defaults)
+            }
+            precondition(!files.fileExists(atPath: library.recordingsDirectory.path) && controller.historyPreparing)
+            runLoop { !controller.historyPreparing }
+            if mode == 3 {
+                precondition(controller.historyRetention == .never && controller.historyRetryMessage != nil)
+                let database = try Data(contentsOf: scratch.appendingPathComponent("history.sqlite3"))
+                precondition(database.range(of: Data(saved.text.utf8)) == nil && database.range(of: Data(hidden.text.utf8)) == nil)
+                precondition(!files.fileExists(atPath: library.recordingsDirectory.path))
+                try files.setAttributes([.immutable: false], ofItemAtPath: source.path)
+                controller.setHistoryRetention(.forever, defaults: defaults)
+                precondition(controller.historyRetention == .forever && controller.historyRetryMessage == nil)
+            }
+            let reopened = Library(directory: scratch)
+            precondition(reopened.load() == (mode == 1 ? [saved] : []) && !reopened.cleanupFailed)
+            precondition(reopened.totals().values.reduce(0) { $0 + $1.dictations } == (mode >= 2 ? 3 : 2))
+            precondition(!files.fileExists(atPath: source.path) && controller.pendingTranscriptDeletion == nil)
+            let wav = library.recordingsDirectory.appendingPathComponent("\(saved.id.uuidString).wav")
+            precondition(files.fileExists(atPath: wav.path) == (mode < 2))
+            if mode >= 2 {
+                precondition(controller.historyRetention == .forever && controller.lastTranscript.isEmpty)
+                let names = try files.contentsOfDirectory(atPath: scratch.path).sorted()
+                let database = try Data(contentsOf: scratch.appendingPathComponent("history.sqlite3"))
+                precondition(names == ["daily-totals.json", "history.sqlite3"])
+                for row in [original, saved, hidden] { precondition(database.range(of: Data(row.text.utf8)) == nil) }
+            }
+        }
+        print("Migration: Save then Clear, Clear then Save, queued policies, immediate Never, recordings and Undo passed on reopened storage")
+    }
+
+    private static func storageFixture(_ text: String, date: Date) -> TranscriptEntry {
+        TranscriptEntry(id: UUID(), text: text, createdAt: date, duration: 1, outcome: .pasted,
+                        insertionTargetName: nil, insertionTargetBundleIdentifier: nil, modelName: "Fixture")
+    }
+
+    private static func checkManualCorrection(in directory: URL, now: Date, defaults: UserDefaults) throws {
+        let files = FileManager.default
+        let scratch = directory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: scratch) }
+        let controller = AppController(libraryDirectory: scratch, isRender: true)
+        controller.loadHistory(defaults: defaults)
+        let entry = TranscriptEntry(id: id(1), text: "Send the resume.", createdAt: now, duration: 2,
+                                    outcome: .pasted, insertionTargetName: nil,
+                                    insertionTargetBundleIdentifier: nil, modelName: "Model")
+        controller.saveDictation(entry)
+        controller.addWordDictionaryEntry("Seed")
+        let dictionary = scratch.appendingPathComponent(ModelLocator.wordDictionaryFileURL.lastPathComponent)
+        let savedDictionary = try Data(contentsOf: dictionary)
+        let range = (entry.text as NSString).range(of: "resume")
+
+        try files.removeItem(at: dictionary)
+        try files.createDirectory(at: dictionary, withIntermediateDirectories: false)
+        precondition(controller.fixWord(in: entry, range: range, replacement: "résumé")?.contains("not changed") == true)
+        precondition(controller.historyEntry(at: 0) == entry && polish("resume", dictionary: controller.wordDictionary) == "resume")
+        try files.removeItem(at: dictionary)
+        try savedDictionary.write(to: dictionary)
+
+        let db = scratch.appendingPathComponent("history.sqlite3")
+        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: db.path)
+        precondition(controller.fixWord(in: entry, range: range, replacement: "résumé")?.hasPrefix("Saved to Dictionary") == true)
+        let partial = try WordDictionaryStore(directory: scratch).load().entries
+        precondition(controller.historyEntry(at: 0) == entry && polish("resume", dictionary: partial) == "résumé")
+
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: db.path)
+        precondition(controller.fixWord(in: entry, range: range, replacement: "résumé") == nil)
+        let reopened = try WordDictionaryStore(directory: scratch).load().entries
+        precondition(reopened == partial && Library(directory: scratch).load().first?.text == "Send the résumé.")
+        print("Manual correction: dictionary failure, history-only failure, idempotent retry and reopened accent spelling passed")
+    }
+
+    private static func checkNumericLog() throws {
+        let result = TextInsertionService.Result(landing: .landed, bundleID: nil, appName: nil, appIcon: nil,
+                                                 role: "AXTextArea", insertMs: 296, copiedOriginal: false)
+        let stop = ContinuousClock.now
+        let text = "Synthetic fixture words"
+        for posted in [stop + .milliseconds(27), nil] as [ContinuousClock.Instant?] {
+            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text,
+                                                    timing: (2.5, 11, stop), postedAt: posted)!
+            let record = try JSONSerialization.jsonObject(with: line) as! [String: Any]
+            precondition(record["audioSeconds"] as? Double == 2.5 && record["wordCount"] as? Int == 3)
+            precondition(record["transcriptionMs"] as? Int == 11 && record["insertMs"] as? Int == 296)
+            precondition(record["stopToPasteMs"] as? Int == (posted == nil ? nil : 27))
+            precondition(!String(decoding: line, as: UTF8.self).contains(text))
+        }
+        print("Insertion log: numeric additions and paste-post boundary passed without using the clipboard")
+    }
+
+    private static func allHistory(in directory: URL) -> [TranscriptEntry] {
+        let library = Library(directory: directory)
+        _ = library.load()
+        return stride(from: 0, to: library.count, by: Library.pageSize).flatMap { library.page(at: $0) }
     }
 
     private static func totals(_ days: Int, now: Date) -> [String: DailyTotal] {
@@ -321,7 +585,7 @@ enum RenderMode {
         })
     }
 
-    private static func entries(for scene: Scene, now: Date) -> [TranscriptEntry] {
+    private static func entries(for scene: Scene, now: Date) -> AnyRandomAccessCollection<TranscriptEntry> {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: now)
         let texts = [
@@ -337,16 +601,18 @@ enum RenderMode {
             let earlier = calendar.date(byAdding: .day, value: -3, to: today)!
             let dates = [calendar.date(bySettingHour: 9, minute: 12, second: 0, of: today)!,
                          calendar.date(bySettingHour: 16, minute: 3, second: 0, of: earlier)!]
-            return dates.enumerated().map { index, date in
+            return AnyRandomAccessCollection(dates.enumerated().map { index, date in
                 TranscriptEntry(id: id(index + 1), text: texts[index + 1], createdAt: date,
                                 duration: 12.7, outcome: .pasted, insertionTargetName: nil,
                                 insertionTargetBundleIdentifier: nil, modelName: "Fluid Speech Pro")
-            }
+            })
         }
-        return (0..<scene.entryCount).map { index in
+        return AnyRandomAccessCollection((0..<scene.entryCount).lazy.map { index in
             let early = scene.days <= 4
             let app = early ? apps[3] : apps[index % apps.count]
-            let text = early && index == 0 ? "Sounds good, I'll have the notch build ready by this afternoon."
+            let text = scene.entryCount == 50_000 && index == 49_000 ? "Synthetic archive marker."
+                : scene.entryCount == 50_000 && [31, 63, 95, 127, 159].contains(index) ? "Synthetic marker \(index)."
+                : early && index == 0 ? "Sounds good, I'll have the notch build ready by this afternoon."
                 : scene.history.correction != nil && index == 1
                 ? fixText
                 : texts[index % texts.count]
@@ -358,7 +624,7 @@ enum RenderMode {
                 outcome: index == 3 ? .notLanded : .pasted,
                 insertionTargetName: app.0, insertionTargetBundleIdentifier: app.1, modelName: "Fluid Speech Pro"
             )
-        }
+        })
     }
 
     private static func dictionary(now: Date) -> [WordDictionaryEntry] {

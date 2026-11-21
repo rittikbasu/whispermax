@@ -12,9 +12,13 @@ struct HistoryRow: View {
     @State private var choosingWords = false
     @State private var selection: NSRange?
     @State private var replacement = ""
+    @State private var saveError: String?
+    @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
+    @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .caption) private var timeSize: CGFloat = 11.5
     @FocusState private var editing: Bool
     @FocusState private var focusedAction: Action?
-    private enum Action { case copy, paste }
+    private enum Action { case copy, fix }
 
     private var range: NSRange? { selection ?? scene.correction }
     private var raised: Bool { hovered || scene.hovered != nil || range != nil || choosingWords || focusedAction != nil }
@@ -22,31 +26,35 @@ struct HistoryRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             Text(entry.createdAt.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute(.twoDigits)))
-                .font(WindowStyle.time)
+                .font(.system(size: timeSize, design: .monospaced))
                 .foregroundStyle(WindowStyle.tertiary)
-                .frame(width: 46, height: WindowStyle.bodyLineHeight, alignment: .leading)
+                .frame(width: max(46, timeSize * 4), height: bodySize * 1.5, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 5) {
-                TranscriptText(text: entry.text, expanded: expanded, selection: range, hasMore: $hasMore,
-                               onSelection: select, actions: menuActions)
-                if hasMore {
+                TranscriptText(text: entry.text, bodySize: bodySize, expanded: expanded || choosingWords,
+                               choosingWords: choosingWords, selection: range, hasMore: $hasMore,
+                               onSelection: select, onCancel: cancel, actions: menuActions)
+                if hasMore && !choosingWords && range == nil {
                     Button(expanded ? "Show less" : "Show all") { expanded.toggle() }
                         .buttonStyle(.plain)
                         .foregroundStyle(WindowStyle.secondary)
-                        .font(WindowStyle.small)
+                        .font(.system(size: smallSize))
                 }
                 if let range, let old = Range(range, in: entry.text) {
                     correction(String(entry.text[old]), range: range)
                         .padding(.top, 4)
+                    if let saveError {
+                        Text(saveError).font(.system(size: smallSize)).foregroundStyle(WindowStyle.secondary)
+                    }
                 } else if choosingWords {
                     HStack {
-                        Text("Select the word or words you want to fix.")
+                        Text("Hold Shift and use the arrow keys to select words, then press Return.")
                         Spacer()
-                        Button("Cancel") { choosingWords = false }.buttonStyle(.plain)
+                        Button("Cancel", action: cancel).buttonStyle(.plain)
                     }
-                    .font(WindowStyle.small)
+                    .font(.system(size: smallSize))
                     .foregroundStyle(WindowStyle.secondary)
-                    .onExitCommand { choosingWords = false }
+                    .onExitCommand(perform: cancel)
                 }
                 HStack(spacing: 6) {
                     if let name = entry.insertionTargetName {
@@ -62,17 +70,19 @@ struct HistoryRow: View {
                     Spacer(minLength: 8)
                     if range == nil {
                         HStack(spacing: 14) {
+                            Button("Fix a Word…", action: beginChoosing)
+                                .focusable()
+                                .focused($focusedAction, equals: .fix)
+                                .opacity(focusedAction == .fix ? 1 : 0)
                             Button("Copy") { controller.copy(entry) }
                                 .focused($focusedAction, equals: .copy)
-                            Button("Paste again") { controller.reinsert(entry) }
-                                .focused($focusedAction, equals: .paste)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(WindowStyle.secondary)
                         .opacity(raised ? 1 : 0)
                     }
                 }
-                .font(WindowStyle.small)
+                .font(.system(size: smallSize))
                 .frame(minHeight: 14)
                 .lineLimit(1)
             }
@@ -89,7 +99,6 @@ struct HistoryRow: View {
             }
         }
         .accessibilityAction(named: Text("Copy")) { controller.copy(entry) }
-        .accessibilityAction(named: Text("Paste again")) { controller.reinsert(entry) }
         .accessibilityAction(named: Text("Fix a Word")) { beginChoosing() }
         .accessibilityAction(named: Text("Delete")) { controller.deleteEntry(entry) }
         .onAppear {
@@ -117,12 +126,12 @@ struct HistoryRow: View {
                 .focused($editing)
                 .onSubmit {
                     guard replacement.contains(where: { !$0.isWhitespace }) else { return }
-                    selection = nil
-                    controller.fixWord(in: entry, range: range, replacement: replacement)
+                    saveError = controller.fixWord(in: entry, range: range, replacement: replacement)
+                    if saveError == nil { cancel() }
                 }
-                .onExitCommand { selection = nil }
+                .onExitCommand(perform: cancel)
             Text("from now on")
-                .font(WindowStyle.small)
+                .font(.system(size: smallSize))
                 .fixedSize()
             Image(systemName: "return")
                 .font(.system(size: 9, weight: .medium))
@@ -131,17 +140,25 @@ struct HistoryRow: View {
                 .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityHidden(true)
         }
-        .font(.system(size: 13))
+        .font(.system(size: bodySize - 1))
         .foregroundStyle(WindowStyle.tertiary)
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(WindowStyle.background, in: RoundedRectangle(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(WindowStyle.future, lineWidth: 0.5) }
     }
 
     private func beginChoosing() {
-        if range == nil { choosingWords = true }
-        else { editing = true }
+        if range == nil {
+            if hasMore { expanded = true }
+            choosingWords = true
+        } else { editing = true }
+    }
+
+    private func cancel() {
+        editing = false
+        choosingWords = false
+        selection = nil
+        saveError = nil
     }
 
     private func select(_ selected: NSRange) {
@@ -150,6 +167,7 @@ struct HistoryRow: View {
               let last = entry.text[range].lastIndex(where: { !$0.isWhitespace }) else { return }
         selection = NSRange(first...last, in: entry.text)
         replacement = ""
+        saveError = nil
         choosingWords = false
         editing = true
     }
@@ -162,10 +180,13 @@ private struct TranscriptMenuAction {
 
 private struct TranscriptText: NSViewRepresentable {
     let text: String
+    let bodySize: CGFloat
     let expanded: Bool
+    let choosingWords: Bool
     let selection: NSRange?
     @Binding var hasMore: Bool
     let onSelection: (NSRange) -> Void
+    let onCancel: () -> Void
     let actions: () -> [TranscriptMenuAction]
 
     func makeNSView(context: Context) -> SelectableTranscript {
@@ -191,14 +212,25 @@ private struct TranscriptText: NSViewRepresentable {
 
     func updateNSView(_ view: SelectableTranscript, context: Context) {
         view.onSelection = onSelection
+        view.onCancel = onCancel
         view.actions = actions
+        if view.choosingWords != choosingWords {
+            view.choosingWords = choosingWords
+            if choosingWords {
+                Task { @MainActor [weak view] in
+                    guard let view, view.choosingWords else { return }
+                    view.window?.makeFirstResponder(view)
+                }
+            }
+        }
         view.onOverflow = { hasMore = $0 }
-        if view.string != text || view.highlight != selection {
+        if view.string != text || view.highlight != selection || view.bodySize != bodySize {
+            view.bodySize = bodySize
             let paragraph = NSMutableParagraphStyle()
-            paragraph.minimumLineHeight = WindowStyle.bodyLineHeight
-            paragraph.maximumLineHeight = WindowStyle.bodyLineHeight
+            paragraph.minimumLineHeight = bodySize * 1.5
+            paragraph.maximumLineHeight = bodySize * 1.5
             let content = NSMutableAttributedString(string: text, attributes: [
-                .font: NSFont.systemFont(ofSize: WindowStyle.bodySize),
+                .font: NSFont.systemFont(ofSize: bodySize),
                 .foregroundColor: NSColor(WindowStyle.primary),
                 .paragraphStyle: paragraph
             ])
@@ -220,6 +252,9 @@ private struct TranscriptText: NSViewRepresentable {
 private final class SelectableTranscript: NSTextView {
     var storage: NSTextStorage?
     var onSelection: ((NSRange) -> Void)?
+    var onCancel: (() -> Void)?
+    var choosingWords = false
+    var bodySize: CGFloat = 0
     var actions: (() -> [TranscriptMenuAction])?
     var onOverflow: ((Bool) -> Void)?
     var highlight: NSRange?
@@ -258,8 +293,13 @@ private final class SelectableTranscript: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        super.keyDown(with: event)
-        if event.modifierFlags.contains(.shift) { reportSelection() }
+        switch event.keyCode {
+        case 36, 76: reportSelection()
+        case 53:
+            if choosingWords { onCancel?() }
+            else { super.keyDown(with: event) }
+        default: super.keyDown(with: event)
+        }
     }
 
     private func reportSelection() {

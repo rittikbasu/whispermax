@@ -12,7 +12,9 @@ struct YearStrip: View {
 
     private let square: CGFloat = 7
     private let pitch: CGFloat = 9.5
-    private let monthFont = Font.system(size: 10, design: .monospaced)
+    @ScaledMetric(relativeTo: .caption2) private var monthSize: CGFloat = 10
+    @ScaledMetric(relativeTo: .caption) private var tipSize: CGFloat = 11.5
+    @ScaledMetric(relativeTo: .caption) private var tipWidth: CGFloat = 156
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -50,16 +52,17 @@ struct YearStrip: View {
             .contentShape(Rectangle())
             .overlay(alignment: .topLeading) {
                 if let index = hovered ?? (focused ? keyboard : nil) {
+                    let width = min(480, tipWidth)
                     Text(tip(for: summary.days[index]))
-                        .font(WindowStyle.time)
+                        .font(.system(size: tipSize, design: .monospaced))
                         .foregroundStyle(WindowStyle.primary)
-                        .fixedSize()
+                        .frame(maxWidth: width)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(WindowStyle.hairline) }
-                        .offset(x: max(0, min(CGFloat(index / 7) * pitch - 22, 346)),
-                                y: CGFloat(index % 7) * pitch - 28)
+                        .offset(x: max(0, min(CGFloat(index / 7) * pitch - 22, 488 - width)),
+                                y: CGFloat(index % 7) * pitch + square + 4)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
@@ -90,9 +93,9 @@ struct YearStrip: View {
                         .offset(x: CGFloat(min(offset / 7, 50)) * pitch)
                 }
             }
-            .font(monthFont)
+            .font(.system(size: monthSize, design: .monospaced))
             .foregroundStyle(WindowStyle.tertiary)
-            .frame(height: 13)
+            .frame(height: ceil(monthSize * 1.3))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)

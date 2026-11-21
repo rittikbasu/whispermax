@@ -44,8 +44,13 @@ func runsDictationAfterStop() async throws {
     var starts = started.makeAsyncIterator()
     _ = await starts.next()
     #expect(events == ["record"])
+    let beforeStop = ContinuousClock.now
     stop.fire()
+    let firstStop = try #require(stop.firedAt)
+    #expect(firstStop >= beforeStop && firstStop <= ContinuousClock.now)
     #expect(try await task.value == 42)
+    stop.fire()
+    #expect(stop.firedAt == firstStop)
     #expect(events == ["record", "stopped", "transcribe", "polish", "insert", "save"])
 }
 

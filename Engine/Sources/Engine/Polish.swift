@@ -24,9 +24,9 @@ public func recordCorrection(
     guard !word.isEmpty, !variant.isEmpty else { return }
     let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
     for index in dictionary.indices {
-        dictionary[index].heardAs?.removeAll { collapseWhitespace(in: $0).compare(variant, options: options) == .orderedSame }
+        dictionary[index].heardAs?.removeAll { collapseWhitespace(in: $0).compare(variant, options: .caseInsensitive) == .orderedSame }
     }
-    let forms = variant.compare(word, options: options) == .orderedSame ? [] : [variant]
+    let forms = variant.compare(word, options: .caseInsensitive) == .orderedSame ? [] : [variant]
     if let index = dictionary.firstIndex(where: { $0.text.compare(word, options: options) == .orderedSame }) {
         let entry = dictionary[index]
         dictionary[index] = WordDictionaryEntry(
@@ -115,7 +115,7 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry])
 }
 
 private func wholeWordPattern(_ escaped: String) -> String {
-    #"(?<![\p{L}\p{N}])\#(escaped)(?![\p{L}\p{N}])"#
+    #"(?<![\p{L}\p{M}\p{N}])\#(escaped)(?![\p{L}\p{M}\p{N}])"#
 }
 
 private func collapseWhitespace(in text: String) -> String {

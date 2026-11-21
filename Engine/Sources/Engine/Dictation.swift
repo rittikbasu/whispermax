@@ -1,12 +1,12 @@
 @MainActor
 public final class StopSignal {
-    private var fired = false
+    public private(set) var firedAt: ContinuousClock.Instant?
     private var continuation: CheckedContinuation<Void, Never>?
 
     public init() {}
 
     public func fire() {
-        fired = true
+        if firedAt == nil { firedAt = .now }
         continuation?.resume()
         continuation = nil
     }
@@ -14,7 +14,7 @@ public final class StopSignal {
     public func wait() async {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                if fired || Task.isCancelled {
+                if firedAt != nil || Task.isCancelled {
                     continuation.resume()
                 } else {
                     self.continuation = continuation

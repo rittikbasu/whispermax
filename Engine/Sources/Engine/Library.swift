@@ -1,4 +1,7 @@
+import CryptoKit
+import Darwin
 import Foundation
+import SQLite3
 
 public enum InsertionOutcome: String, Codable, Equatable, Sendable {
     case pasted, notLanded
@@ -64,7 +67,7 @@ public struct DailyTotal: Codable, Equatable {
     }
 }
 
-public enum HistoryRetention: String, CaseIterable {
+public enum HistoryRetention: String, CaseIterable, Sendable {
     case forever, threeMonths, oneMonth, never
 
     public var title: String {
@@ -99,7 +102,8 @@ public final class Library {
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()
-    private var historyURL: URL { directory.appendingPathComponent("history.jsonl") }
+    private var databaseURL: URL { directory.appendingPathComponent("history.sqlite3") }
+    private var linesURL: URL { directory.appendingPathComponent("history.jsonl") }
     private var totalsURL: URL { directory.appendingPathComponent("daily-totals.json") }
 
     public var recordingsDirectory: URL { directory.appendingPathComponent("Recordings", isDirectory: true) }
@@ -114,126 +118,254 @@ public final class Library {
     public private(set) var cleanupFailed = false
     public private(set) var totalsFailed = false
     public var appendFailed: Bool { !pendingText.isEmpty }
-    private var loadedWithBounds: Bool?
     private var pendingText: [TranscriptEntry] = []
     private var bufferedTotals: [String: DailyTotal] = [:]
+    private var bufferedIDs: Set<UUID> = []
     private var lastTotals: [String: DailyTotal] = [:]
     private var legacyURL: URL { directory.appendingPathComponent("history.json") }
     private var archiveURL: URL { directory.appendingPathComponent("history-migrated.json") }
     private var retryURL: URL { directory.appendingPathComponent("daily-totals-retry.json") }
+    private var sourceIDs: Set<UUID> = []
+    private var unknownSourceThrough = 0
+    private var reader: HistoryStorage?
+    private var pages: [Int: [TranscriptEntry]] = [:]
+    private var cutoff = -Double.infinity
+    private var limit = Int.max
+    public static let pageSize = 32
 
     private struct TotalsRetry: Codable {
         var pending: [String: DailyTotal] = [:]
         var commit: [String: DailyTotal]?
+        var pendingIDs: Set<UUID>?
+    }
+
+    private var historySources: [URL] { [linesURL, legacyURL, archiveURL] }
+    private var hasLegacyHistory: Bool { historySources.contains { fileManager.fileExists(atPath: $0.path) } }
+
+    public var needsPreparation: Bool {
+        hasLegacyHistory || (fileManager.fileExists(atPath: databaseURL.path) && !fileManager.fileExists(atPath: totalsURL.path))
     }
 
     public func load(retention: HistoryRetention = .forever, limit: Int? = nil, now: Date = Date()) -> [TranscriptEntry] {
-        loadedWithBounds = nil
-        var entries: [TranscriptEntry] = []
-        prune(&entries, retention: retention, limit: limit, now: now)
-        return entries
+        prune(retention: retention, limit: limit, now: now)
+        return page(at: 0)
     }
 
-    public func prune(_ entries: inout [TranscriptEntry], retention: HistoryRetention,
-                      limit: Int? = nil, now: Date = Date()) {
-        let cutoff = retention.cutoff(from: now)
-        func keep(_ entry: TranscriptEntry) -> Bool {
-            retention != .never && (cutoff.map { entry.createdAt >= $0 } ?? true)
+    public func page(at offset: Int) -> [TranscriptEntry] {
+        guard offset >= 0, offset < limit else { return [] }
+        let size = Self.pageSize
+        let start = offset / size * size
+        if let page = pages[start] { return page }
+        let page = (try? reader?.entries("WHERE created>=? \(HistoryStorage.order) LIMIT ? OFFSET ?",
+                                         [cutoff, min(size, limit - start), start])) ?? []
+        if pages.count == 8 { pages.removeAll(keepingCapacity: true) }
+        pages[start] = page
+        return page
+    }
+
+    public var count: Int {
+        min(limit, (try? reader?.integer("SELECT count(*) FROM history WHERE created>=?", [cutoff])) ?? 0)
+    }
+
+    public func index(before date: Date) -> Int {
+        min(limit, (try? reader?.integer("SELECT count(*) FROM history WHERE created>=?",
+                                         [max(cutoff, date.timeIntervalSinceReferenceDate)])) ?? 0)
+    }
+
+    public func entry(number: Int) -> TranscriptEntry? {
+        try? reader?.entries("WHERE seq=? AND created>=?", [number, cutoff]).first
+    }
+
+    public func matches(_ query: String) -> [Int] {
+        Self.matches(query, database: databaseURL, cutoff: cutoff, limit: limit)
+    }
+
+    public nonisolated(nonsending) func search(_ query: String) async -> [Int] {
+        let url = databaseURL, cutoff = cutoff, limit = limit
+        let task = Task.detached(priority: .userInitiated) { @Sendable in
+            Library.matches(query, database: url, cutoff: cutoff, limit: limit)
         }
-        pendingText.removeAll { !keep($0) }
-        let bounded = cutoff != nil || limit != nil
-        if loadedWithBounds == nil || cleanupFailed || totalsFailed || retention == .never || (bounded && loadedWithBounds == false) {
-            let (clean, canAppend) = reconcile(&entries, clearing: retention == .never, cleanArchive: bounded,
-                                               limit: limit, keep: keep)
-            cleanupFailed = !clean
-            if retention == .never && !remove(recordingsDirectory) { cleanupFailed = true }
-            loadedWithBounds = bounded
-            guard canAppend else { return }
-        } else {
-            let totalsSaved = saveTotals(seeding: { [] })
-            if entries.count > (limit ?? Int.max) || entries.last.map({ !keep($0) }) == true {
-                entries = Array(entries.lazy.filter(keep).prefix(limit ?? Int.max))
-                cleanupFailed = !writeEntries(entries)
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private static func matches(_ query: String, database: URL, cutoff: Double, limit: Int) -> [Int] {
+        guard !query.isEmpty, let reader = try? HistoryStorage(database, readOnly: true) else { return [] }
+        var needle = folded(query)
+        return needle.withUTF8 { needle in
+            (try? reader.scan("body", cutoff: cutoff, limit: limit, into: [Int](),
+                              read: { HistoryStorage.text($0, 2) }) { ids, number, text in
+                if var body = text.map(folded), body.withUTF8({
+                    memmem($0.baseAddress, $0.count, needle.baseAddress, needle.count) != nil
+                }) {
+                    ids.append(number)
+                }
+            }) ?? []
+        }
+    }
+
+    private static func folded(_ text: String) -> String {
+        if text.utf8.count == text.utf16.count { return text.lowercased() }
+        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .precomposedStringWithCanonicalMapping
+    }
+
+    public nonisolated(nonsending) func mostUsedApp(since start: Date?) async -> String? {
+        let url = databaseURL, cutoff = max(cutoff, start?.timeIntervalSinceReferenceDate ?? -.infinity), limit = limit
+        let task = Task.detached { @Sendable () -> String? in
+            guard let reader = try? HistoryStorage(url, readOnly: true) else { return nil }
+            let counts = try? reader.scan("CASE WHEN outcome='pasted' THEN app END", cutoff: cutoff, limit: limit,
+                                          into: [String: Int](), read: { HistoryStorage.text($0, 2) }) { counts, _, app in
+                if let app { counts[app, default: 0] += 1 }
             }
-            guard !cleanupFailed, totalsSaved || !lastTotals.isEmpty else { return }
+            return counts?.filter { $0.value > 1 }.min {
+                $0.value == $1.value ? $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) : $0.value > $1.value
+            }?.key
         }
-        while let entry = pendingText.first {
-            let index = entries.firstIndex { $0.createdAt <= entry.createdAt } ?? entries.endIndex
-            if let limit, entries.count == limit {
-                if index < limit {
-                    var kept = Array(entries.dropLast())
-                    kept.insert(entry, at: index)
-                    guard writeEntries(kept) else { return }
-                    entries = kept
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private func prepare(clearing: Bool) throws -> (db: HistoryStorage, saved: Bool, clean: Bool) {
+        let db = try HistoryStorage(databaseURL)
+        let fresh = try db.integer("PRAGMA user_version") == 0
+        typealias Source = (data: Data, rows: [TranscriptEntry], complete: Bool)
+        var sources: [URL: Result<Source, Error>] = [:]
+        func readSources() {
+            for url in historySources where sources[url] == nil {
+                do {
+                    guard let data = try dataIfPresent(url, options: .mappedIfSafe) else { continue }
+                    if url == linesURL {
+                        let lines = data.split(separator: 0x0A)
+                        let rows = lines.compactMap { try? decoder.decode(TranscriptEntry.self, from: $0) }
+                        sources[url] = .success((data, rows, rows.count == lines.count))
+                    } else {
+                        let rows = try? decoder.decode([TranscriptEntry].self, from: data)
+                        sources[url] = .success((data, rows ?? [], rows != nil))
+                    }
+                } catch { sources[url] = .failure(error) }
+            }
+        }
+
+        if !clearing && hasLegacyHistory { readSources() }
+        let primary = sources[linesURL] != nil ? linesURL : legacyURL
+        func create(_ rows: [TranscriptEntry]) throws {
+            try db.transaction {
+                try db.create()
+                for row in rows { try db.insert(row) }
+                try db.run("PRAGMA user_version=1")
+            }
+        }
+        if fresh && !clearing {
+            let source = try sources[primary]?.get()
+            if primary == legacyURL, source?.complete == false { throw CocoaError(.fileReadCorruptFile) }
+            let rows = source?.rows ?? []
+            try create(primary == legacyURL ? rows.reversed() : rows)
+        }
+        let saved = saveTotals { pendingIDs in
+            readSources()
+            var seen: [UUID: TranscriptEntry] = [:], totals: [String: DailyTotal] = [:]
+            func count(_ entry: TranscriptEntry) throws {
+                if let previous = seen[entry.id] {
+                    guard previous == entry else { throw CocoaError(.fileReadCorruptFile) }
+                } else {
+                    seen[entry.id] = entry
+                    self.add(entry, to: &totals)
+                }
+            }
+            if !fresh || !clearing {
+                try db.run("SELECT \(HistoryStorage.columns) FROM history") {
+                    let entry = try HistoryStorage.entry($0)
+                    if !pendingIDs.contains(entry.id) { try count(entry) }
+                    return true
+                }
+            }
+            for source in sources.values {
+                let source = try source.get()
+                guard source.complete else { throw CocoaError(.fileReadCorruptFile) }
+                for row in source.rows { try count(row) }
+            }
+            return totals
+        }
+        if clearing {
+            if fresh && saved { try create([]) }
+            return (db, saved, saved && historySources.map(remove).allSatisfy { $0 })
+        }
+
+        sourceIDs.removeAll(keepingCapacity: true)
+        unknownSourceThrough = 0
+        var clean = true
+        if !sources.isEmpty {
+            try db.run("CREATE TABLE IF NOT EXISTS history_source (name TEXT PRIMARY KEY, digest TEXT, through INTEGER)")
+        }
+        let oldestKept = try sources.isEmpty || limit == Int.max || limit < 1 ? nil
+            : db.entries("WHERE created>=? \(HistoryStorage.order) LIMIT 1 OFFSET ?", [cutoff, limit - 1]).first
+        for (url, result) in sources {
+            let source = try? result.get()
+            let name = url.lastPathComponent, digest = source.map { SHA256.hash(data: $0.data).description } ?? ""
+            let prior = try db.integer("SELECT coalesce((SELECT through FROM history_source WHERE name=? AND digest=?), -2)",
+                                       [name, digest])
+            if let source, source.complete {
+                let verified = try prior == -1 || (fresh && url == primary) || source.rows.allSatisfy { row in
+                    if row.createdAt.timeIntervalSinceReferenceDate < cutoff || oldestKept.map({ row.createdAt < $0.createdAt }) == true { return true }
+                    return try db.contains(row)
+                }
+                if saved && verified && remove(url) {
+                    try db.run("DELETE FROM history_source WHERE name=?", [name])
+                    continue
+                }
+                if verified && prior != -1 {
+                    try db.run("REPLACE INTO history_source VALUES (?,?, -1)", [name, digest])
                 }
             } else {
-                guard appendLine(entry) else { return }
-                entries.insert(entry, at: index)
+                // A source with unknown IDs may overlap older rows, but not subsequent appends.
+                let through = try prior >= 0 ? prior : db.integer("SELECT coalesce(max(seq),0) FROM history")
+                if through != prior { try db.run("REPLACE INTO history_source VALUES (?,?,?)", [name, digest, through]) }
+                unknownSourceThrough = max(unknownSourceThrough, through)
             }
-            pendingText.removeFirst()
+            if let source { sourceIDs.formUnion(source.rows.lazy.map(\.id)) }
+            clean = false
         }
+        return (db, saved, clean)
     }
 
-    private func reconcile(_ entries: inout [TranscriptEntry], clearing: Bool, cleanArchive: Bool, limit: Int?,
-                           keep: (TranscriptEntry) -> Bool) -> (clean: Bool, canAppend: Bool) {
-        var malformed = false
-        func readCanonical() throws -> [TranscriptEntry]? {
-            guard let data = try dataIfPresent(historyURL) else { return nil }
-            let lines = data.split(separator: 0x0A)
-            let rows = lines.reversed().compactMap { try? decoder.decode(TranscriptEntry.self, from: $0) }
-            malformed = rows.count != lines.count
-            return rows.sorted { $0.createdAt > $1.createdAt }
+    public func prune(retention: HistoryRetention, limit: Int? = nil, now: Date = Date()) {
+        cutoff = retention == .never ? .infinity : retention.cutoff(from: now)?.timeIntervalSinceReferenceDate ?? -.infinity
+        self.limit = limit ?? Int.max
+        pendingText.removeAll { $0.createdAt.timeIntervalSinceReferenceDate < cutoff }
+        pages.removeAll(keepingCapacity: true)
+        if retention == .never {
+            clearHistory(includingRecordings: true)
+            return
         }
-        var canonicalReady = false
+        defer { reader = try? HistoryStorage(databaseURL, readOnly: true) }
         do {
-            let canonical = clearing ? nil : try readCanonical()
-            entries = Array((canonical ?? []).lazy.filter(keep).prefix(limit ?? Int.max))
-            canonicalReady = canonical?.count == entries.count && !(cleanArchive && malformed)
-            let legacy = try dataIfPresent(legacyURL).map { try decoder.decode([TranscriptEntry].self, from: $0) }
-            let archive = try (!clearing && cleanArchive ? dataIfPresent(archiveURL) : nil)
-                .map { try decoder.decode([TranscriptEntry].self, from: $0) }
-            let totalsSaved = saveTotals { [self] in
-                let current = try (clearing ? readCanonical() : canonical) ?? []
-                let archived = try archive ?? dataIfPresent(archiveURL)
-                    .map { try decoder.decode([TranscriptEntry].self, from: $0) }
-                var ids: Set<UUID> = []
-                return (current + (legacy ?? []) + (archived ?? [])).filter { ids.insert($0.id).inserted }
-            }
-            if clearing {
-                return (totalsSaved && remove(archiveURL) && remove(legacyURL) && remove(historyURL), false)
-            }
-            let source = canonical ?? legacy?.sorted { $0.createdAt > $1.createdAt } ?? []
-            let kept = Array(source.lazy.filter(keep).prefix(limit ?? Int.max))
-            entries = kept
-            guard !(cleanArchive && malformed) else { return (false, false) }
-            if (canonical == nil && legacy != nil) || kept.count != source.count {
-                guard totalsSaved, writeEntries(kept) else { return (false, false) }
-            }
-            let canAppend = totalsSaved || !lastTotals.isEmpty
-            if (canonical != nil && legacy != nil) || archive != nil {
-                let rows = Set(source)
-                // A unique in-range row may be unmigrated or intentionally deleted. Keep the source for recovery.
-                if ((legacy ?? []) + (archive ?? [])).contains(where: { row in
-                    keep(row) && !rows.contains(row) && !(limit == kept.count && (kept.last.map { row.createdAt < $0.createdAt } ?? false))
-                }) {
-                    return (false, canAppend)
+            let (db, saved, clean) = try prepare(clearing: false)
+            let trim = try db.integer("SELECT EXISTS(SELECT 1 FROM history WHERE created < ?)", [cutoff]) != 0
+                || (limit != nil && db.integer("SELECT count(*) FROM history") + pendingText.count > self.limit)
+            cleanupFailed = !clean || (trim && !saved)
+            if (saved && trim) || (!pendingText.isEmpty && bufferedTotals.isEmpty && (saved || !trim)) {
+                try db.transaction {
+                    for row in pendingText { try db.insert(row) }
+                    if saved && trim { try db.trim(cutoff: cutoff, limit: self.limit) }
                 }
+                pendingText.removeAll()
             }
-            let clean = (archive == nil || (totalsSaved && remove(archiveURL)))
-                && (legacy == nil || (totalsSaved && remove(legacyURL)))
-            return (clean, canAppend)
         } catch {
-            let totalsSaved = saveTotals(seeding: nil)
-            return (false, canonicalReady && totalsSaved)
+            if !totalsFailed || !bufferedTotals.isEmpty { _ = saveTotals(seeding: nil) }
+            cleanupFailed = true
         }
     }
 
     @discardableResult
     public func clearHistory(includingRecordings: Bool = false) -> Bool {
         pendingText.removeAll()
-        var entries: [TranscriptEntry] = []
-        let (textRemoved, _) = reconcile(&entries, clearing: true, cleanArchive: true, limit: nil, keep: { _ in false })
-        loadedWithBounds = nil
+        defer { reader = try? HistoryStorage(databaseURL, readOnly: true) }
+        let textRemoved = (try? { () throws -> Bool in
+            let (db, _, clean) = try prepare(clearing: true)
+            guard clean else { return false }
+            try db.transaction { try db.run("DELETE FROM history") }
+            pages.removeAll(keepingCapacity: true)
+            return true
+        }()) ?? false
         let audioRemoved = !includingRecordings || remove(recordingsDirectory)
         cleanupFailed = !textRemoved || !audioRemoved
         return !cleanupFailed
@@ -245,49 +377,79 @@ public final class Library {
         catch { return false }
     }
 
-    public func append(
-        _ entry: TranscriptEntry, to entries: inout [TranscriptEntry],
-        retention: HistoryRetention = .forever, limit: Int? = nil, now: Date = Date()
-    ) {
-        if retention != .never { pendingText.append(entry) }
-        add(entry, to: &bufferedTotals)
-        prune(&entries, retention: retention, limit: limit, now: now)
+    public func append(_ entry: TranscriptEntry, retention: HistoryRetention = .forever, limit: Int? = nil, now: Date = Date()) {
+        if retention != .never {
+            pendingText.append(entry)
+            bufferedIDs.insert(entry.id)
+        }
+        countDictation(words: entry.text.split(whereSeparator: \.isWhitespace).count, seconds: entry.duration,
+                       at: entry.createdAt, retention: retention, limit: limit, now: now)
     }
 
-    private func appendLine(_ entry: TranscriptEntry) -> Bool {
-        do {
-            var line = try encoder.encode(entry)
-            line.append(0x0A)
-            if !fileManager.fileExists(atPath: historyURL.path) {
-                try line.write(to: historyURL, options: .atomic)
-            } else {
-                let file = try FileHandle(forUpdating: historyURL)
-                defer { try? file.close() }
-                let end = try file.seekToEnd()
-                if end > 0 {
-                    try file.seek(toOffset: end - 1)
-                    if try file.read(upToCount: 1)?.first != 0x0A { line.insert(0x0A, at: line.startIndex) }
-                }
-                do { try file.write(contentsOf: line) }
-                catch { try? file.truncate(atOffset: end); throw error }
+    public func countDictation(words: Int, seconds: Double, at date: Date, retention: HistoryRetention,
+                               limit: Int?, now: Date) {
+        bufferedTotals.merge([dayFormatter.string(from: date): DailyTotal(words: words, seconds: seconds, dictations: 1)],
+                             uniquingKeysWith: sum)
+        prune(retention: retention, limit: limit, now: now)
+    }
+
+    public func contains(_ entry: TranscriptEntry) -> Bool {
+        (try? reader?.contains(entry)) ?? false
+    }
+
+    public struct DeletedTranscript: Equatable {
+        let entry: TranscriptEntry
+        let number: Int
+    }
+
+    public func change(_ entry: TranscriptEntry, text: String? = nil) -> Bool { modify(entry, text: text) != nil }
+
+    public func delete(_ entry: TranscriptEntry) -> DeletedTranscript? {
+        modify(entry, text: nil).map { DeletedTranscript(entry: entry, number: $0) }
+    }
+
+    private func modify(_ entry: TranscriptEntry, text: String?) -> Int? {
+        guard entry.createdAt.timeIntervalSinceReferenceDate >= cutoff else { return nil }
+        var number = 0
+        let changed = mutate { db in
+            number = try db.integer("SELECT seq FROM history WHERE id=?", [entry.id.uuidString])
+            let rows = try db.entries("WHERE id=?", [entry.id.uuidString])
+            guard rows == [entry], canEdit(entry.id, number: number) else { throw CocoaError(.fileWriteUnknown) }
+            if let text { try db.run("UPDATE history SET body=? WHERE id=?", [text, entry.id.uuidString]) }
+            else { try db.run("DELETE FROM history WHERE id=?", [entry.id.uuidString]) }
+        }
+        return changed ? number : nil
+    }
+
+    public func restore(_ deletions: [DeletedTranscript], retention: HistoryRetention, limit: Int?, now: Date = Date()) -> Bool {
+        let cutoff = retention.cutoff(from: now)?.timeIntervalSinceReferenceDate ?? -.infinity
+        return mutate { db in
+            for deletion in deletions where retention != .never && deletion.entry.createdAt.timeIntervalSinceReferenceDate >= cutoff {
+                let entry = deletion.entry
+                guard canEdit(entry.id, number: deletion.number),
+                      try db.integer("SELECT count(*) FROM history WHERE id=?", [entry.id.uuidString]) == 0
+                else { throw CocoaError(.fileWriteUnknown) }
+                try db.insert(entry, number: deletion.number)
             }
-            return true
-        } catch { return false }
+            if let limit { try db.trim(cutoff: -.infinity, limit: limit) }
+        }
     }
 
-    @discardableResult
-    public func replace(with entries: [TranscriptEntry]) -> Bool {
-        !cleanupFailed && writeEntries(entries)
+    private func canEdit(_ id: UUID, number: Int) -> Bool {
+        number > unknownSourceThrough && !sourceIDs.contains(id)
     }
 
-    private func writeEntries(_ entries: [TranscriptEntry]) -> Bool {
+    private func mutate(_ work: (HistoryStorage) throws -> Void) -> Bool {
         do {
-            var data = Data()
-            for entry in entries.sorted(by: { $0.createdAt > $1.createdAt }).reversed() {
-                data.append(try encoder.encode(entry))
-                data.append(0x0A)
+            let db: HistoryStorage
+            if hasLegacyHistory { db = try prepare(clearing: false).db }
+            else {
+                sourceIDs.removeAll()
+                unknownSourceThrough = 0
+                db = try HistoryStorage(databaseURL)
             }
-            try data.write(to: historyURL, options: .atomic)
+            try db.transaction { try work(db) }
+            pages.removeAll(keepingCapacity: true)
             return true
         } catch { return false }
     }
@@ -307,25 +469,27 @@ public final class Library {
         DailyTotal(words: a.words + b.words, seconds: a.seconds + b.seconds, dictations: a.dictations + b.dictations)
     }
 
-    private func saveTotals(seeding baseline: (() throws -> [TranscriptEntry])?) -> Bool {
+    private func saveTotals(seeding baseline: ((Set<UUID>) throws -> [String: DailyTotal])?) -> Bool {
         totalsFailed = true
         do {
             var retry = try dataIfPresent(retryURL).map { try decoder.decode(TotalsRetry.self, from: $0) } ?? TotalsRetry()
             if !bufferedTotals.isEmpty {
                 retry.pending.merge(bufferedTotals, uniquingKeysWith: sum)
+                retry.pendingIDs = (retry.pendingIDs ?? []).union(bufferedIDs)
                 try encoder.encode(retry).write(to: retryURL, options: .atomic)
                 bufferedTotals.removeAll()
+                bufferedIDs.removeAll()
             }
-            let stored = try retry.commit ?? readTotals()
-            guard let seed = try (stored == nil ? baseline?() : []) else { return false }
-            var result = stored ?? [:]
-            for entry in seed { add(entry, to: &result) }
+            let existing = try readTotals()
+            let stored = retry.commit ?? existing
+            guard let seed = try (stored == nil ? baseline?(retry.pendingIDs ?? []) : [:]) else { return false }
+            var result = stored ?? seed
             if !retry.pending.isEmpty {
                 result.merge(retry.pending, uniquingKeysWith: sum)
-                // Replay an absolute total after interruption; pending additions never become part of the legacy baseline.
+                // Replay an absolute total after interruption.
                 try encoder.encode(TotalsRetry(commit: result)).write(to: retryURL, options: .atomic)
             }
-            if retry.commit != nil || !retry.pending.isEmpty || !seed.isEmpty {
+            if stored == nil || retry.commit != nil || !retry.pending.isEmpty {
                 try encoder.encode(result).write(to: totalsURL, options: .atomic)
             }
             if stored != nil || !result.isEmpty { lastTotals = result }
@@ -338,8 +502,8 @@ public final class Library {
         try dataIfPresent(totalsURL).map { try decoder.decode([String: DailyTotal].self, from: $0) }
     }
 
-    private func dataIfPresent(_ url: URL) throws -> Data? {
-        do { return try Data(contentsOf: url) }
+    private func dataIfPresent(_ url: URL, options: Data.ReadingOptions = []) throws -> Data? {
+        do { return try Data(contentsOf: url, options: options) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 

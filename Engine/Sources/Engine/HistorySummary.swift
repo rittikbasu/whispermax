@@ -27,7 +27,7 @@ public struct HistorySummary {
     public let longestRun: Int?
     public let today: Date
     private let locale: Locale
-    private let historyStart: Date?
+    public let historyStart: Date?
 
     public init(
         totals: [String: DailyTotal], now: Date, calendar localCalendar: Calendar = .current,
@@ -135,20 +135,12 @@ public struct HistorySummary {
         }
     }
 
-    public func facts(in entries: [TranscriptEntry]) -> [String] {
+    public func facts(mostUsedApp: String?) -> [String] {
         guard let busiestDay else { return [] }
         let date = busiestDay.formatted(.dateTime.day().month(.wide).locale(Locale(identifier: "en_GB")))
         var facts = ["Busiest day \(date)"]
         if let longestRun { facts.append("Longest run \(longestRun) days") }
-
-        var counts: [String: Int] = [:]
-        for entry in entries.prefix(while: { entry in historyStart.map { entry.createdAt >= $0 } ?? true })
-        where entry.outcome != .notLanded {
-            if let name = entry.insertionTargetName { counts[name, default: 0] += 1 }
-        }
-        if let app = counts.min(by: { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }), app.value > 1 {
-            facts.append("Mostly in \(app.key)")
-        }
+        if let mostUsedApp { facts.append("Mostly in \(mostUsedApp)") }
         return facts
     }
 

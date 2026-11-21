@@ -162,3 +162,17 @@ func aManualCapitalizationCorrectionDoesNotAddAVariantOfItself() {
     #expect(dictionary.first?.heardAs == [])
     #expect(polish("swiftui", dictionary: dictionary) == "SwiftUI")
 }
+
+@Test
+func manualAccentCorrectionAppliesWithoutChangingOtherWords() {
+    var dictionary: [WordDictionaryEntry] = []
+    recordCorrection("résumé", for: "resume", in: &dictionary, at: .now)
+    #expect(dictionary.first?.heardAs == ["resume"])
+    #expect(polish("RESUME, resumed, résumé", dictionary: dictionary) == "résumé, resumed, résumé")
+    recordCorrection("résumé", for: "resumé", in: &dictionary, at: .now)
+    #expect(dictionary.first?.heardAs == ["resume", "resumé"])
+    let saved = dictionary
+    recordCorrection("résumé", for: "resumé", in: &dictionary, at: .now)
+    #expect(dictionary == saved)
+    #expect(polish("resume and resumé", dictionary: dictionary) == "résumé and résumé")
+}

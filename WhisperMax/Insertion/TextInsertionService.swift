@@ -156,6 +156,7 @@ final class TextInsertionService {
 
     func insert(
         _ text: String, dictionary: [WordDictionaryEntry], log: Bool = false,
+        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)? = nil,
         validateTarget: (() -> (NSRunningApplication, AXUIElement)?)? = nil, mayWriteClipboard: (() -> Bool)? = nil,
         clipboardReceipt: ((Int, Int?) -> Bool)? = nil,
         onCorrection: ((Correction) -> Void)? = nil
@@ -208,10 +209,12 @@ final class TextInsertionService {
         let landing: Landing
         var ownedCount = changeCount
         var copiedOriginal = false
+        let postedAt: ContinuousClock.Instant?
         do {
             guard wrote else { throw RecorderIssue.generic("Could not copy the transcript.") }
-            if try await postPaste(validateTarget: validateTarget, pid: validateTarget == nil ? nil : app?.processIdentifier,
-                                   ownsClipboard: mayWriteClipboard, expectedChangeCount: changeCount) {
+            postedAt = try await postPaste(validateTarget: validateTarget, pid: validateTarget == nil ? nil : app?.processIdentifier,
+                                           ownsClipboard: mayWriteClipboard, expectedChangeCount: changeCount)
+            if postedAt != nil {
                 if let field, let before, let app {
                     landing = await checkLanding(in: field, app: app, before: before)
                 } else {
@@ -248,7 +251,9 @@ final class TextInsertionService {
         let result = Result(landing: landing, bundleID: bundleID, appName: appName, appIcon: appIcon, role: focus?.role,
                             insertMs: Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000),
                             copiedOriginal: copiedOriginal)
-        if log { appendLog(result, looksLikeText: looksLikeText) }
+        if log, let line = Self.logLine(result, looksLikeText: looksLikeText, text: text, timing: timing, postedAt: postedAt) {
+            appendLog(line)
+        }
         if let onCorrection, landing == .landed, learnsFromCorrections, let field, let start = before?.selection?.location,
            let app, let after = fingerprint(field, in: app), let selection = after.selection,
            (0...after.count).contains(start), pasteText.utf16.count <= after.count - start,
@@ -441,9 +446,10 @@ final class TextInsertionService {
         return sawUnchanged ? .notLanded : .unknown
     }
 
-    private func appendLog(_ result: Result, looksLikeText: Bool) {
-        let url = ModelLocator.appSupportDirectory.appendingPathComponent("insertion-log.jsonl")
-        let entry: [String: Any] = [
+    static func logLine(_ result: Result, looksLikeText: Bool, text: String,
+                        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)?,
+                        postedAt: ContinuousClock.Instant?) -> Data? {
+        var entry: [String: Any] = [
             "time": Date.now.ISO8601Format(),
             "bundleID": result.bundleID as Any? ?? NSNull(),
             "role": result.role as Any? ?? NSNull(),
@@ -451,8 +457,21 @@ final class TextInsertionService {
             "result": result.landing.rawValue,
             "insertMs": result.insertMs,
         ]
-        guard var line = try? JSONSerialization.data(withJSONObject: entry, options: .sortedKeys) else { return }
+        if let timing {
+            entry["audioSeconds"] = timing.audioSeconds
+            entry["transcriptionMs"] = timing.transcriptionMs
+            entry["wordCount"] = text.split(whereSeparator: \.isWhitespace).count
+            if let stoppedAt = timing.stoppedAt, let postedAt {
+                entry["stopToPasteMs"] = (stoppedAt.duration(to: postedAt) / .milliseconds(1)).rounded()
+            }
+        }
+        guard var line = try? JSONSerialization.data(withJSONObject: entry, options: .sortedKeys) else { return nil }
         line.append(0x0A)
+        return line
+    }
+
+    private func appendLog(_ line: Data) {
+        let url = ModelLocator.appSupportDirectory.appendingPathComponent("insertion-log.jsonl")
         if !FileManager.default.fileExists(atPath: url.path) {
             try? line.write(to: url, options: .atomic)
         } else if let file = try? FileHandle(forWritingTo: url) {
@@ -650,7 +669,7 @@ final class TextInsertionService {
     }
 
     private func postPaste(validateTarget: (() -> (NSRunningApplication, AXUIElement)?)?, pid: pid_t?,
-                           ownsClipboard: (() -> Bool)?, expectedChangeCount: Int) async throws -> Bool {
+                           ownsClipboard: (() -> Bool)?, expectedChangeCount: Int) async throws -> ContinuousClock.Instant? {
         var key = CGKeyCode(kVK_ANSI_V)
         if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
            let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData),
@@ -669,17 +688,18 @@ final class TextInsertionService {
             }
         }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else { return false }
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else { return nil }
         down.flags = .maskCommand
         up.flags = .maskCommand
         try await Task.sleep(for: .milliseconds(10))
         guard ownsClipboard?() != false else { throw RecorderIssue.generic("Clipboard ownership changed.") }
         guard validateTarget == nil || validateTarget?() != nil else { throw RecorderIssue.generic("The test target changed.") }
         try Task.checkCancellation()
-        guard NSPasteboard.general.changeCount == expectedChangeCount else { return false }
+        guard NSPasteboard.general.changeCount == expectedChangeCount else { return nil }
         if let pid { down.postToPid(pid) } else { down.post(tap: .cgSessionEventTap) }
+        let postedAt = ContinuousClock.now
         try? await Task.sleep(for: .milliseconds(5))
         if let pid { up.postToPid(pid) } else { up.post(tap: .cgSessionEventTap) }
-        return true
+        return postedAt
     }
 }

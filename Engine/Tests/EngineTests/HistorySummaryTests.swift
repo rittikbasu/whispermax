@@ -103,7 +103,7 @@ func countsTrailingYearAndEndsTheStripOnTheSundayOfThisWeek() {
 }
 
 @Test
-func mostUsedAppOnlyCountsKeptEntriesThatLandedWithinThePeriod() {
+func mostUsedAppOnlyCountsKeptEntriesThatLandedWithinThePeriod() async {
     let now = date(2026, 11, 21)
     let summary = HistorySummary(
         totals: ["2025-11-01": total(1), "2026-11-21": total(20)], now: now, calendar: calendar
@@ -113,10 +113,15 @@ func mostUsedAppOnlyCountsKeptEntriesThatLandedWithinThePeriod() {
                         insertionTargetName: name, insertionTargetBundleIdentifier: nil, modelName: "Model")
     }
     let entries = [
-        entry("Messages", now, .notLanded), entry("Messages", now, .notLanded), entry("Messages", now, .notLanded),
-        entry("Notes", now), entry("Notes", now), entry("Safari", now),
-        entry("Safari", date(2025, 11, 21)), entry("Safari", date(2025, 11, 21))
+        entry("App A", now, .notLanded), entry("App A", now, .notLanded), entry("App A", now, .notLanded),
+        entry("App B", now), entry("App B", now), entry("App C", now),
+        entry("App C", date(2025, 11, 21)), entry("App C", date(2025, 11, 21))
     ]
-    #expect(summary.facts(in: entries).last == "Mostly in Notes")
-    #expect(!summary.facts(in: [entry("Notes", now)]).contains("Mostly in Notes"))
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let library = Library(directory: directory)
+    for entry in entries { library.append(entry) }
+    #expect(summary.facts(mostUsedApp: await library.mostUsedApp(since: summary.historyStart)).last == "Mostly in App B")
+    #expect(library.change(entries[3]))
+    #expect(await library.mostUsedApp(since: summary.historyStart) == nil)
 }

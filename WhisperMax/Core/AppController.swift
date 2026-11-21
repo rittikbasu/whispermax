@@ -96,7 +96,7 @@ enum SidebarSelection: String, CaseIterable {
 
 struct PendingTranscriptDeletion: Equatable {
     let token = UUID()
-    let entries: [TranscriptEntry]
+    let entries: [Library.DeletedTranscript]
 
     var count: Int {
         entries.count
@@ -111,6 +111,9 @@ struct PendingTranscriptDeletion: Equatable {
 @Observable
 final class AppController {
     @ObservationIgnored private lazy var library = Library(directory: libraryDirectory)
+    @ObservationIgnored private var historyMutations: [(AppController) -> Void] = []
+    @ObservationIgnored private var pendingNever = 0
+    private(set) var historyPreparing = false
     private let libraryDirectory: URL
     private let isRender: Bool
     private var recordingPlayer: AVAudioPlayer?
@@ -304,12 +307,19 @@ final class AppController {
     )
     var recordingDuration: TimeInterval = 0
     var lastTranscript: String = ""
-    var history: [TranscriptEntry] {
-        get { retainedHistory }
-        set { retainedHistory = newValue }
-    }
-    private var retainedHistory: [TranscriptEntry] = [] { didSet { historyRevision += 1 } }
+    private(set) var historyCount = 0
     private(set) var historyRevision = 0
+
+    func historyEntry(at index: Int) -> TranscriptEntry? {
+        _ = historyRevision
+        return library.page(at: index).dropFirst(index % Library.pageSize).first
+    }
+
+    func historyEntry(number: Int) -> TranscriptEntry? { library.entry(number: number) }
+    func historyIndex(before date: Date) -> Int { library.index(before: date) }
+    func searchHistory(_ query: String) async -> [Int] { await library.search(query) }
+    func mostUsedApp(since start: Date?) async -> String? { await library.mostUsedApp(since: start) }
+
     var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
     private(set) var learnedNotice: CorrectionLearning.Learned? {
@@ -368,7 +378,7 @@ final class AppController {
     }
 
     var canPasteLastTranscript: Bool {
-        phase != .starting && phase != .cancellingStart && phase != .recording && phase != .transcribing && !history.isEmpty
+        phase != .starting && phase != .cancellingStart && phase != .recording && phase != .transcribing && historyCount > 0
     }
 
     var prefersSystemDefaultInput: Bool {
@@ -414,12 +424,38 @@ final class AppController {
         Task { await requestInitialPermissionsIfNeeded() }
     }
 
-    func loadHistory(defaults: UserDefaults) {
+    func loadHistory(defaults: UserDefaults, migrateInBackground: Bool? = nil) {
+        guard !historyPreparing else { return }
         let retention = defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:))
         let limit = defaults.integer(forKey: "HistoryRetentionLimit")
         legacyHistoryLimit = retention == nil && [100, 500, 1000].contains(limit) ? limit : nil
         historyRetention = retention ?? .forever
-        retryHistoryCleanup()
+        if (migrateInBackground ?? !isRender) && library.needsPreparation {
+            historyPreparing = true
+            let directory = libraryDirectory, retention = historyRetention, limit = legacyHistoryLimit
+            Task.detached(priority: .userInitiated) { @Sendable [weak self] in
+                let migrated = Library(directory: directory)
+                _ = migrated.load(retention: retention, limit: limit)
+                await self?.finishHistoryMigration(migrated)
+            }
+        } else {
+            retryHistoryCleanup()
+        }
+    }
+
+    private func finishHistoryMigration(_ migrated: sending Library) {
+        library = migrated
+        historyPreparing = false
+        updateHistoryStorageStatus()
+        let mutations = historyMutations
+        historyMutations.removeAll()
+        for mutation in mutations { mutation(self) }
+    }
+
+    private func queueHistoryMutation(_ mutation: @escaping (AppController) -> Void) -> Bool {
+        guard historyPreparing else { return false }
+        historyMutations.append(mutation)
+        return true
     }
 
     func refreshPermissions() {
@@ -547,16 +583,11 @@ final class AppController {
                 stopSignal = nil
             }
 
-            let dictation = makeDictation(using: transcriptionEngine)
+            let dictation = makeDictation(using: transcriptionEngine, stop: stop)
             do {
                 guard let insertion = try await dictation.run(until: stop) else {
                     setNoSpeechDetected()
                     return
-                }
-
-                if let startedAt = transcribingAnimationStartTime {
-                    let elapsedMilliseconds = (Date.timeIntervalSinceReferenceDate - startedAt) * 1_000
-                    NSLog("WhisperMax ASR stop-to-insert: %@ %.0f ms", modelDisplayName, elapsedMilliseconds)
                 }
 
                 insertionTargetName = insertion.appName
@@ -582,20 +613,28 @@ final class AppController {
         }
     }
 
-    private func makeDictation(using engine: FluidSpeechProEngine) -> Dictation<TextInsertionService.Result> {
+    private func makeDictation(using engine: FluidSpeechProEngine, stop: StopSignal? = nil) -> Dictation<TextInsertionService.Result> {
         let id = UUID()
+        var audioSeconds = 0.0
+        var transcriptionMs = 0
         return Dictation(
             record: { try await self.record(until: $0) },
-            transcribe: { try await self.transcribe(samples: $0, using: engine) },
+            transcribe: { samples in
+                audioSeconds = Double(samples.count) / AudioRecorderService.targetSampleRate
+                let start = ContinuousClock.now
+                let output = try await engine.transcribe(samples: samples)
+                transcriptionMs = Int(start.duration(to: .now) / .milliseconds(1))
+                return output.text
+            },
             polish: { polish($0, dictionary: self.wordDictionary) },
             insert: {
                 try await self.insertionService.insert($0, dictionary: self.wordDictionary,
-                                                       log: self.libraryDirectory == ModelLocator.appSupportDirectory, onCorrection: { [weak self] pair in
+                    log: self.libraryDirectory == ModelLocator.appSupportDirectory,
+                    timing: (audioSeconds, transcriptionMs, stop?.firedAt), onCorrection: { [weak self] pair in
                     self?.observeCorrection(pair, dictation: id)
                 })
             },
             save: { samples, _, text, insertion in
-                if self.historyRetention != .never { self.lastTranscript = text }
                 if let insertion {
                     let entry = TranscriptEntry(
                         id: id,
@@ -609,10 +648,10 @@ final class AppController {
                     )
                     self.saveDictation(entry)
                 } else {
-                    self.library.prune(&self.retainedHistory, retention: self.historyRetention, limit: self.legacyHistoryLimit)
-                    self.updateHistoryStorageStatus()
+                    self.lastTranscript = ""
+                    if !self.historyPreparing { self.retryHistoryCleanup() }
                 }
-                self.library.keepRecording(samples, id: id, retention: self.historyRetention)
+                self.saveRecording(samples, id: id)
             }
         )
     }
@@ -812,18 +851,27 @@ final class AppController {
     }
 
     func clearHistory() {
+        if queueHistoryMutation({ $0.clearHistory() }) { return }
         discardPendingDeletion()
+        defer { updateHistoryStorageStatus() }
         guard library.clearHistory(includingRecordings: historyRetention == .never) else {
             historyStorageMessage = "Could not clear history. Try again."
             return
         }
         lastTranscript = ""
-        retainedHistory.removeAll()
         historyStorageMessage = nil
-        updateHistoryStorageStatus()
     }
 
     func setHistoryRetention(_ retention: HistoryRetention, defaults: UserDefaults = .standard) {
+        if queueHistoryMutation({ $0.setHistoryRetention(retention, defaults: defaults) }) {
+            if retention == .never {
+                pendingNever += 1
+                defaults.set(retention.rawValue, forKey: "HistoryRetention")
+                discardPendingDeletion()
+                stopKeepingPrivateHistory()
+            }
+            return
+        }
         let now = Date()
         if retention != .never,
            legacyHistoryLimit != nil || (retention.cutoff(from: now) ?? .distantPast) < (historyRetention.cutoff(from: now) ?? .distantPast) {
@@ -833,27 +881,56 @@ final class AppController {
         discardPendingDeletion()
         historyRetention = retention
         legacyHistoryLimit = nil
-        defaults.set(retention.rawValue, forKey: "HistoryRetention")
-        defaults.removeObject(forKey: "HistoryRetentionLimit")
         if retention == .never {
-            lastTranscript = ""
-            recordingPlayer?.stop()
-            recordingPlayer = nil
+            pendingNever = max(0, pendingNever - 1)
+            stopKeepingPrivateHistory()
+        }
+        if pendingNever == 0 {
+            defaults.set(retention.rawValue, forKey: "HistoryRetention")
+            defaults.removeObject(forKey: "HistoryRetentionLimit")
         }
         retryHistoryCleanup()
     }
 
+    private func stopKeepingPrivateHistory() {
+        lastTranscript = ""
+        recordingPlayer?.stop()
+        recordingPlayer = nil
+    }
+
     func retryHistoryCleanup() {
-        retainedHistory = library.load(retention: historyRetention, limit: legacyHistoryLimit)
+        guard !historyPreparing else { return }
+        _ = library.load(retention: historyRetention, limit: legacyHistoryLimit)
         updateHistoryStorageStatus()
     }
 
     func saveDictation(_ entry: TranscriptEntry, now: Date = Date()) {
-        library.append(entry, to: &retainedHistory, retention: historyRetention, limit: legacyHistoryLimit, now: now)
+        if pendingNever > 0 || (historyPreparing && historyRetention == .never) {
+            let words = entry.text.split(whereSeparator: \.isWhitespace).count
+            let seconds = entry.duration, date = entry.createdAt
+            let count: (AppController) -> Void = {
+                $0.library.countDictation(words: words, seconds: seconds, at: date, retention: $0.historyRetention,
+                                          limit: $0.legacyHistoryLimit, now: now)
+                $0.updateHistoryStorageStatus()
+            }
+            if !queueHistoryMutation(count) { count(self) }
+            return
+        }
+        if queueHistoryMutation({ $0.saveDictation(entry, now: now) }) { return }
+        if historyRetention != .never { lastTranscript = entry.text }
+        library.append(entry, retention: historyRetention, limit: legacyHistoryLimit, now: now)
         updateHistoryStorageStatus()
     }
 
+    func saveRecording(_ samples: [Float], id: UUID) {
+        guard pendingNever == 0, historyRetention != .never else { return }
+        if queueHistoryMutation({ $0.saveRecording(samples, id: id) }) { return }
+        library.keepRecording(samples, id: id, retention: historyRetention)
+    }
+
     private func updateHistoryStorageStatus() {
+        historyCount = library.count
+        historyRevision += 1
         dailyTotals = library.totals()
         historyRetryMessage = [
             library.cleanupFailed ? "Could not finish history cleanup." : nil,
@@ -908,27 +985,24 @@ final class AppController {
         return saveDictionary(entries)
     }
 
-    func fixWord(in entry: TranscriptEntry, range: NSRange, replacement: String) {
+    func fixWord(in entry: TranscriptEntry, range: NSRange, replacement: String) -> String? {
         let word = normalizedDictionaryTerm(replacement)
-        guard loadDictionary(), !word.isEmpty, let index = retainedHistory.firstIndex(where: { $0.id == entry.id }),
-              retainedHistory[index].text == entry.text, let range = Range(range, in: entry.text) else { return }
+        guard !word.isEmpty, let range = Range(range, in: entry.text), !range.isEmpty, library.contains(entry) else {
+            return "This transcript changed. Cancel and select the words again."
+        }
+        guard loadDictionary() else { return "Could not load the dictionary. The transcript was not changed." }
         var corrected = entry.text
         corrected.replaceSubrange(range, with: word)
         var entries = wordDictionary
         recordCorrection(word, for: String(entry.text[range]), in: &entries, at: Date())
-        guard saveDictionary(entries) else { return }
-        var revised = retainedHistory
-        revised[index] = TranscriptEntry(
-            id: entry.id, text: corrected, createdAt: entry.createdAt, duration: entry.duration,
-            outcome: entry.outcome, insertionTargetName: entry.insertionTargetName,
-            insertionTargetBundleIdentifier: entry.insertionTargetBundleIdentifier, modelName: entry.modelName
-        )
-        guard library.replace(with: revised) else {
-            historyStorageMessage = "Could not save the transcript. Try again."
-            return
+        guard saveDictionary(entries) else { return "Could not save to Dictionary. The transcript was not changed." }
+        guard library.change(entry, text: corrected) else {
+            return "Saved to Dictionary. Could not update this transcript. Try again."
         }
-        retainedHistory = revised
-        if index == 0 && lastTranscript == entry.text { lastTranscript = corrected }
+        if lastTranscript == entry.text { lastTranscript = corrected }
+        historyStorageMessage = nil
+        updateHistoryStorageStatus()
+        return nil
     }
 
     func recordingURL(for entry: TranscriptEntry) -> URL? {
@@ -949,32 +1023,26 @@ final class AppController {
     }
 
     func deleteEntry(_ entry: TranscriptEntry) {
-        guard retainedHistory.contains(where: { $0.id == entry.id }) else { return }
-        let remaining = retainedHistory.filter { $0.id != entry.id }
-        guard library.replace(with: remaining) else {
+        guard !historyPreparing, let deletion = library.delete(entry) else {
             historyStorageMessage = "Could not delete the transcript. Try again."
             return
         }
-        retainedHistory = remaining
+        if lastTranscript == entry.text { lastTranscript = "" }
+        updateHistoryStorageStatus()
         historyStorageMessage = nil
-        pendingTranscriptDeletion = PendingTranscriptDeletion(entries: (pendingTranscriptDeletion?.entries ?? []) + [entry])
+        pendingTranscriptDeletion = PendingTranscriptDeletion(entries: (pendingTranscriptDeletion?.entries ?? []) + [deletion])
         schedulePendingDeletionDismissal()
     }
 
     func undoPendingDeletion() {
-        guard let pendingTranscriptDeletion else {
-            return
-        }
-
-        var restored = (retainedHistory + pendingTranscriptDeletion.entries).sorted { $0.createdAt > $1.createdAt }
-        if let cutoff = historyRetention.cutoff(from: Date()) { restored.removeAll { $0.createdAt < cutoff } }
-        if let limit = legacyHistoryLimit, restored.count > limit { restored.removeSubrange(limit...) }
-        guard library.replace(with: restored) else {
+        if queueHistoryMutation({ $0.undoPendingDeletion() }) { return }
+        guard let pendingTranscriptDeletion else { return }
+        guard library.restore(pendingTranscriptDeletion.entries, retention: historyRetention, limit: legacyHistoryLimit) else {
             pendingDeleteResetTask?.cancel()
             historyStorageMessage = "Could not restore the transcript. Try again."
             return
         }
-        retainedHistory = restored
+        updateHistoryStorageStatus()
         historyStorageMessage = nil
         discardPendingDeletion()
     }
@@ -986,23 +1054,9 @@ final class AppController {
 
     /// Pastes the last transcript into the focused app again (Control + Command + V).
     func pasteLastTranscript() {
-        guard canPasteLastTranscript, let transcript = history.first?.text else { return }
+        guard canPasteLastTranscript, let transcript = historyEntry(at: 0)?.text else { return }
         Task { @MainActor in
             _ = try? await insertionService.insert(transcript, dictionary: wordDictionary)
-        }
-    }
-
-    func reinsert(_ entry: TranscriptEntry) {
-        guard let bundleID = entry.insertionTargetBundleIdentifier,
-              bundleID != Bundle.main.bundleIdentifier,
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else {
-            copy(entry)
-            return
-        }
-        Task { @MainActor in
-            app.activate()
-            try? await Task.sleep(for: .milliseconds(150))
-            _ = try? await insertionService.insert(entry.text, dictionary: wordDictionary)
         }
     }
 
@@ -1245,12 +1299,6 @@ final class AppController {
         }
 
         refreshPermissions()
-    }
-
-    private func transcribe(samples: [Float], using transcriptionEngine: FluidSpeechProEngine) async throws -> String {
-        let output = try await transcriptionEngine.transcribe(samples: samples)
-        NSLog("WhisperMax ASR warm inference: %@ %.0f ms", modelDisplayName, output.inferenceDuration * 1_000)
-        return output.text
     }
 
     private func pushWaveform(level: CGFloat) {

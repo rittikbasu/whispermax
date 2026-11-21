@@ -15,12 +15,10 @@ enum WindowStyle {
     static let levels = [0x16, 0x33, 0x5C, 0x9A, 0xED].map(gray)
     static let width: CGFloat = 508
     static let bodySize: CGFloat = 14
-    static let bodyLineHeight: CGFloat = 21
     static let body = Font.system(size: bodySize)
     static let small = Font.system(size: 12)
     static let time = Font.system(size: 11.5, design: .monospaced)
     @MainActor static let tab = NSFont.systemFont(ofSize: 13, weight: .medium)
-    static let figure = Font.system(size: 21, weight: .medium).monospacedDigit()
     static let row = RoundedRectangle(cornerRadius: 10)
 
     private static func gray(_ byte: Int) -> Color {

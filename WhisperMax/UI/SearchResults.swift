@@ -1,4 +1,3 @@
-import Darwin
 import SwiftUI
 
 struct SearchResults: View {
@@ -7,10 +6,11 @@ struct SearchResults: View {
     let query: String
     var initial: [Int] = []
     @State private var completed: Response?
+    @State private var visibleCount = Library.pageSize * 2
 
     private struct Response {
         let query: String
-        let entries: [TranscriptEntry]
+        let revision: Int
         let matches: [Int]
     }
 
@@ -21,9 +21,11 @@ struct SearchResults: View {
 
     var body: some View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = completed?.matches ?? initial
-        let entries = completed?.entries ?? controller.history
-        let displayedQuery = completed?.query ?? term
+        let revision = controller.historyRevision
+        let response = completed.flatMap { $0.revision == revision ? $0 : nil }
+        let matches = response?.matches ?? initial
+        let displayedQuery = response?.query ?? term
+        let visible = min(visibleCount, matches.count)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if matches.isEmpty, !term.isEmpty, resultCount == 0 {
@@ -32,23 +34,29 @@ struct SearchResults: View {
                         .accessibilityAddTraits(.isHeader)
                         .padding(.top, 34)
                 }
-                ForEach(matches.indices, id: \.self) { index in
-                    let entry = entries[matches[index]]
-                    let startsDay = index == 0 || !Calendar.current.isDate(
-                        entry.createdAt, inSameDayAs: entries[matches[index - 1]].createdAt
-                    )
+                ForEach(0..<visible, id: \.self) { index in
                     VStack(alignment: .leading, spacing: 6) {
-                        if startsDay {
-                            Text(entry.createdAt.formatted(
-                                .dateTime.weekday(.wide).day().month(.wide).year().locale(Locale(identifier: "en_GB"))
-                            ))
-                            .font(WindowStyle.small.weight(.medium))
-                            .foregroundStyle(WindowStyle.tertiary)
-                            .accessibilityAddTraits(.isHeader)
+                        if let entry = controller.historyEntry(number: matches[index]) {
+                            let startsDay = index == 0 || controller.historyEntry(number: matches[index - 1]).map {
+                                !Calendar.current.isDate(entry.createdAt, inSameDayAs: $0.createdAt)
+                            } != false
+                            if startsDay {
+                                Text(entry.createdAt.formatted(
+                                    .dateTime.weekday(.wide).day().month(.wide).year().locale(Locale(identifier: "en_GB"))
+                                ))
+                                .font(WindowStyle.small.weight(.medium))
+                                .foregroundStyle(WindowStyle.tertiary)
+                                .accessibilityAddTraits(.isHeader)
+                                .padding(.top, index == 0 ? 0 : 14)
+                            }
+                            searchRow(entry, query: displayedQuery)
                         }
-                        searchRow(entry, query: displayedQuery)
                     }
-                    .padding(.top, startsDay && index != 0 ? 14 : 0)
+                }
+                if visible < matches.count {
+                    Color.clear.frame(height: 1).accessibilityHidden(true)
+                        .id(visible)
+                        .onAppear { visibleCount = max(visibleCount, visible + Library.pageSize) }
                 }
             }
             .frame(maxWidth: WindowStyle.width, alignment: .leading)
@@ -58,46 +66,18 @@ struct SearchResults: View {
             .frame(maxWidth: .infinity, alignment: .top)
         }
         .id(displayedQuery)
-        .task(id: Request(query: term, revision: controller.historyRevision)) {
+        .task(id: Request(query: term, revision: revision)) {
             guard !term.isEmpty else {
-                completed = Response(query: "", entries: [], matches: [])
+                completed = Response(query: "", revision: revision, matches: [])
                 resultCount = nil
                 return
             }
-            let entries = controller.history
-            let task = Task.detached(priority: .userInitiated) { Self.find(term, in: entries) }
-            let matches = await withTaskCancellationHandler {
-                await task.value
-            } onCancel: {
-                task.cancel()
-            }
+            let matches = await controller.searchHistory(term)
             guard !Task.isCancelled else { return }
-            completed = Response(query: term, entries: entries, matches: matches)
+            visibleCount = Library.pageSize * 2
+            completed = Response(query: term, revision: revision, matches: matches)
             resultCount = matches.count
         }
-    }
-
-    nonisolated static func find(_ query: String, in entries: [TranscriptEntry]) -> [Int] {
-        var needle = folded(query)
-        return needle.withUTF8 { needleBytes in
-            var matches: [Int] = []
-            for index in entries.indices {
-                if index.isMultiple(of: 256), Task.isCancelled { return [] }
-                var text = folded(entries[index].text)
-                if text.withUTF8({ bytes in
-                    memmem(bytes.baseAddress, bytes.count, needleBytes.baseAddress, needleBytes.count) != nil
-                }) {
-                    matches.append(index)
-                }
-            }
-            return matches
-        }
-    }
-
-    nonisolated private static func folded(_ text: String) -> String {
-        if text.utf8.count == text.utf16.count { return text.lowercased() }
-        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            .precomposedStringWithCanonicalMapping
     }
 
     private func searchRow(_ entry: TranscriptEntry, query: String) -> some View {
@@ -118,7 +98,6 @@ struct SearchResults: View {
         .padding(.vertical, 9)
         .contextMenu {
             Button("Copy") { controller.copy(entry) }
-            Button("Paste again") { controller.reinsert(entry) }
             if let url = controller.recordingURL(for: entry) {
                 Button("Play Recording") { controller.playRecording(url) }
             }
