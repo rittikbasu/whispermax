@@ -1386,8 +1386,9 @@ enum RenderMode {
                 let bitmap = recorderBitmap(view)
                 firstDrawMs = (ContinuousClock.now - start) / .milliseconds(1)
                 let leftEar = Int((view.bounds.width - view.geometry.cutoutWidth) / 2 * 2)
+                let midEar = Int(view.geometry.earHeight)
                 precondition((0..<leftEar).contains { x in
-                    (4..<20).contains { y in (bitmap.colorAt(x: x, y: y)?.redComponent ?? 0) > 0.7 }
+                    (midEar-5..<midEar+5).contains { y in (bitmap.colorAt(x: x, y: y)?.redComponent ?? 0) > 0.7 }
                 })
                 firstBitmap = bitmap
                 destination = second
@@ -1420,6 +1421,14 @@ enum RenderMode {
                         view.advance(to: 1.4)
                     }
                     view.present(state, at: 1.5)
+                    if state == .listening, geometry.cutoutWidth > 0 {
+                        let frame = recorderBitmap(view)
+                        let scale = CGFloat(frame.pixelsWide) / view.bounds.width
+                        let edge = Int((view.bounds.midX - geometry.cutoutWidth / 2) * scale)
+                        let mid = Int(geometry.earHeight / 2 * scale)
+                        precondition(frame.colorAt(x: edge - 1, y: mid)!.alphaComponent > 0.8)
+                        precondition(frame.colorAt(x: edge - Int(4 * scale), y: mid)!.redComponent > 0.7)
+                    }
                     view.advance(to: 1.9)
                     let bitmap = recorderBitmap(view)
                     if geometry.cutoutWidth > 0 {

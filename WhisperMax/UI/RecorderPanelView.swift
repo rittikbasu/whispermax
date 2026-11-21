@@ -80,7 +80,7 @@ final class RecorderPanelView: NSView {
             let reveal = max(0, fromSize.width - oldValue.cutoutWidth) / (oldValue.width - oldValue.cutoutWidth)
             let height = min(1, fromSize.height / oldValue.earHeight) * geometry.earHeight
                 + max(0, fromSize.height - oldValue.earHeight)
-            fromSize = CGSize(width: geometry.cutoutWidth + reveal * (geometry.width - geometry.cutoutWidth), height: height)
+            fromSize = CGSize(width: geometry.cutoutWidth + reveal * (geometry.width - geometry.cutoutWidth), height: geometry.cutoutWidth > 0 ? max(geometry.earHeight, height) : height)
             if let action = state.action { button.frame = actionFrame(for: action) }
         }
     }
@@ -126,6 +126,14 @@ final class RecorderPanelView: NSView {
     private var size: CGSize {
         let target = size(for: state)
         let f = fraction
+        if geometry.cutoutWidth > 0 {
+            // The camera stays in place. Fold any message row back before drawing the ears in.
+            let fold = state == .hidden && fromSize.height > geometry.earHeight
+            let w = fold ? max(0, (f - 0.28) / 0.72) : f
+            let h = fold ? min(1, f / 0.65) : f
+            return CGSize(width: fromSize.width + (target.width - fromSize.width) * w * w * (3 - 2 * w),
+                          height: fromSize.height + (target.height - fromSize.height) * h * h * (3 - 2 * h))
+        }
         let t = target.height < fromSize.height ? f * f * (3 - 2 * f) : f * (2 - f)
         return CGSize(width: fromSize.width + (target.width - fromSize.width) * t,
                       height: fromSize.height + (target.height - fromSize.height) * t)
@@ -183,9 +191,9 @@ final class RecorderPanelView: NSView {
         outgoingCue = cueOpacity(layers)
         outgoing = layers
         fromSize = currentSize.height > 0 || next == .hidden ? currentSize
-            : CGSize(width: geometry.cutoutWidth > 0 ? geometry.cutoutWidth + 3 : 18, height: 5)
+            : CGSize(width: 18, height: 5)
         let target = size(for: next)
-        duration = reduceMotion ? 0.15 : (target.height < currentSize.height ? 0.21 : 0.275)
+        duration = reduceMotion ? 0.15 : (next == .hidden || target.height < currentSize.height ? 0.21 : 0.275)
         state = next
         changedAt = time
         if next == .listening { listeningAt = time }
@@ -239,10 +247,10 @@ final class RecorderPanelView: NSView {
 
     private func size(for state: RecorderPanelState) -> CGSize {
         switch state {
-        case .hidden: CGSize(width: geometry.cutoutWidth, height: 0)
+        case .hidden: CGSize(width: geometry.cutoutWidth, height: geometry.cutoutWidth > 0 ? geometry.earHeight : 0)
         case .silence:
-            CGSize(width: min(geometry.width, max(152, geometry.cutoutWidth + 10)),
-                   height: geometry.cutoutWidth > 0 ? geometry.earHeight + 23 : 28)
+            CGSize(width: geometry.cutoutWidth > 0 ? geometry.width : 152,
+                   height: geometry.cutoutWidth > 0 ? geometry.earHeight + 30 : 28)
         case .learned, .problem, .missed: CGSize(width: geometry.width, height: geometry.earHeight + 35)
         default: CGSize(width: geometry.width, height: geometry.earHeight)
         }
@@ -258,6 +266,7 @@ final class RecorderPanelView: NSView {
         super.draw(dirtyRect)
         NSColor.clear.setFill()
         dirtyRect.fill(using: .copy)
+        if state == .hidden, fraction == 1 || fromSize == size(for: .hidden) { return }
         let context = NSGraphicsContext.current!.cgContext
         context.saveGState()
         let layers = contents
@@ -291,8 +300,9 @@ final class RecorderPanelView: NSView {
 
     private func drawCue(_ opacity: CGFloat, in context: CGContext) {
         let meterX = RecorderPanelGeometry.shoulder + 14.75
-        let safeX = (bounds.width - geometry.cutoutWidth) / 2 - 7
-        let x = reduceMotion ? meterX : max(meterX, min(safeX, bounds.midX - size.width / 2 + 7))
+        let safeX = (bounds.width - geometry.cutoutWidth) / 2 - (geometry.cutoutWidth > 0 ? 4 : 7)
+        let anchoredX = geometry.cutoutWidth > 0 ? safeX : bounds.midX
+        let x = reduceMotion ? anchoredX : max(meterX, min(safeX, bounds.midX - size.width / 2 + 7))
         let midY = geometry.earHeight / 2
         let y = reduceMotion ? midY : min(midY, max(5, size.height / 2))
         context.saveGState()
@@ -368,7 +378,7 @@ final class RecorderPanelView: NSView {
         case .silence:
             let font = NSFont.systemFont(ofSize: 12.5)
             let line = Self.textLine(item.label, font: font)
-            let mid = geometry.cutoutWidth > 0 ? geometry.earHeight + 11.5 : midY
+            let mid = geometry.cutoutWidth > 0 ? geometry.earHeight + 15 : midY
             Self.drawLine(line, at: (bounds.width - Self.lineWidth(line)) / 2, midY: mid, font: font)
         case .learned, .missed, .problem:
             if case .learned = item {
