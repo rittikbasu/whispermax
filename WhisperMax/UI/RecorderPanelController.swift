@@ -67,6 +67,7 @@ final class RecorderPanelController: NSObject {
             switch issue {
             case .modelLoading: action = nil
             case .modelUnavailable: action = "Retry"
+            case .trialDeliveryFailed: action = "Try again"
             case .unsent: action = controller.recorderRecoveryText == nil ? "History" : "Copy"
             default: action = "Settings"
             }
@@ -143,7 +144,8 @@ final class RecorderPanelController: NSObject {
                 controller.copyRecorderRecovery()
                 return
             }
-            controller.dismissRecorderNotice()
+            if issue == .trialDeliveryFailed { controller.prepareTrialRetry() }
+            else { controller.dismissRecorderNotice() }
             if issue == .modelUnavailable { controller.retryModelPreparation() }
             else { settings(issue) }
         default: break

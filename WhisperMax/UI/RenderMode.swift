@@ -1,6 +1,8 @@
 #if DEBUG
 import AppKit
+import Carbon.HIToolbox
 import CoreAudio
+import ServiceManagement
 import SwiftUI
 
 @MainActor
@@ -88,11 +90,18 @@ enum RenderMode {
                 try checkRecorder(in: directory)
                 return
             }
+            if CommandLine.arguments.contains("--whispermax-onboarding-only") {
+                try checkOnboarding(in: directory, defaults: defaults)
+                try checkLoginItem(in: directory)
+                return
+            }
             for scene in scenes {
                 try autoreleasepool {
                     try render(scene, now: now, in: directory, defaults: defaults)
                 }
             }
+            try checkOnboarding(in: directory, defaults: defaults)
+            try checkLoginItem(in: directory)
             checkMenu(in: directory)
             try checkColdRetention(in: directory, defaults: defaults)
             try checkMigrationOrdering(in: directory, defaults: defaults)
@@ -116,6 +125,7 @@ enum RenderMode {
         controller.sidebarSelection = scene.page
         controller.isSearchingHistory = scene.search != nil
         controller.phase = .ready
+        controller.modelSetup = .ready
         if scene.page == .settings {
             controller.inputDevices = [
                 AudioInputDevice(audioObjectID: 1, uid: "built-in", name: "MacBook Pro Microphone",
@@ -506,12 +516,573 @@ enum RenderMode {
         return view.subviews.flatMap { scrollViews(in: $0) }
     }
 
-    private static func runLoop(timeout: TimeInterval = 2, until done: () -> Bool) {
+    private static func runLoop(timeout: TimeInterval = 2, file: StaticString = #filePath, line: UInt = #line, until done: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
         while !done(), Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.001))
         }
-        precondition(done(), "Expected render did not arrive")
+        precondition(done(), "Expected render did not arrive", file: file, line: line)
+    }
+
+    private final class RejectTrialPaste: NSObject, NSTextViewDelegate {
+        func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
+            false
+        }
+    }
+
+    private final class ForeignTrialItem: NSObject, NSPasteboardItemDataProvider {
+        var reads = 0
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            reads += 1
+        }
+    }
+
+    private static func checkOnboarding(in output: URL, defaults: UserDefaults) throws {
+        let scratch = output.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let board = NSPasteboard(name: .init("whispermax.onboarding.\(UUID())"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        precondition(board.setString("Synthetic manual paste", forType: .string))
+        let service = TextInsertionService(pasteboard: board)
+        let controller = AppController(libraryDirectory: scratch, isRender: true, insertionService: service)
+        controller.loadOnboardingState()
+        controller.loadHistory(defaults: defaults)
+        let existing = TranscriptEntry(id: UUID(), text: "Earlier fixture text.", createdAt: .now - 60, duration: 1,
+                                       outcome: .pasted, insertionTargetName: nil, insertionTargetBundleIdentifier: nil,
+                                       modelName: "Fixture")
+        controller.saveDictation(existing)
+        var attempts = 0
+        var releaseModel = false
+        controller.prepareModelFixture = {
+            attempts += 1
+            while !releaseModel { try await Task.sleep(for: .milliseconds(5)) }
+            if attempts == 2 { throw RecorderIssue.modelUnavailable }
+            return attempts > 2
+        }
+        let monitor = GlobalHotkeyMonitor(controller: controller)
+        var registrations: [(UInt32, UInt32)] = []
+        monitor.registerFixture = { key, modifiers, _ in
+            registrations.append((key, modifiers))
+            return noErr
+        }
+        controller.hotkeyConfigurationDidChange = { [weak monitor] in monitor?.refreshModifierTapMonitoring() }
+        controller.shortcutScopeDidChange = { [weak monitor] in monitor?.resetTapSequence() }
+        var openTrial: ((Bool) -> Void)?
+        let presenter = RecorderPanelController(controller: controller) {
+            AppDelegate.routeRecorderAction($0, controller: controller, openWindow: openTrial)
+        }
+        controller.recorderDidDismiss = { [weak presenter] in presenter?.retract() }
+        let recorder = presenter.prepareOffscreen(.init(screen: CGRect(x: 0, y: 0, width: 1440, height: 900))) { board.changeCount }
+        defer { presenter.retract(); monitor.stop() }
+        var remainedReadyWhileTranscribing = false
+        controller.phaseDidChange = { [weak monitor, weak presenter, weak controller] phase in
+            monitor?.updateEscapeMonitor(for: phase)
+            presenter?.update(for: phase)
+            if phase == .transcribing, controller?.focusedOnboardingEditor != nil {
+                remainedReadyWhileTranscribing = controller?.onboardingReady == true
+            }
+        }
+        monitor.start()
+        monitor.start()
+        precondition(registrations.isEmpty)
+
+        func makeWindow(for controller: AppController) -> (OffscreenWindow, MainWindowChrome) {
+            let window = OffscreenWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 640, height: 355),
+                                         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            let chrome = MainWindowChrome(controller: controller)
+            let content = NSHostingView(rootView: MainWindow(chrome: chrome, renderLogin: true)
+                .environment(controller).defaultAppStorage(defaults))
+            content.sizingOptions = .minSize
+            window.contentView = content
+            window.drawAsKey = true
+            window.becomeKey()
+            content.layoutSubtreeIfNeeded()
+            return (window, chrome)
+        }
+        var (window, chrome) = makeWindow(for: controller)
+        func draw(_ name: String) throws {
+            let frame = window.contentView!.superview!
+            frame.layoutSubtreeIfNeeded()
+            let bitmap = recorderBitmap(frame)
+            try bitmap.representation(using: .png, properties: [:])!
+                .write(to: output.appendingPathComponent("onboarding-\(name).png"))
+        }
+        runLoop { attempts == 1 }
+        precondition(controller.modelSetup == .preparing && !controller.microphoneGranted && !controller.onboardingReady)
+        try draw("setup-microphone")
+        releaseModel = true
+        runLoop { controller.modelSetup == .missing }
+        controller.updatePermissions(microphone: .authorized, accessibility: false)
+        try draw("setup-missing")
+
+        releaseModel = false
+        controller.retryModelPreparation()
+        controller.retryModelPreparation()
+        runLoop { attempts == 2 }
+        try draw("setup-preparing")
+        controller.updatePermissions(microphone: .authorized, accessibility: true)
+        precondition(!controller.onboardingReady && controller.onboardingEditor == nil)
+        releaseModel = true
+        runLoop { controller.modelSetup == .failed }
+        try draw("setup-retry")
+        controller.retryModelPreparation()
+        runLoop {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return controller.focusedOnboardingEditor != nil && window.minSize == MainWindowChrome.minimumSize
+        }
+        precondition(attempts == 3 && window.toolbar == nil)
+        try draw("trial-ready")
+        controller.completeOnboarding()
+        precondition(!controller.hasCompletedOnboarding && controller.historyCount == 1)
+
+        let draft = controller.focusedOnboardingEditor!
+        draft.insertText("A synthetic draft.", replacementRange: draft.selectedRange())
+        window.drawAsKey = false
+        window.resignKey()
+        window.close()
+        window.contentView = nil
+        precondition(controller.focusedOnboardingEditor == nil)
+        (window, chrome) = makeWindow(for: controller)
+        runLoop { controller.focusedOnboardingEditor != nil }
+        precondition(attempts == 3 && !controller.onboardingTrialSucceeded)
+        var editor = controller.focusedOnboardingEditor!
+        precondition(editor.string == "A synthetic draft." && editor !== draft)
+        editor.selectAll(nil)
+        var trialOpens = 0
+        openTrial = { settings in
+            precondition(!settings)
+            trialOpens += 1
+            if window.contentView == nil { (window, chrome) = makeWindow(for: controller) }
+        }
+        func clickTrialRetry() {
+            precondition(recorder.state == .problem("Text didn’t reach the trial editor.", action: "Try again"))
+            recorder.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
+            precondition(recorder.button.accessibilityLabel() == "Try again")
+            recorder.button.performClick(nil)
+            runLoop { controller.phase == .ready && controller.focusedOnboardingEditor != nil }
+            precondition(recorder.state == .hidden)
+            editor = controller.focusedOnboardingEditor!
+        }
+        editor.insertText("Typed text.", replacementRange: editor.selectedRange())
+        precondition(editor.readSelection(from: board, type: .string))
+        precondition(!controller.onboardingTrialSucceeded && controller.historyCount == 1)
+        editor.selectAll(nil)
+        editor.insertText("", replacementRange: editor.selectedRange())
+        let foreign = ForeignTrialItem()
+        let opaque = NSPasteboardItem()
+        precondition(opaque.setDataProvider(foreign, forTypes: [.init("test.whispermax.unavailable")]))
+        let plain = NSPasteboardItem()
+        precondition(plain.setString("New foreign copy", forType: .string))
+        let foreignCount = board.clearContents()
+        precondition(board.writeObjects([plain, opaque]))
+        var privateNames = Set<NSPasteboard.Name>()
+        func writeTrial(_ scoped: NSPasteboard, _ text: String) -> Bool {
+            precondition(scoped.name != board.name && scoped.name != .general
+                         && privateNames.insert(scoped.name).inserted && (scoped.pasteboardItems ?? []).isEmpty)
+            return scoped.setString(text, forType: .string)
+        }
+        service.trialPasteWriteFixture = writeTrial
+
+        func key(_ type: NSEvent.EventType, code: UInt16, flags: NSEvent.ModifierFlags = [], at offset: Double = 0) -> NSEvent {
+            let text = code == UInt16(kVK_Escape) ? "\u{1b}" : "x"
+            return NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
+                                    timestamp: ProcessInfo.processInfo.systemUptime + offset,
+                                    windowNumber: window.windowNumber, context: nil, characters: text,
+                                    charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!
+        }
+        func tap(_ modifier: ShortcutModifier, code: Int) {
+            let press = key(.flagsChanged, code: UInt16(code), flags: modifier.eventFlag)
+            let release = key(.flagsChanged, code: UInt16(code), at: 0.001)
+            precondition(monitor.handleLocalEvent(press) === press)
+            precondition(monitor.handleLocalEvent(release) === release)
+        }
+        var transcriptions = 0
+        let speech = "This is the first thing I have said to my Mac."
+        controller.trialSpeechFixture = { transcriptions += 1; return speech }
+        tap(.option, code: kVK_Option)
+        precondition(controller.onboardingTaps == 1)
+        try draw("trial-first-tap")
+        runLoop { controller.onboardingTaps == 0 }
+        tap(.option, code: kVK_Option)
+        let typing = key(.keyDown, code: UInt16(kVK_ANSI_X))
+        precondition(monitor.handleLocalEvent(typing) === typing && controller.onboardingTaps == 0)
+        tap(.option, code: kVK_Option)
+        window.makeFirstResponder(nil)
+        tap(.option, code: kVK_Option)
+        tap(.option, code: kVK_Option)
+        precondition(controller.phase == .ready && controller.onboardingTaps == 0)
+        window.makeFirstResponder(editor)
+
+        window.makeFirstResponder(nil)
+        _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option), flags: .option))
+        window.makeFirstResponder(editor)
+        _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option)))
+        precondition(controller.onboardingTaps == 0)
+        tap(.option, code: kVK_Option)
+        precondition(controller.onboardingTaps == 1 && controller.phase == .ready)
+        runLoop { controller.onboardingTaps == 0 }
+        _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option), flags: .option))
+        window.makeFirstResponder(nil)
+        _ = monitor.handleLocalEvent(key(.flagsChanged, code: UInt16(kVK_Option)))
+        window.makeFirstResponder(editor)
+        tap(.option, code: kVK_Option)
+        tap(.option, code: kVK_Option)
+        runLoop { controller.phase == .recording }
+        precondition(monitor.handleLocalEvent(key(.keyDown, code: UInt16(kVK_Escape))) == nil)
+        runLoop { controller.phase == .ready }
+
+        controller.shortcutModifier = .command
+        tap(.option, code: kVK_Option)
+        precondition(controller.onboardingTaps == 0)
+        tap(.command, code: kVK_Command)
+        try draw("trial-custom-shortcut")
+        tap(.command, code: kVK_Command)
+        runLoop { controller.phase == .recording }
+        precondition(recorder.state == .listening && controller.onboardingTaps == 2 && controller.onboardingReady)
+        try draw("trial-both-taps")
+        precondition(monitor.handleLocalEvent(key(.keyDown, code: UInt16(kVK_Escape))) == nil)
+        runLoop { controller.phase == .ready }
+        precondition(!controller.onboardingTrialSucceeded && controller.onboardingTaps == 0 && transcriptions == 0)
+
+        tap(.command, code: kVK_Command)
+        tap(.command, code: kVK_Command)
+        runLoop { controller.phase == .recording }
+        window.makeFirstResponder(nil)
+        tap(.command, code: kVK_Command)
+        runLoop { controller.phase == .error(.trialDeliveryFailed) }
+        precondition(!controller.onboardingTrialSucceeded && editor.string.isEmpty && controller.historyCount == 2)
+        precondition(controller.historyEntry(at: 0)?.outcome == .notSent)
+        window.drawAsKey = false
+        window.resignKey()
+        window.close()
+        window.contentView = nil
+        clickTrialRetry()
+        precondition(trialOpens == 1 && transcriptions == 1)
+        let rejected = RejectTrialPaste()
+        editor.delegate = rejected
+        tap(.command, code: kVK_Command)
+        tap(.command, code: kVK_Command)
+        runLoop { controller.phase == .recording }
+        tap(.command, code: kVK_Command)
+        runLoop { controller.phase == .error(.trialDeliveryFailed) }
+        precondition(!controller.onboardingTrialSucceeded && editor.string.isEmpty && controller.historyCount == 3
+                     && controller.historyEntry(at: 0)?.outcome == .notLanded && controller.missedCopyChangeCount == nil)
+        editor.delegate = nil
+        clickTrialRetry()
+
+        service.trialPasteWriteFixture = { scoped, _ in
+            precondition(scoped.name != board.name && privateNames.insert(scoped.name).inserted)
+            return false
+        }
+        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.focusedOnboardingEditor }) }
+        runLoop { controller.phase == .error(.trialDeliveryFailed) }
+        precondition(controller.historyCount == 4 && editor.string.isEmpty && controller.historyEntry(at: 0)?.outcome == .notSent)
+        clickTrialRetry()
+
+        service.trialPasteWriteFixture = { scoped, text in
+            let wrote = writeTrial(scoped, text)
+            window.makeFirstResponder(nil)
+            return wrote
+        }
+        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.focusedOnboardingEditor }) }
+        runLoop { controller.phase == .error(.trialDeliveryFailed) }
+        precondition(controller.historyCount == 5 && editor.string.isEmpty && controller.historyEntry(at: 0)?.outcome == .notSent)
+        clickTrialRetry()
+        precondition(trialOpens == 4 && transcriptions == 2)
+        service.trialPasteWriteFixture = writeTrial
+
+        let files = FileManager.default
+        let database = scratch.appendingPathComponent("history.sqlite3")
+        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
+        tap(.command, code: kVK_Command)
+        let secondTap = ContinuousClock.now
+        tap(.command, code: kVK_Command)
+        runLoop { controller.phase == .recording }
+        let listening = ContinuousClock.now
+        tap(.command, code: kVK_Command)
+        runLoop { controller.onboardingTrialNeedsSave || controller.phase.dismissesRecorderNotice }
+        precondition(controller.onboardingTrialNeedsSave, "Trial: \(controller.phase), field: \(editor.string)")
+        let arrival = ContinuousClock.now
+        precondition(remainedReadyWhileTranscribing && transcriptions == 3
+                     && controller.onboardingText == speech && editor.string == speech)
+        precondition(!controller.onboardingTrialSucceeded && controller.historyCount == 5
+                     && controller.historyEntry(at: 0)?.text == speech && controller.historyEntry(at: 0)?.outcome == .notSent)
+        let countsBeforeRetry = controller.dailyTotals
+        controller.completeOnboarding()
+        precondition(!controller.hasCompletedOnboarding && !controller.onboardingReceiptFailed)
+        try draw("trial-save-retry")
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
+        controller.retryHistoryCleanup()
+        controller.retryHistoryCleanup()
+        let beforeDone = Library(directory: scratch).load()
+        precondition(controller.onboardingTrialSucceeded && beforeDone.count == 6 && beforeDone.first?.text == speech
+                     && beforeDone.first?.outcome == .pasted && controller.dailyTotals == countsBeforeRetry)
+        precondition(board.changeCount == foreignCount && foreign.reads == 0 && privateNames.count == 4
+                     && !editor.allowsUndo && window.undoManager?.canUndo != true)
+        try draw("trial-complete")
+
+        let receipt = scratch.appendingPathComponent("onboarding-complete")
+        try files.createDirectory(at: receipt, withIntermediateDirectories: true)
+        try Data().write(to: receipt.appendingPathComponent("fixture"))
+        controller.completeOnboarding()
+        precondition(!controller.hasCompletedOnboarding && controller.onboardingReceiptFailed && controller.onboardingTrialSucceeded)
+        try draw("trial-receipt-retry")
+        try files.removeItem(at: receipt)
+        var frameBeforeDone = window.frame
+        frameBeforeDone.size = MainWindowChrome.minimumSize
+        window.setFrame(frameBeforeDone, display: false)
+        precondition(window.frame == frameBeforeDone && window.minSize == MainWindowChrome.minimumSize
+                     && window.maxSize.width > 10_000 && window.maxSize.height > 10_000)
+        try draw("trial-560")
+        precondition(registrations.count == 7 && registrations.allSatisfy { $0.0 == kVK_Escape && $0.1 == 0 })
+        controller.completeOnboarding()
+        runLoop {
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
+            return window.toolbar?.items.first?.view?.window === window && window.minSize == MainWindowChrome.minimumSize
+                && transcript(in: window.contentView!)?.string == speech
+        }
+        precondition(window.frame == frameBeforeDone,
+                     "Done resized the window: \(frameBeforeDone) to \(window.frame)")
+        chrome.checkGeometry(window: window, settings: false, searching: false)
+        precondition(controller.sidebarSelection == .home && Library(directory: scratch).load() == beforeDone)
+        precondition(registrations.last?.0 == UInt32(kVK_ANSI_V) && registrations.last?.1 == UInt32(controlKey | cmdKey))
+        try draw("history-after-done")
+        controller.updatePermissions(microphone: .authorized, accessibility: false)
+        precondition(registrations.last?.0 == UInt32(kVK_Space)
+                     && registrations.last?.1 == UInt32(optionKey | controlKey | shiftKey))
+        let afterRevocation = registrations.count
+        monitor.refreshModifierTapMonitoring()
+        precondition(registrations.count == afterRevocation)
+        controller.updatePermissions(microphone: .authorized, accessibility: true)
+
+        let returning = AppController(libraryDirectory: scratch, isRender: true, insertionService: service)
+        returning.loadOnboardingState()
+        returning.loadHistory(defaults: defaults)
+        returning.prepareModelFixture = { false }
+        returning.updatePermissions(microphone: .needsSettings, accessibility: false)
+        returning.beginOnboardingSetup()
+        runLoop { returning.modelSetup == .missing }
+        precondition(returning.hasCompletedOnboarding && returning.historyCount == 6 && returning.onboardingEditor == nil)
+        returning.prepareModelFixture = { true }
+        returning.retryModelPreparation()
+        runLoop { returning.modelSetup == .ready }
+        try checkUntrustedRecording(returning, directory: scratch, defaults: defaults, board: board, service: service)
+        try checkTrialMigration(in: scratch, defaults: defaults, service: service, makeWindow: { makeWindow(for: $0).0 })
+
+        let neverDir = scratch.appendingPathComponent("never")
+        try FileManager.default.createDirectory(at: neverDir, withIntermediateDirectories: true)
+        defaults.set(HistoryRetention.never.rawValue, forKey: "HistoryRetention")
+        defer { defaults.removeObject(forKey: "HistoryRetention") }
+        let never = AppController(libraryDirectory: neverDir, isRender: true, insertionService: service)
+        never.loadHistory(defaults: defaults)
+        never.modelSetup = .ready
+        never.updatePermissions(microphone: .authorized, accessibility: true)
+        let (neverWindow, _) = makeWindow(for: never)
+        runLoop { never.focusedOnboardingEditor != nil }
+        let neverEditor = never.focusedOnboardingEditor!
+        neverEditor.delegate = rejected
+        let beforeNeverCopy = board.changeCount
+        Task { await never.runRecorderInsertionFixture(text: speech, trialTarget: { never.focusedOnboardingEditor }) }
+        runLoop { never.phase == .error(.trialDeliveryFailed) }
+        never.prepareTrialRetry()
+        precondition(never.recorderRecoveryText == speech && board.changeCount == beforeNeverCopy)
+        never.copyRecorderRecovery()
+        precondition(never.recorderRecoveryText == nil && board.changeCount != beforeNeverCopy
+                     && board.string(forType: .string) == speech)
+        neverEditor.delegate = nil
+        Task { await never.runRecorderInsertionFixture(text: speech, trialTarget: { never.focusedOnboardingEditor }) }
+        runLoop { never.onboardingTrialSucceeded }
+        let reopened = Library(directory: neverDir)
+        precondition(never.onboardingText == speech && never.historyCount == 0 && reopened.load().isEmpty
+                     && reopened.totals().values.first?.dictations == 2
+                     && !FileManager.default.fileExists(atPath: reopened.recordingsDirectory.path))
+        precondition(neverWindow.undoManager?.canUndo != true && neverWindow.undoManager?.canRedo != true)
+        never.completeOnboarding()
+        runLoop { neverWindow.toolbar != nil }
+        neverWindow.undoManager?.undo()
+        neverWindow.undoManager?.redo()
+        precondition(neverEditor.string.isEmpty && never.onboardingText.isEmpty && never.recorderRecoveryText == nil)
+        neverWindow.close()
+        neverWindow.contentView = nil
+        let (reopenedNeverWindow, _) = makeWindow(for: never)
+        runLoop { reopenedNeverWindow.toolbar != nil }
+        precondition(never.focusedOnboardingEditor == nil && never.historyCount == 0
+                     && reopenedNeverWindow.undoManager?.canUndo != true && reopenedNeverWindow.undoManager?.canRedo != true
+                     && neverEditor.string.isEmpty)
+        print(String(format: "Synthetic trial: second tap to listening %.2f ms; stop to local delivery with write blocked %.2f ms",
+                     (listening - secondTap) / .milliseconds(1), (arrival - listening) / .milliseconds(1)))
+        print("Onboarding: closed-window and focus retry buttons, rejected press, isolated board, write/selection rejection, focus race, exact History retry, receipt failure, 560×480 transition and Never undo/redo passed")
+    }
+
+    private static func checkTrialMigration(in scratch: URL, defaults: UserDefaults, service: TextInsertionService,
+                                            makeWindow: (AppController) -> NSWindow) throws {
+        let directory = scratch.appendingPathComponent("migration-trial")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let old = storageFixture("An unrelated saved row.", date: .now - 60)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([old]).write(to: directory.appendingPathComponent("history.json"))
+        let controller = AppController(libraryDirectory: directory, isRender: true, insertionService: service)
+        let release = StopSignal()
+        controller.beforeHistoryMigrationCommit = { await release.wait() }
+        controller.loadHistory(defaults: defaults, migrateInBackground: true)
+        controller.modelSetup = .ready
+        controller.updatePermissions(microphone: .authorized, accessibility: true)
+        let window = makeWindow(controller)
+        runLoop { controller.focusedOnboardingEditor != nil }
+        let editor = controller.focusedOnboardingEditor!
+        editor.insertText("Hello world", replacementRange: editor.selectedRange())
+        Task { await controller.runRecorderInsertionFixture(text: "The answer.", trialTarget: { controller.focusedOnboardingEditor }) }
+        runLoop { controller.onboardingTrialNeedsSave }
+        precondition(controller.historyPreparing && editor.string == "Hello world the answer.")
+        controller.completeOnboarding()
+        precondition(!controller.hasCompletedOnboarding && !controller.onboardingReceiptFailed)
+        release.fire()
+        runLoop { controller.onboardingTrialSucceeded }
+        let library = Library(directory: directory)
+        let rows = library.load()
+        precondition(rows.map(\.text) == ["The answer.", old.text] && rows[0].outcome == .pasted
+                     && library.totals().values.reduce(0) { $0 + $1.dictations } == 2)
+        controller.completeOnboarding()
+        precondition(controller.hasCompletedOnboarding && library.entry(id: rows[0].id) == rows[0])
+        withExtendedLifetime(window) {}
+        print("Trial migration: local delivery waited for queued History, then the exact entry and totals appeared once")
+    }
+
+    private static func checkUntrustedRecording(_ controller: AppController, directory: URL, defaults: UserDefaults,
+                                                board: NSPasteboard, service: TextInsertionService) throws {
+        let monitor = GlobalHotkeyMonitor(controller: controller)
+        var registered = false
+        monitor.registerFixture = { key, modifiers, _ in
+            if key == kVK_Space { registered = modifiers == UInt32(optionKey | controlKey | shiftKey) }
+            return noErr
+        }
+        let menuBar = MenuBar(controller: controller)
+        let menu = menuBar.menu
+        var openedHistory = false
+        let presenter = RecorderPanelController(controller: controller) {
+            AppDelegate.routeRecorderAction($0, controller: controller) { openedHistory = !$0 }
+        }
+        let view = presenter.prepareOffscreen(.init(screen: CGRect(x: 0, y: 0, width: 1440, height: 900))) { board.changeCount }
+        controller.phaseDidChange = { [weak monitor, weak presenter] in
+            monitor?.updateEscapeMonitor(for: $0)
+            presenter?.update(for: $0)
+        }
+        controller.recorderDidDismiss = { [weak presenter] in presenter?.retract() }
+        controller.updatePermissions(microphone: .authorized, accessibility: false)
+        monitor.start()
+        defer { monitor.stop(); presenter.retract(); defaults.removeObject(forKey: "HistoryRetention") }
+        precondition(registered && controller.hotkeyDisplay == "⌃⌥⇧ Space")
+        let signal = StopSignal()
+        var safeToRecord = false, finished = false
+        var posts = 0, captures = 0
+        let text = "Recording with Accessibility off."
+        controller.trialSpeechFixture = { captures += 1; return text }
+        Task {
+            await service.withOffscreenPaste(.emptyMiss, onPost: { posts += 1 }) {
+                safeToRecord = true
+                await signal.wait()
+            }
+            finished = true
+        }
+        runLoop { safeToRecord }
+        let chord = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.control, .option, .shift],
+                                     timestamp: 0, windowNumber: 0, context: nil, characters: " ",
+                                     charactersIgnoringModifiers: " ", isARepeat: false, keyCode: UInt16(kVK_Space))!
+        func select(_ title: String) {
+            menuBar.menuNeedsUpdate(menu)
+            let item = menu.item(withTitle: title)!
+            precondition(item.isEnabled && item.badge?.stringValue == "⌃⌥⇧ Space")
+            menu.performActionForItem(at: menu.index(of: item))
+        }
+        let issue = RecorderIssue.unsent("Accessibility is off. Text wasn’t sent.")
+        for retention in [HistoryRetention.forever, .never] {
+            if retention == .never { controller.setHistoryRetention(.never, defaults: defaults) }
+            let change = board.clearContents()
+            precondition(board.setString("A newer copy", forType: .string))
+            menuBar.menuNeedsUpdate(menu)
+            let paste = menu.item(withTitle: "Paste Last Transcript")!
+            precondition(!paste.isEnabled && paste.keyEquivalent.isEmpty && menu.item(withTitle: "Accessibility Is Off…") != nil)
+            if retention == .forever { precondition(monitor.handleLocalEvent(chord) == nil) }
+            else { select("Start Dictating") }
+            runLoop { controller.phase == .recording }
+            if retention == .forever { select("Stop Dictating") }
+            else { precondition(monitor.handleLocalEvent(chord) == nil) }
+            runLoop { controller.phase == .error(issue) }
+            precondition(controller.statusText == issue.statusMessage && board.changeCount == change
+                         && board.string(forType: .string) == "A newer copy" && posts == 0)
+            let library = Library(directory: directory)
+            let rows = library.load(retention: retention)
+            view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
+            if retention == .forever {
+                precondition(rows.first?.text == text && rows.first?.outcome == .notSent && rows.count == 7
+                             && controller.recorderRecoveryText == nil && view.state.action == "History")
+                view.button.performClick(nil)
+                precondition(openedHistory && board.changeCount == change)
+            } else {
+                precondition(rows.isEmpty && controller.recorderRecoveryText == text && view.state.action == "Copy")
+                view.button.performClick(nil)
+                precondition(board.string(forType: .string) == text && controller.recorderRecoveryText == nil)
+            }
+        }
+        signal.fire()
+        runLoop { finished }
+        precondition(captures == 2 && posts == 0)
+        print("Returner with Accessibility off: fallback chord and menu start/stop, unsent History and explicit Never Copy passed")
+    }
+
+    private static func checkLoginItem(in directory: URL) throws {
+        let scratch = directory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        for scenario in ["fresh", "existing-data", "existing-preference", "enabled", "approval", "unavailable", "failure"] {
+            let suite = UUID().uuidString
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let receipt = scratch.appendingPathComponent("onboarding-complete")
+            if scenario == "existing-data" { try Data().write(to: receipt) }
+            if scenario == "existing-preference" { defaults.set(false, forKey: "RestoreClipboard") }
+            var status: SMAppService.Status = switch scenario {
+            case "enabled": .enabled
+            case "approval": .requiresApproval
+            case "unavailable": .notFound
+            default: .notRegistered
+            }
+            var registers = 0, unregisters = 0, openedSettings = 0
+            let item = LoginItem(status: { status }, register: {
+                registers += 1
+                if scenario == "failure" { throw RecorderIssue.generic("Fixture registration failure") }
+                status = .requiresApproval
+            }, unregister: {
+                unregisters += 1
+                status = .notRegistered
+            }, openSettings: { openedSettings += 1 })
+            item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
+            item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
+            let expected = scenario == "fresh" || scenario == "failure" ? 1 : 0
+            precondition(registers == expected)
+            if scenario == "fresh" {
+                precondition(status == .requiresApproval)
+                try item.setEnabled(true, defaults: defaults)
+                precondition(registers == 1)
+                try item.setEnabled(false, defaults: defaults)
+                precondition(status == .notRegistered && unregisters == 1)
+                item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
+                try item.setEnabled(true, defaults: defaults)
+                status = .enabled
+                precondition(item.approvalAction(for: status) == nil)
+                status = .requiresApproval // An opt-out outside the app.
+                item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
+                item.approvalAction(for: item.status())?()
+                precondition(status == .requiresApproval && registers == 2 && unregisters == 1 && openedSettings == 1)
+            }
+            if scenario == "existing-data" { try FileManager.default.removeItem(at: receipt) }
+        }
+        print("Open at login: default once, existing installs, approval/unavailable status, failed registration, and manual/system opt-outs passed with fake service")
     }
 
     private static func checkMenu(in directory: URL) {
@@ -948,6 +1519,8 @@ enum RenderMode {
                     let stored = Library(directory: container)
                     precondition(stored.load() == (retention == .never ? [] : [entry]))
                     precondition(stored.totals().values.first?.dictations == 1)
+                    history.hasCompletedOnboarding = true
+                    history.accessibilityGranted = true
                     precondition(history.canPasteLastTranscript == (retention != .never))
                 }
                 print("Insertion routing: persistent anonymous copy without the paste callback, unknown focus reached the paste path, retention and Paste Last eligibility passed")
@@ -956,12 +1529,12 @@ enum RenderMode {
                 controller.phase = .loadingModel
                 await controller.startRecording()
                 precondition(view.state == .problem("The speech model is still loading.", action: nil))
-                controller.modelPreparationError = "Fixture failure"
+                controller.modelSetup = .failed
                 await controller.startRecording()
                 view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
                 precondition(view.state == .problem("Couldn’t prepare the model.", action: "Retry"))
                 view.button.performClick(nil)
-                precondition(controller.phase == .loadingModel && controller.modelPreparationError == nil && view.state == .hidden)
+                precondition(controller.phase == .loadingModel && controller.modelSetup == .preparing && view.state == .hidden)
                 print("Recorder model recovery: loading has no dead-end action, Retry enters local preparation")
 
                 let problems: [RecordingPhase] = [.inserted(.copied), .inserted(.pasted), .inserted(.notLanded), .error(.noSpeechDetected)]
@@ -1032,6 +1605,7 @@ enum RenderMode {
                 precondition(board.setString(earlier, forType: .string))
                 let service = TextInsertionService(pasteboard: board)
                 let controller = AppController(libraryDirectory: container, isRender: true, insertionService: service)
+                controller.accessibilityGranted = true
                 defaults.set(retention.rawValue, forKey: "HistoryRetention")
                 controller.loadHistory(defaults: defaults)
                 var opened: RecorderIssue?
@@ -1138,7 +1712,7 @@ enum RenderMode {
         print("Dictation and reopened library: clipboard/focus/target races, write and restore failures, cancellation, empty/changed/ambiguous/protected fields, Never, and explicit Copy passed")
     }
 
-    private static func recorderBitmap(_ view: RecorderPanelView) -> NSBitmapImageRep {
+    private static func recorderBitmap(_ view: NSView) -> NSBitmapImageRep {
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2),
                                       pixelsHigh: Int(view.bounds.height * 2), bitsPerSample: 8,
                                       samplesPerPixel: 4, hasAlpha: true, isPlanar: false,

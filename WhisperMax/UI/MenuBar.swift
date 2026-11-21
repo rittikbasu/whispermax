@@ -49,10 +49,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
         record.isEnabled = controller.hasCompletedOnboarding && controller.microphoneGranted
             && controller.phase != .loadingModel && controller.phase != .cancellingStart && controller.phase != .transcribing
         let key = controller.hotkeyDisplay
-        record.badge = key == "Menu Bar" ? nil
+        record.badge = !record.isEnabled || key == "Menu Bar" ? nil
             : NSMenuItemBadge(string: !controller.usesOptionTapShortcut || active ? key : "\(key) \(key)")
 
-        let paste = add("Paste Last Transcript", #selector(pasteLast), key: "v", modifiers: [.control, .command])
+        let paste = add("Paste Last Transcript", #selector(pasteLast),
+                        key: controller.accessibilityGranted && controller.hasCompletedOnboarding ? "v" : "",
+                        modifiers: [.control, .command])
         paste.isEnabled = controller.canPasteLastTranscript
         if controller.canUndoLearnedCorrection { add("Undo Learned Correction", #selector(undoLearned)) }
         if controller.recorderRecoveryText != nil { add("Copy Dictation", #selector(copyRecovery)) }

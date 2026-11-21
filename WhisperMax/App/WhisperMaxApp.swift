@@ -32,6 +32,7 @@ struct WhisperMaxApp: App {
                 }
         }
         .defaultSize(width: MainWindowChrome.initialSize.width, height: MainWindowChrome.initialSize.height)
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
@@ -40,6 +41,7 @@ struct WhisperMaxApp: App {
                     NSApp.activate()
                 }
                 .keyboardShortcut(",", modifiers: .command)
+                .disabled(!appDelegate.controller.hasCompletedOnboarding)
             }
             CommandMenu("View") {
                 Button("Search") {
@@ -55,11 +57,13 @@ struct WhisperMaxApp: App {
                     openWindow(id: "main")
                 }
                 .keyboardShortcut("1", modifiers: .command)
+                .disabled(!appDelegate.controller.hasCompletedOnboarding)
                 Button("Dictionary") {
                     appDelegate.controller.sidebarSelection = .dictionary
                     openWindow(id: "main")
                 }
                 .keyboardShortcut("2", modifiers: .command)
+                .disabled(!appDelegate.controller.hasCompletedOnboarding)
             }
         }
 

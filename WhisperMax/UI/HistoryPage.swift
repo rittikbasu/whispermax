@@ -195,9 +195,9 @@ struct HistoryPage: View {
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Your year starts here. Tap \(controller.shortcutModifier.title) twice in any app and start talking.")
                     } else if controller.hotkeyDisplay == "Menu Bar" {
-                        Text("Your year starts here. Choose Start Dictating in the menu bar.")
+                        Text("Choose Start Dictating in the menu bar. Allow Accessibility to paste into apps.")
                     } else {
-                        Text("Your year starts here. Press \(controller.hotkeyDisplay) in any app and start talking.")
+                        Text("Press \(controller.hotkeyDisplay) to dictate. Allow Accessibility to paste into apps.")
                     }
                     Spacer(minLength: 0)
                     if summary.busiestDay != nil {

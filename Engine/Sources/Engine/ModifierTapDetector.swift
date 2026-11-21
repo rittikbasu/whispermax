@@ -29,6 +29,8 @@ public struct ModifierTapDetector {
     private var pressedAt: TimeInterval?
     private var lastTapAt: TimeInterval?
 
+    public var pendingTapDeadline: TimeInterval? { lastTapAt.map { $0 + 0.35 } }
+
     public init(modifier: ShortcutModifier) {
         self.modifier = modifier
     }
@@ -54,7 +56,7 @@ public struct ModifierTapDetector {
             lastTapAt = nil
             return .stop
         }
-        if let lastTapAt, timestamp - lastTapAt <= 0.35 {
+        if let pendingTapDeadline, timestamp <= pendingTapDeadline {
             self.lastTapAt = nil
             return .start
         }

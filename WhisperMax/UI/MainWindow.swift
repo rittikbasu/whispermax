@@ -19,30 +19,28 @@ struct MainWindow: View {
         Group {
             if controller.hasCompletedOnboarding {
                 pages
-                    .windowFullScreenBehavior(.disabled)
             } else {
                 OnboardingView()
             }
         }
-        .frame(minWidth: controller.hasCompletedOnboarding ? MainWindowChrome.minimumSize.width : nil,
-               maxWidth: .infinity,
-               minHeight: controller.hasCompletedOnboarding ? MainWindowChrome.minimumSize.height - titlebarHeight : nil,
+        .windowFullScreenBehavior(.disabled)
+        .frame(minWidth: MainWindowChrome.minimumSize.width, maxWidth: .infinity,
+               minHeight: MainWindowChrome.minimumSize.height - titlebarHeight,
                maxHeight: .infinity)
-        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { titlebarHeight = $0 }
         .background(WindowStyle.background.ignoresSafeArea())
         .foregroundStyle(WindowStyle.primary)
         .tint(WindowStyle.filled)
         .background {
             ConnectWindow(controller: controller, chrome: chrome, onboarded: controller.hasCompletedOnboarding,
                           selection: controller.sidebarSelection, searching: controller.isSearchingHistory,
-                          query: $query)
+                          query: $query, titlebarHeight: $titlebarHeight)
         }
         .overlay(alignment: .bottomTrailing) {
             VStack(alignment: .trailing, spacing: 6) {
                 if let message = controller.historyStorageMessage {
                     Text(message).padding(10).background(WindowStyle.raised, in: WindowStyle.row)
                 }
-                if let message = controller.historyRetryMessage {
+                if let message = controller.historyRetryMessage, !controller.onboardingTrialNeedsSave {
                     HStack {
                         Text(message)
                         Button("Retry", action: controller.retryHistoryCleanup)
@@ -180,7 +178,6 @@ final class MainWindowChrome: NSObject, NSToolbarDelegate, NSTextFieldDelegate {
     private var searchKeyMonitor: Any?
     private var restoreScroll: (() -> Void)?
     private weak var window: NSWindow?
-    private var initialFrame: NSRect?
     private var configuredOnboarding: Bool?
     private var displayedSelection: SidebarSelection?
     private let bar = NSView()
@@ -227,7 +224,7 @@ final class MainWindowChrome: NSObject, NSToolbarDelegate, NSTextFieldDelegate {
         barWidth.isActive = true
     }
 
-    func attach(to window: NSWindow, onboarded: Bool) {
+    func attach(to window: NSWindow, onboarded: Bool, updateTitlebarHeight: @escaping (CGFloat) -> Void) {
         if self.window !== window {
             self.window = window
             configuredOnboarding = nil
@@ -245,28 +242,35 @@ final class MainWindowChrome: NSObject, NSToolbarDelegate, NSTextFieldDelegate {
         window.titlebarSeparatorStyle = .none
         window.toolbarStyle = .unified
         window.tabbingMode = .disallowed
+        window.collectionBehavior.subtract([.fullScreenPrimary, .fullScreenAuxiliary])
+        window.collectionBehavior.insert(.fullScreenNone)
+        window.styleMask.insert(.fullSizeContentView)
         if onboarded {
-            window.styleMask.insert(.fullSizeContentView)
-            window.collectionBehavior.subtract([.fullScreenPrimary, .fullScreenAuxiliary])
-            window.collectionBehavior.insert(.fullScreenNone)
             updateButtons()
             alignToolbar()
             window.toolbar = toolbar
-            if let initialFrame {
-                window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-                window.styleMask.formUnion([.resizable, .miniaturizable])
-                window.delegate = nil
-                window.setFrame(initialFrame, display: false)
-                self.initialFrame = nil
-            }
             controller.focusSearchField = { [weak self] in
                 guard let self else { return }
                 if self.searching { self.window?.makeFirstResponder(self.searchField) }
                 else { self.updateSearch() }
             }
         } else {
-            if initialFrame == nil { initialFrame = window.frame }
             window.toolbar = nil
+        }
+
+        // The host finishes attaching its content size after viewDidMoveToWindow.
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, self.window === window, configuredOnboarding == onboarded else { return }
+            let minimum = Self.minimumSize
+            var frame = window.frame
+            updateTitlebarHeight(frame.height - window.contentLayoutRect.height)
+            let width = max(frame.width, minimum.width)
+            let height = max(frame.height, minimum.height)
+            if width != frame.width || height != frame.height {
+                frame.origin.y -= height - frame.height
+                frame.size = NSSize(width: width, height: height)
+                window.setFrame(frame, display: false)
+            }
         }
     }
 
@@ -476,6 +480,7 @@ private struct ConnectWindow: NSViewRepresentable {
     let selection: SidebarSelection
     let searching: Bool
     @Binding var query: String
+    @Binding var titlebarHeight: CGFloat
 
     func makeCoordinator() -> MainWindowChrome { chrome ?? MainWindowChrome(controller: controller) }
 
@@ -484,7 +489,9 @@ private struct ConnectWindow: NSViewRepresentable {
     func updateNSView(_ view: Connection, context: Context) {
         let chrome = context.coordinator
         let configure: (NSWindow) -> Void = { window in
-            chrome.attach(to: window, onboarded: onboarded)
+            chrome.attach(to: window, onboarded: onboarded) { height in
+                if titlebarHeight != height { titlebarHeight = height }
+            }
             chrome.connectQuery($query)
         }
         view.connect = configure

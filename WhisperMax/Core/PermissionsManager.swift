@@ -12,17 +12,10 @@ enum MicrophonePermissionState: Equatable {
 
 @MainActor
 final class PermissionsManager {
-    var isAccessibilityGranted: Bool {
-        let options = ["AXTrustedCheckOptionPrompt": false] as CFDictionary
-        return AXIsProcessTrusted() || AXIsProcessTrustedWithOptions(options)
-    }
-
-    var microphoneAuthorizationStatus: AVAuthorizationStatus {
-        AVCaptureDevice.authorizationStatus(for: .audio)
-    }
+    var isAccessibilityGranted: Bool { AXIsProcessTrusted() }
 
     var microphonePermissionState: MicrophonePermissionState {
-        switch microphoneAuthorizationStatus {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .notDetermined:
             return .notDetermined
         case .authorized:
@@ -32,10 +25,6 @@ final class PermissionsManager {
         @unknown default:
             return .unavailable
         }
-    }
-
-    var isMicrophoneGranted: Bool {
-        microphonePermissionState == .authorized
     }
 
     func promptForAccessibility() {

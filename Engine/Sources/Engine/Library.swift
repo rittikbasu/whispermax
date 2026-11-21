@@ -181,6 +181,10 @@ public final class Library {
         try? reader?.entries("WHERE seq=? AND created>=?", [number, cutoff]).first
     }
 
+    public func entry(id: UUID) -> TranscriptEntry? {
+        try? reader?.entries("WHERE id=? AND created>=?", [id.uuidString, cutoff]).first
+    }
+
     public struct SearchHit: Equatable, Sendable {
         public let number: Int
         public let date: Date

@@ -147,6 +147,7 @@ final class TextInsertionService {
 #if DEBUG
     private var offscreenInsert: ((String) async throws -> Result)?
     private var offscreenStore: (([NSPasteboardItem]) -> Bool)?
+    var trialPasteWriteFixture: ((NSPasteboard, String) -> Bool)?
 #endif
     private static let nonTextRoles: Set<String> = [
         "AXList", "AXOutline", "AXTable", "AXBrowser", "AXButton", "AXImage", "AXRow", "AXCell",
@@ -174,6 +175,7 @@ final class TextInsertionService {
         timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)? = nil,
         validateTarget: (() -> (NSRunningApplication, AXUIElement)?)? = nil, mayWriteClipboard: (() -> Bool)? = nil,
         clipboardReceipt: ((Int, Int?) -> Bool)? = nil,
+        localEditor: (() -> NSTextView?)? = nil,
         onCorrection: ((Correction) -> Void)? = nil
     ) async throws -> Result {
         while inserting {
@@ -182,6 +184,9 @@ final class TextInsertionService {
         try Task.checkCancellation()
         inserting = true
         defer { inserting = false }
+        if let localEditor {
+            return try await pasteInTrial(text, dictionary: dictionary, focusedEditor: localEditor)
+        }
 #if DEBUG
         if let offscreenInsert { return try await offscreenInsert(text) }
 #endif
@@ -214,6 +219,44 @@ final class TextInsertionService {
             appendLog(line)
         }
         return result
+    }
+
+    private func pasteInTrial(_ text: String, dictionary: [WordDictionaryEntry],
+                              focusedEditor: () -> NSTextView?) async throws -> Result {
+        let start = ContinuousClock.now
+        guard let editor = focusedEditor() else { throw RecorderIssue.trialDeliveryFailed }
+        try await Task.sleep(for: .milliseconds(10))
+        guard focusedEditor() === editor else { throw RecorderIssue.trialDeliveryFailed }
+        let original = editor.string
+        let existing = original as NSString
+        let selected = editor.selectedRange()
+        guard selected.location <= existing.length, selected.length <= existing.length - selected.location
+        else { throw RecorderIssue.trialDeliveryFailed }
+        let left = existing.substring(with: NSRange(location: max(0, selected.location - 200),
+                                                     length: min(200, selected.location)))
+        let right = existing.substring(with: NSRange(location: NSMaxRange(selected),
+                                                      length: min(200, existing.length - NSMaxRange(selected))))
+        let pasteText = adjustForInsertion(text, before: left, after: right, dictionary: dictionary)
+        let expected = existing.replacingCharacters(in: selected, with: pasteText)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let wrote: Bool
+#if DEBUG
+        if let trialPasteWriteFixture { wrote = trialPasteWriteFixture(board, pasteText) }
+        else { wrote = board.setString(pasteText, forType: .string) }
+#else
+        wrote = board.setString(pasteText, forType: .string)
+#endif
+        guard wrote, focusedEditor() === editor, editor.string == original, editor.selectedRange() == selected
+        else { throw RecorderIssue.trialDeliveryFailed }
+        try Task.checkCancellation()
+        let accepted = editor.readSelection(from: board, type: .string)
+        let changed = editor.string != original || editor.selectedRange() != selected
+        let landed = accepted && changed && focusedEditor() === editor && editor.string == expected
+        let app = NSRunningApplication.current
+        return Result(landing: landed ? .landed : .notLanded, bundleID: app.bundleIdentifier,
+                      appName: app.localizedName, appIcon: app.icon, role: nil,
+                      insertMs: Int(start.duration(to: .now) / .milliseconds(1)), copiedOriginalAt: nil, postedAt: nil)
     }
 
     private func routeInsertion(
@@ -292,7 +335,8 @@ final class TextInsertionService {
             }
             throw error
         }
-        let landing = if let before { await checkLanding(before: before, read: readFingerprint) } else { Landing.unknown }
+        let landing = if let before { await checkLanding(before: before, read: readFingerprint) }
+        else { Landing.unknown }
         var copiedOriginalAt: Int?
         if landing == .notLanded {
             if (validateTarget == nil || validateTarget?() != nil), !Task.isCancelled,

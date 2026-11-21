@@ -6,7 +6,8 @@ struct SettingsPage: View {
     @Environment(AppController.self) private var controller
     @AppStorage("LearnFromCorrections") private var learnFromCorrections = true
     @AppStorage("RestoreClipboard") private var restoreClipboard = true
-    @State private var openAtLogin = false
+    @State private var loginStatus: SMAppService.Status = .notRegistered
+    @State private var loginChangeFailed = false
     @State private var confirmClear = false
     @State private var shortcutMonitor: Any?
     @State private var candidate: UInt16?
@@ -61,21 +62,31 @@ struct SettingsPage: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 heading("On this Mac").padding(.top, 28)
-                row("Open at login") {
-                    settingsToggle("Open at login", Binding(get: { renderLogin ?? openAtLogin }, set: { changeLogin($0) }))
-                }
-                row("Fluid Speech Pro", "The speech model. Runs entirely on this Mac.") {
-                    if controller.isDownloading {
-                        ProgressView(value: controller.downloadProgress)
-                            .frame(width: 84)
-                            .accessibilityLabel("Speech model download")
-                    } else if controller.modelPreparationError != nil {
-                        Button("Retry preparation", action: controller.retryModelPreparation).controlSize(.small)
-                    } else if controller.phase == .loadingModel || controller.phase == .error(.modelLoading) {
-                        Text("Preparing")
+                row("Open at login", loginDetail) {
+                    if renderLogin == nil, let approve = LoginItem.main.approvalAction(for: loginStatus) {
+                        Button("Open System Settings", action: approve)
+                            .controlSize(.small)
                     } else {
-                        Text("Ready")
+                        settingsToggle("Open at login", Binding(get: {
+                            renderLogin ?? (loginStatus == .enabled)
+                        }, set: { changeLogin($0) }))
+                        .disabled(loginStatus == .notFound)
                     }
+                }
+                row("Fluid Speech Pro", modelDetail) {
+                    switch controller.modelSetup {
+                    case .ready: Text("Ready")
+                    case .idle, .preparing: Text("Preparing")
+                    case .missing, .failed:
+                        Button("Try again", action: controller.retryModelPreparation).controlSize(.small)
+                    }
+                }
+                if controller.modelSetup == .missing {
+                    Button("Show Models Folder") { NSWorkspace.shared.open(ModelLocator.modelsDirectory) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(WindowStyle.tertiary)
+                        .font(.system(size: smallSize))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 row("whispermax \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")",
                     update.map { "Version \($0.version) is downloaded." }) {
@@ -112,8 +123,8 @@ struct SettingsPage: View {
 
     private var shortcutDetail: String {
         if controller.usesOptionTapShortcut { return "Tap twice to start, once to stop." }
-        if controller.hotkeyDisplay == "Menu Bar" { return "Choose Start Dictating in the menu bar." }
-        return "Press once to start or stop. Allow Accessibility to use a tap shortcut."
+        if controller.hotkeyDisplay == "Menu Bar" { return "Start from the menu bar. Allow Accessibility to paste into apps." }
+        return "Press once to start or stop. Allow Accessibility to paste into apps."
     }
 
     private var microphoneDetail: String? {
@@ -180,18 +191,32 @@ struct SettingsPage: View {
             .labelsHidden()
     }
 
+    private var loginDetail: String? {
+        if loginStatus == .requiresApproval { return "Off. Enable in System Settings to open at login." }
+        if loginStatus == .notFound { return "Unavailable on this Mac." }
+        if loginChangeFailed { return "Couldn’t change whether whispermax opens at login." }
+        return nil
+    }
+
+    private var modelDetail: String {
+        switch controller.modelSetup {
+        case .missing: "Add Fluid Speech Pro to the Models folder."
+        case .failed: "Couldn’t prepare the local model."
+        default: "The speech model. Runs entirely on this Mac."
+        }
+    }
+
     private func refreshLogin() {
-        if renderLogin == nil { openAtLogin = SMAppService.mainApp.status == .enabled }
+        if renderLogin == nil { loginStatus = LoginItem.main.status() }
     }
 
     private func changeLogin(_ enabled: Bool) {
         guard renderLogin == nil else { return }
-        let service = SMAppService.mainApp
-        if enabled {
-            if service.status != .requiresApproval { try? service.register() }
-            if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-        } else {
-            try? service.unregister()
+        do {
+            try LoginItem.main.setEnabled(enabled, defaults: .standard)
+            loginChangeFailed = false
+        } catch {
+            loginChangeFailed = true
         }
         refreshLogin()
     }
@@ -235,15 +260,8 @@ struct ShortcutKeycaps: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(0..<2) { _ in
-                Text(modifier.symbol)
-                    .font(WindowStyle.small.weight(.medium))
-                    .foregroundStyle(WindowStyle.primary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(WindowStyle.future, lineWidth: 0.5) }
-            }
+            Keycap(modifier.symbol, size: 12)
+            Keycap(modifier.symbol, size: 12)
         }
         .fixedSize()
         .accessibilityHidden(true)

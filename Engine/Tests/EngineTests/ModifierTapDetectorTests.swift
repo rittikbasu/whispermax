@@ -39,3 +39,15 @@ func interruptionsBreakATapAndItsDoubleTapSequence(_ interruption: String) {
     #expect(detector.modifiersChanged(to: [.option], key: .option, at: release + 0.02, recording: false) == nil)
     #expect(detector.modifiersChanged(to: [], key: .option, at: release + 0.05, recording: false) == nil)
 }
+
+@Test func lateSecondTapStartsANewWindowForTheIndicator() {
+    var detector = ModifierTapDetector(modifier: .option)
+    _ = detector.modifiersChanged(to: [.option], key: .option, at: 10, recording: false)
+    _ = detector.modifiersChanged(to: [], key: .option, at: 10.1, recording: false)
+    #expect(detector.pendingTapDeadline == 10.1 + 0.35)
+    _ = detector.modifiersChanged(to: [.option], key: .option, at: 10.4, recording: false)
+    #expect(detector.modifiersChanged(to: [], key: .option, at: 10.5, recording: false) == nil)
+    #expect(detector.pendingTapDeadline == 10.5 + 0.35)
+    detector.otherInputOccurred()
+    #expect(detector.pendingTapDeadline == nil)
+}

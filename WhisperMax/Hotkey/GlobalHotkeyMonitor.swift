@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Carbon.HIToolbox
 
 @MainActor
@@ -11,9 +10,23 @@ final class GlobalHotkeyMonitor {
     private var hotKeyHandler: EventHandlerRef?
     private var localMonitor: Any?
     private var escapeMonitor: Any?
-    private var modifierTapMonitors: [Any] = []
+    private var modifierTapMonitor: Any?
+    private var started = false
+    private var tapExpiry: Task<Void, Never>?
     private var modifierTapDetector = ModifierTapDetector(modifier: .option)
-    private var accessibilityObserver: NSObjectProtocol?
+#if DEBUG
+    var registerFixture: ((UInt32, UInt32, UInt32) -> OSStatus)?
+#endif
+
+    private var usesFixture: Bool {
+#if DEBUG
+        registerFixture != nil
+#else
+        false
+#endif
+    }
+
+    private var hasHotKeyHandler: Bool { hotKeyHandler != nil || usesFixture }
 
     private let hotKeySignature: OSType = 0x574D4158
     private let toggleHotKeyIdentifier: UInt32 = 1
@@ -25,23 +38,17 @@ final class GlobalHotkeyMonitor {
     }
 
     func start() {
-        stop()
-        installLocalMonitor()
-        observeAccessibilityChanges()
+        guard !started else { return }
+        started = true
+        if !usesFixture { installLocalMonitor() }
 
-        let handlerStatus = installHotKeyHandler()
+        let handlerStatus = usesFixture ? noErr : installHotKeyHandler()
         guard handlerStatus == noErr else {
             controller?.setGlobalHotkeyRegistrationFailure(status: Int32(handlerStatus))
             refreshModifierTapMonitoring()
             return
         }
 
-        _ = registerHotKey(
-            keyCode: UInt32(kVK_ANSI_V),
-            modifiers: UInt32(controlKey | cmdKey),
-            identifier: pasteLastHotKeyIdentifier,
-            ref: &pasteLastHotKeyRef
-        )
         if let phase = controller?.phase {
             updateEscapeMonitor(for: phase)
         }
@@ -62,8 +69,9 @@ final class GlobalHotkeyMonitor {
     }
 
     func stop() {
-        for ref in [hotKeyRef, pasteLastHotKeyRef, cancelHotKeyRef] {
-            if let ref { UnregisterEventHotKey(ref) }
+        started = false
+        for ref in [hotKeyRef, pasteLastHotKeyRef, cancelHotKeyRef].compactMap({ $0 }) {
+            unregister(ref)
         }
         hotKeyRef = nil
         pasteLastHotKeyRef = nil
@@ -80,24 +88,21 @@ final class GlobalHotkeyMonitor {
         }
 
         updateEscapeMonitor(for: .ready)
-        removeModifierTapMonitors()
-
-        if let accessibilityObserver {
-            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
-            self.accessibilityObserver = nil
-        }
+        if let modifierTapMonitor { NSEvent.removeMonitor(modifierTapMonitor) }
+        modifierTapMonitor = nil
+        resetTapSequence()
     }
 
     func updateEscapeMonitor(for phase: RecordingPhase) {
-        let enabled = localMonitor != nil && controller?.hasCompletedOnboarding == true
-        if enabled, phase.canCancelDictation, cancelHotKeyRef == nil, hotKeyHandler != nil {
+        let enabled = started && controller?.canUseRecordingShortcut == true
+        if enabled, phase.canCancelDictation, cancelHotKeyRef == nil, hasHotKeyHandler {
             _ = registerHotKey(keyCode: UInt32(kVK_Escape), modifiers: 0,
                                identifier: cancelHotKeyIdentifier, ref: &cancelHotKeyRef)
         } else if (!enabled || !phase.canCancelDictation), let cancelHotKeyRef {
-            UnregisterEventHotKey(cancelHotKeyRef)
+            unregister(cancelHotKeyRef)
             self.cancelHotKeyRef = nil
         }
-        let observesNotice = enabled && phase.dismissesRecorderNotice
+        let observesNotice = enabled && phase.dismissesRecorderNotice && !usesFixture
         if observesNotice, escapeMonitor == nil {
             escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 MainActor.assumeIsolated { _ = self?.handleEscape(event, passive: true) }
@@ -109,7 +114,7 @@ final class GlobalHotkeyMonitor {
     }
 
     func handleEscape(_ event: NSEvent, passive: Bool = false) -> Bool {
-        guard let controller, controller.hasCompletedOnboarding, event.keyCode == UInt16(kVK_Escape), !event.isARepeat,
+        guard let controller, controller.canUseRecordingShortcut, event.keyCode == UInt16(kVK_Escape), !event.isARepeat,
               event.modifierFlags.intersection([.command, .control, .option, .shift, .function]).isEmpty else { return false }
         if controller.phase.dismissesRecorderNotice { controller.dismissRecorderNotice() }
         else if !passive, controller.phase.canCancelDictation { controller.cancelRecording(); return true }
@@ -117,17 +122,28 @@ final class GlobalHotkeyMonitor {
     }
 
     func refreshModifierTapMonitoring() {
-        guard localMonitor != nil, controller?.hasCompletedOnboarding == true else { return }
-        let trusted = AXIsProcessTrusted()
-        if trusted, modifierTapMonitors.isEmpty {
-            installModifierTapMonitors()
-        } else if !trusted, !modifierTapMonitors.isEmpty {
-            removeModifierTapMonitors()
+        guard started, let controller else { return }
+        let trusted = controller.accessibilityGranted
+        if trusted, controller.hasCompletedOnboarding, pasteLastHotKeyRef == nil, hasHotKeyHandler {
+            _ = registerHotKey(keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(controlKey | cmdKey),
+                               identifier: pasteLastHotKeyIdentifier, ref: &pasteLastHotKeyRef)
+        } else if !trusted, let pasteLastHotKeyRef {
+            unregister(pasteLastHotKeyRef)
+            self.pasteLastHotKeyRef = nil
+        }
+        if trusted, modifierTapMonitor == nil, !usesFixture {
+            modifierTapMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.inputEvents) { [weak self] event in
+                self?.observeInput(event)
+            }
+        } else if !trusted {
+            if let modifierTapMonitor { NSEvent.removeMonitor(modifierTapMonitor) }
+            modifierTapMonitor = nil
+            resetTapSequence()
         }
         if trusted, let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
+            unregister(hotKeyRef)
             self.hotKeyRef = nil
-        } else if !trusted, hotKeyRef == nil, hotKeyHandler != nil {
+        } else if !trusted, controller.hasCompletedOnboarding, hotKeyRef == nil, hasHotKeyHandler {
             registerFallbackHotKey()
         }
     }
@@ -164,7 +180,14 @@ final class GlobalHotkeyMonitor {
         identifier: UInt32,
         ref: inout EventHotKeyRef?
     ) -> OSStatus {
-        RegisterEventHotKey(
+#if DEBUG
+        if let registerFixture {
+            let status = registerFixture(keyCode, modifiers, identifier)
+            if status == noErr { ref = OpaquePointer(bitPattern: Int(identifier)) }
+            return status
+        }
+#endif
+        return RegisterEventHotKey(
             keyCode,
             modifiers,
             EventHotKeyID(signature: hotKeySignature, id: identifier),
@@ -172,6 +195,10 @@ final class GlobalHotkeyMonitor {
             0,
             &ref
         )
+    }
+
+    private func unregister(_ ref: EventHotKeyRef) {
+        if !usesFixture { UnregisterEventHotKey(ref) }
     }
 
     private func handleHotKeyEvent(_ event: EventRef?) -> OSStatus {
@@ -204,7 +231,7 @@ final class GlobalHotkeyMonitor {
         case pasteLastHotKeyIdentifier:
             if controller?.hasCompletedOnboarding == true { controller?.pasteLastTranscript() }
         case cancelHotKeyIdentifier:
-            guard controller?.hasCompletedOnboarding == true, controller?.phase.canCancelDictation == true else {
+            guard controller?.canUseRecordingShortcut == true, controller?.phase.canCancelDictation == true else {
                 return OSStatus(eventNotHandledErr)
             }
             controller?.cancelRecording()
@@ -214,81 +241,84 @@ final class GlobalHotkeyMonitor {
         return noErr
     }
 
-    private func installModifierTapMonitors() {
-        let invalidatingEvents: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+    private static let inputEvents: NSEvent.EventTypeMask = [
+        .flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown
+    ]
 
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
-            self?.handleFlagsChanged(event)
-        }) {
-            modifierTapMonitors.append(global)
-        }
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: invalidatingEvents, handler: { [weak self] _ in
-            self?.modifierTapDetector.otherInputOccurred()
-        }) {
-            modifierTapMonitors.append(global)
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
-            self?.handleFlagsChanged(event)
-            return event
-        }) {
-            modifierTapMonitors.append(local)
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: invalidatingEvents, handler: { [weak self] event in
-            self?.modifierTapDetector.otherInputOccurred()
-            return event
-        }) {
-            modifierTapMonitors.append(local)
-        }
+    func resetTapSequence() {
+        modifierTapDetector = ModifierTapDetector(modifier: modifierTapDetector.modifier)
+        tapExpiry?.cancel()
+        tapExpiry = nil
+        if let controller, controller.onboardingTaps != 0 { controller.onboardingTaps = 0 }
     }
 
-    private func removeModifierTapMonitors() {
-        modifierTapMonitors.forEach(NSEvent.removeMonitor)
-        modifierTapMonitors.removeAll()
-        modifierTapDetector = ModifierTapDetector(modifier: .option)
-    }
-
-    private func handleFlagsChanged(_ event: NSEvent) {
-        guard let controller, !controller.isRecordingShortcut else { return }
-        guard let key = ShortcutModifier(keyCode: event.keyCode) else {
+    private func observeInput(_ event: NSEvent) {
+        guard let controller, controller.accessibilityGranted, !controller.isRecordingShortcut else { return }
+        guard event.type == .flagsChanged, let key = ShortcutModifier(keyCode: event.keyCode) else {
             modifierTapDetector.otherInputOccurred()
+            if controller.onboardingTaps == 1 { resetTapSequence() }
+            return
+        }
+        guard controller.canUseRecordingShortcut,
+              controller.hasCompletedOnboarding || (controller.phase != .transcribing && controller.phase != .cancellingStart) else {
+            resetTapSequence()
             return
         }
         modifierTapDetector.modifier = controller.shortcutModifier
         let pressed = Set(ShortcutModifier.allCases.filter { event.modifierFlags.contains($0.eventFlag) })
-        if modifierTapDetector.modifiersChanged(
+        let action = modifierTapDetector.modifiersChanged(
             to: pressed, key: key, at: event.timestamp,
             recording: controller.phase == .recording || controller.phase == .starting
-        ) != nil {
-            triggerToggle()
+        )
+        if !controller.hasCompletedOnboarding {
+            if action == .start {
+                tapExpiry?.cancel()
+                tapExpiry = nil
+                controller.onboardingTaps = 2
+            } else if action == .stop {
+                resetTapSequence()
+            } else if controller.onboardingTaps < 2 {
+                showPendingTap(until: modifierTapDetector.pendingTapDeadline)
+            }
         }
+        if action != nil { triggerToggle() }
     }
 
-    private func observeAccessibilityChanges() {
-        accessibilityObserver = DistributedNotificationCenter.default().addObserver(
-            forName: NSNotification.Name("com.apple.accessibility.api"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshModifierTapMonitoring() }
+    private func showPendingTap(until deadline: TimeInterval?) {
+        tapExpiry?.cancel()
+        tapExpiry = nil
+        guard let controller else { return }
+        let delay = (deadline ?? 0) - ProcessInfo.processInfo.systemUptime
+        controller.onboardingTaps = delay > 0 ? 1 : 0
+        guard delay > 0 else { return }
+        tapExpiry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            if self?.controller?.onboardingTaps == 1 { self?.controller?.onboardingTaps = 0 }
+            self?.tapExpiry = nil
         }
     }
 
     private func installLocalMonitor() {
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, controller?.hasCompletedOnboarding == true else { return event }
-
-            if controller?.accessibilityGranted == false, matchesLocalFallbackToggle(event) {
-                triggerToggle()
-                return nil
-            }
-
-            return handleEscape(event) ? nil : event
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.inputEvents) { [weak self] event in
+            guard let self else { return event }
+            return handleLocalEvent(event)
         }
+    }
+
+    func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
+        observeInput(event)
+        guard event.type == .keyDown else { return event }
+        if controller?.hasCompletedOnboarding == true,
+           controller?.accessibilityGranted == false, hotKeyRef != nil, matchesLocalFallbackToggle(event) {
+            triggerToggle()
+            return nil
+        }
+        return handleEscape(event) ? nil : event
     }
 
     private func triggerToggle() {
         Task { @MainActor [weak controller] in
-            if let controller, controller.hasCompletedOnboarding { await controller.toggleRecording() }
+            if let controller, controller.canUseRecordingShortcut { await controller.toggleRecording() }
         }
     }
 

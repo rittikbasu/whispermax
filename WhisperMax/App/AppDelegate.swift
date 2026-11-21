@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import ServiceManagement
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -38,14 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar.install()
         recorderPanelController = RecorderPanelController(controller: controller) { [weak self] issue in
             guard let self else { return }
-            switch issue {
-            case .microphonePermissionRequired: controller.openMicrophoneSettings()
-            case .unsent:
-                controller.sidebarSelection = .home
-                controller.isSearchingHistory = false
-                openWindow?(false)
-            default: openWindow?(true)
-            }
+            Self.routeRecorderAction(issue, controller: controller, openWindow: openWindow)
         }
         controller.recorderMeterDidChange = { [weak self] in self?.recorderPanelController?.updateMeter() }
         controller.recorderDidDismiss = { [weak self] in self?.recorderPanelController?.retract() }
@@ -57,20 +51,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.recorderPanelController?.update(for: phase)
         }
 
-        controller.onOnboardingComplete = { [weak self] in
-            self?.hotkeyMonitor?.start()
-        }
+        controller.hotkeyConfigurationDidChange = { [weak self] in self?.hotkeyMonitor?.refreshModifierTapMonitoring() }
+        controller.shortcutScopeDidChange = { [weak self] in self?.hotkeyMonitor?.resetTapSequence() }
 
+        LoginItem.main.applyFirstLaunchDefault(defaults: .standard, directory: ModelLocator.appSupportDirectory)
         controller.launch()
+        hotkeyMonitor?.start()
+    }
 
-        if controller.hasCompletedOnboarding {
-            hotkeyMonitor?.start()
+    static func routeRecorderAction(_ issue: RecorderIssue, controller: AppController, openWindow: ((Bool) -> Void)?) {
+        switch issue {
+        case .microphonePermissionRequired: controller.beginMicrophonePermissionFlow()
+        case .accessibilityPermissionRequired: controller.beginAccessibilityPermissionFlow()
+        case .trialDeliveryFailed:
+            openWindow?(false)
+            if let editor = controller.onboardingEditor { editor.window?.makeFirstResponder(editor) }
+        case .unsent:
+            controller.sidebarSelection = .home
+            controller.isSearchingHistory = false
+            openWindow?(false)
+        default: openWindow?(true)
         }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         controller.refreshPermissions()
-        hotkeyMonitor?.refreshModifierTapMonitoring()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        if !controller.hasCompletedOnboarding { hotkeyMonitor?.resetTapSequence() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -89,5 +98,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         hotkeyMonitor?.stop()
+    }
+}
+
+@MainActor
+struct LoginItem {
+    let status: () -> SMAppService.Status
+    let register: () throws -> Void
+    let unregister: () throws -> Void
+    var openSettings: () -> Void = SMAppService.openSystemSettingsLoginItems
+
+    func approvalAction(for status: SMAppService.Status) -> (() -> Void)? {
+        status == .requiresApproval ? openSettings : nil
+    }
+
+    private static let handled = "OpenAtLoginDefaultHandled"
+
+    static var main: Self {
+        let service = SMAppService.mainApp
+        return Self(status: { service.status }, register: service.register, unregister: service.unregister)
+    }
+
+    func applyFirstLaunchDefault(defaults: UserDefaults, directory: URL) {
+        guard !defaults.bool(forKey: Self.handled) else { return }
+        defaults.set(true, forKey: Self.handled)
+        let preferences = ["ShortcutModifier", "HistoryRetention", "HistoryRetentionLimit", "LearnFromCorrections", "RestoreClipboard"]
+        let data = ["onboarding-complete", "history.sqlite3", "history.jsonl", "history.json", "history-migrated.json",
+                    "daily-totals.json", "daily-totals-retry.json", "Recordings", "word-dictionary.json", "audio-input-preference.json"]
+        guard !preferences.contains(where: { defaults.object(forKey: $0) != nil }),
+              !data.contains(where: { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }),
+              status() == .notRegistered else { return }
+        do { try register() }
+        catch { NSLog("WhisperMax could not enable Open at login: %@", error.localizedDescription) }
+    }
+
+    func setEnabled(_ enabled: Bool, defaults: UserDefaults) throws {
+        defaults.set(true, forKey: Self.handled)
+        switch (enabled, status()) {
+        case (true, .notRegistered): try register()
+        case (false, .enabled), (false, .requiresApproval): try unregister()
+        default: break
+        }
     }
 }
