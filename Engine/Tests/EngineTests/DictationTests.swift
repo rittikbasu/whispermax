@@ -123,6 +123,36 @@ func cancelsWhileTranscribing() async {
 }
 
 @Test @MainActor
+func savesCompletedDictationOnceWhenInsertionFails() async {
+    let error = CocoaError(.fileWriteUnknown)
+    var inserts = 0, saves = 0
+    let dictation = Dictation<Int>(
+        record: { _ in [0.25] },
+        transcribe: { _ in "raw" },
+        polish: { _ in "Finished." },
+        insert: { _ in inserts += 1; throw error },
+        save: { samples, raw, text, insertion in
+            #expect(samples == [0.25] && raw == "raw" && text == "Finished." && insertion == nil)
+            saves += 1
+        }
+    )
+    await #expect(throws: error) { try await dictation.run(until: StopSignal()) }
+    #expect(inserts == 1 && saves == 1)
+}
+
+@Test @MainActor
+func doesNotSaveWhenInsertionIsCancelledBeforePosting() async {
+    let dictation = Dictation<Int>(
+        record: { _ in [0.25] },
+        transcribe: { _ in "Finished." },
+        polish: { $0 },
+        insert: { _ in throw CancellationError() },
+        save: { _, _, _, _ in Issue.record("Unexpected save") }
+    )
+    await #expect(throws: CancellationError.self) { try await dictation.run(until: StopSignal()) }
+}
+
+@Test @MainActor
 func propagatesTranscriptionError() async {
     let error = CocoaError(.fileReadUnknown)
     let dictation = Dictation<Int>(

@@ -54,6 +54,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
         let paste = add("Paste Last Transcript", #selector(pasteLast), key: "v", modifiers: [.control, .command])
         paste.isEnabled = controller.canPasteLastTranscript
+        if controller.canUndoLearnedCorrection { add("Undo Learned Correction", #selector(undoLearned)) }
+        if controller.recorderRecoveryText != nil { add("Copy Dictation", #selector(copyRecovery)) }
         menu.addItem(.separator())
 
         let microphone = NSMenuItem(title: "Microphone: \(controller.effectiveInput?.name ?? "No input available")",
@@ -120,6 +122,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     @objc private func toggle() { Task { await controller.toggleRecording() } }
     @objc private func pasteLast() { controller.pasteLastTranscript() }
+    @objc private func undoLearned() { controller.undoLearnedCorrection() }
+    @objc private func copyRecovery() { controller.copyRecorderRecovery() }
     @objc private func openMainWindow() { openWindow?(false) }
     @objc private func openSettings() { openWindow?(true) }
     @objc private func fixAccessibility() { controller.beginAccessibilityPermissionFlow() }

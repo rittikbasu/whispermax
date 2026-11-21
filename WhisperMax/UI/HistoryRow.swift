@@ -58,7 +58,7 @@ struct HistoryRow: View {
                     .onExitCommand(perform: cancel)
                 }
                 HStack(spacing: 6) {
-                    if let name = entry.insertionTargetName {
+                    if entry.outcome != .copied, let name = entry.insertionTargetName {
                         if let icon = HistoryAppIcons.icon(entry.insertionTargetBundleIdentifier) {
                             Image(nsImage: icon).resizable().frame(width: 14, height: 14).accessibilityHidden(true)
                         }

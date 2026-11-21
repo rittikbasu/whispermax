@@ -6,10 +6,11 @@ import Carbon.HIToolbox
 final class GlobalHotkeyMonitor {
     private weak var controller: AppController?
     private var hotKeyRef: EventHotKeyRef?
-    private var cancelHotKeyRef: EventHotKeyRef?
     private var pasteLastHotKeyRef: EventHotKeyRef?
+    private var cancelHotKeyRef: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
     private var localMonitor: Any?
+    private var escapeMonitor: Any?
     private var modifierTapMonitors: [Any] = []
     private var modifierTapDetector = ModifierTapDetector(modifier: .option)
     private var accessibilityObserver: NSObjectProtocol?
@@ -42,7 +43,7 @@ final class GlobalHotkeyMonitor {
             ref: &pasteLastHotKeyRef
         )
         if let phase = controller?.phase {
-            updateCancelHotKey(for: phase)
+            updateEscapeMonitor(for: phase)
         }
 
         refreshModifierTapMonitoring()
@@ -61,12 +62,12 @@ final class GlobalHotkeyMonitor {
     }
 
     func stop() {
-        for ref in [hotKeyRef, cancelHotKeyRef, pasteLastHotKeyRef] {
+        for ref in [hotKeyRef, pasteLastHotKeyRef, cancelHotKeyRef] {
             if let ref { UnregisterEventHotKey(ref) }
         }
         hotKeyRef = nil
-        cancelHotKeyRef = nil
         pasteLastHotKeyRef = nil
+        cancelHotKeyRef = nil
 
         if let hotKeyHandler {
             RemoveEventHandler(hotKeyHandler)
@@ -78,6 +79,7 @@ final class GlobalHotkeyMonitor {
             self.localMonitor = nil
         }
 
+        updateEscapeMonitor(for: .ready)
         removeModifierTapMonitors()
 
         if let accessibilityObserver {
@@ -86,29 +88,36 @@ final class GlobalHotkeyMonitor {
         }
     }
 
-    func updateCancelHotKey(for phase: RecordingPhase) {
-        let wantsCancel: Bool
-        switch phase {
-        case .starting, .recording, .transcribing:
-            wantsCancel = true
-        default:
-            wantsCancel = false
-        }
-
-        if wantsCancel, cancelHotKeyRef == nil, hotKeyHandler != nil {
-            _ = registerHotKey(
-                keyCode: UInt32(kVK_Escape),
-                modifiers: 0,
-                identifier: cancelHotKeyIdentifier,
-                ref: &cancelHotKeyRef
-            )
-        } else if !wantsCancel, let cancelHotKeyRef {
+    func updateEscapeMonitor(for phase: RecordingPhase) {
+        let enabled = localMonitor != nil && controller?.hasCompletedOnboarding == true
+        if enabled, phase.canCancelDictation, cancelHotKeyRef == nil, hotKeyHandler != nil {
+            _ = registerHotKey(keyCode: UInt32(kVK_Escape), modifiers: 0,
+                               identifier: cancelHotKeyIdentifier, ref: &cancelHotKeyRef)
+        } else if (!enabled || !phase.canCancelDictation), let cancelHotKeyRef {
             UnregisterEventHotKey(cancelHotKeyRef)
             self.cancelHotKeyRef = nil
         }
+        let observesNotice = enabled && phase.dismissesRecorderNotice
+        if observesNotice, escapeMonitor == nil {
+            escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                MainActor.assumeIsolated { _ = self?.handleEscape(event, passive: true) }
+            }
+        } else if !observesNotice, let escapeMonitor {
+            NSEvent.removeMonitor(escapeMonitor)
+            self.escapeMonitor = nil
+        }
+    }
+
+    func handleEscape(_ event: NSEvent, passive: Bool = false) -> Bool {
+        guard let controller, controller.hasCompletedOnboarding, event.keyCode == UInt16(kVK_Escape), !event.isARepeat,
+              event.modifierFlags.intersection([.command, .control, .option, .shift, .function]).isEmpty else { return false }
+        if controller.phase.dismissesRecorderNotice { controller.dismissRecorderNotice() }
+        else if !passive, controller.phase.canCancelDictation { controller.cancelRecording(); return true }
+        return false
     }
 
     func refreshModifierTapMonitoring() {
+        guard localMonitor != nil, controller?.hasCompletedOnboarding == true else { return }
         let trusted = AXIsProcessTrusted()
         if trusted, modifierTapMonitors.isEmpty {
             installModifierTapMonitors()
@@ -192,10 +201,13 @@ final class GlobalHotkeyMonitor {
         switch hotKeyID.id {
         case toggleHotKeyIdentifier:
             triggerToggle()
-        case cancelHotKeyIdentifier:
-            controller?.cancelRecording()
         case pasteLastHotKeyIdentifier:
-            controller?.pasteLastTranscript()
+            if controller?.hasCompletedOnboarding == true { controller?.pasteLastTranscript() }
+        case cancelHotKeyIdentifier:
+            guard controller?.hasCompletedOnboarding == true, controller?.phase.canCancelDictation == true else {
+                return OSStatus(eventNotHandledErr)
+            }
+            controller?.cancelRecording()
         default:
             return OSStatus(eventNotHandledErr)
         }
@@ -263,25 +275,20 @@ final class GlobalHotkeyMonitor {
 
     private func installLocalMonitor() {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
+            guard let self, controller?.hasCompletedOnboarding == true else { return event }
 
             if controller?.accessibilityGranted == false, matchesLocalFallbackToggle(event) {
                 triggerToggle()
                 return nil
             }
 
-            if matchesCancel(event) {
-                controller?.cancelRecording()
-                return nil
-            }
-
-            return event
+            return handleEscape(event) ? nil : event
         }
     }
 
     private func triggerToggle() {
         Task { @MainActor [weak controller] in
-            await controller?.toggleRecording()
+            if let controller, controller.hasCompletedOnboarding { await controller.toggleRecording() }
         }
     }
 
@@ -292,18 +299,6 @@ final class GlobalHotkeyMonitor {
 
         let relevantFlags = event.modifierFlags.intersection([.command, .option, .control, .shift, .function])
         return event.keyCode == 49 && relevantFlags == [.control, .option, .shift]
-    }
-
-    private func matchesCancel(_ event: NSEvent) -> Bool {
-        guard cancelHotKeyRef == nil, let controller else { return false }
-        guard event.keyCode == 53 else { return false }
-
-        switch controller.phase {
-        case .starting, .recording, .transcribing:
-            return true
-        default:
-            return false
-        }
     }
 }
 

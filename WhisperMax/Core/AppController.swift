@@ -5,12 +5,6 @@ import CoreAudio
 import Foundation
 import Observation
 
-private enum WaveformHistory {
-    static let sampleCount = 40
-    static let activeFloor: CGFloat = 0.0012
-    static let idleFloor: CGFloat = 0.0008
-}
-
 enum RecordingPhase: Equatable {
     case loadingModel
     case ready
@@ -21,58 +15,46 @@ enum RecordingPhase: Equatable {
     case inserted(InsertionOutcome)
     case error(RecorderIssue)
 
+    var canCancelDictation: Bool { self == .starting || self == .recording || self == .transcribing }
+
     var isInsertedPhase: Bool {
         if case .inserted = self { return true }
         return false
     }
 
-    var isErrorPhase: Bool {
-        if case .error = self { return true }
-        return false
+    var noticeDuration: TimeInterval? {
+        switch self {
+        case .inserted(.copied), .inserted(.pasted): 1
+        case .inserted(.notLanded), .error: 8
+        default: nil
+        }
+    }
+
+    var dismissesRecorderNotice: Bool {
+        switch self {
+        case .inserted(.notLanded), .error: true
+        default: false
+        }
     }
 }
 
 enum RecorderIssue: Equatable {
     case microphonePermissionRequired
     case noSpeechDetected
-    case recordingStartFailed(String)
+    case recordingStartFailed
+    case modelLoading, modelUnavailable, unsent(String)
     case generic(String)
 
-    private var presentation: (statusMessage: String, title: String, subtitle: String?, autoDismissDelay: TimeInterval) {
+    var statusMessage: String {
         switch self {
-        case .microphonePermissionRequired:
-            return (
-                "Microphone access is required for local dictation.",
-                "Microphone access needed",
-                nil,
-                4.2
-            )
-        case .noSpeechDetected:
-            return (
-                "No speech detected.",
-                "No speech detected",
-                "Try speaking a little louder or closer to the mic",
-                2.2
-            )
-        case .recordingStartFailed(let message):
-            return (
-                message,
-                "Couldn’t start recording",
-                "Check your microphone and try again",
-                2.4
-            )
-        case .generic(let message):
-            return (message, "Try again", "Recorder reset", 1.8)
+        case .microphonePermissionRequired: "Allow microphone access."
+        case .noSpeechDetected: "No speech detected."
+        case .recordingStartFailed: "Couldn’t start the microphone."
+        case .modelLoading: "The speech model is still loading."
+        case .modelUnavailable: "Couldn’t prepare the model."
+        case .generic(let message), .unsent(let message): message
         }
     }
-
-    var statusMessage: String { presentation.statusMessage }
-
-    var title: String { presentation.title }
-
-    var subtitle: String? { presentation.subtitle }
-
-    var autoDismissDelay: TimeInterval { presentation.autoDismissDelay }
 }
 
 extension RecorderIssue: Error {}
@@ -124,7 +106,7 @@ final class AppController {
     private let inputDeviceService = AudioInputDeviceService()
     private let inputPreferenceStore = AudioInputPreferenceStore()
     let permissionsManager = PermissionsManager()
-    private let insertionService = TextInsertionService()
+    private let insertionService: TextInsertionService
 
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
@@ -134,29 +116,21 @@ final class AppController {
     private var accessibilityNotificationObserver: NSObjectProtocol?
     private var pendingDeleteResetTask: Task<Void, Never>?
     private var pendingPhaseResetTask: Task<Void, Never>?
-    private(set) var transcribingAnimationStartTime: TimeInterval?
 
     var phase: RecordingPhase = .loadingModel {
         didSet {
-            if phase != oldValue {
-                pendingPhaseResetTask?.cancel()
-                pendingPhaseResetTask = nil
-            }
-            if phase == .transcribing, oldValue != .transcribing {
-                transcribingAnimationStartTime = Date.timeIntervalSinceReferenceDate
-            } else if phase != .transcribing {
-                transcribingAnimationStartTime = nil
-            }
-            phaseDidChange?(panelPhase)
+            if phase == .starting { recorderRecoveryText = nil }
+            pendingPhaseResetTask?.cancel()
+            pendingPhaseResetTask = nil
+            if let duration = phase.noticeDuration { transitionToReady(after: duration) }
+            showLearnedNoticeIfReady()
+            phaseDidChange?(phase)
         }
     }
 
-    private var panelPhase: RecordingPhase {
-        if learnedNotice != nil, phase == .ready || phase == .loadingModel { return .inserted(.pasted) }
-        return phase
-    }
-
     var phaseDidChange: ((RecordingPhase) -> Void)?
+    var recorderMeterDidChange: (() -> Void)?
+    var recorderDidDismiss: (() -> Void)?
     var onOnboardingComplete: (() -> Void)?
 
     // MARK: - Onboarding
@@ -302,10 +276,8 @@ final class AppController {
     var isSearchingHistory = false
     @ObservationIgnored var focusSearchField: (() -> Void)?
     private(set) var previousPage: SidebarSelection = .home
-    var waveformLevels: [CGFloat] = Array(
-        repeating: WaveformHistory.idleFloor,
-        count: WaveformHistory.sampleCount
-    )
+    // The status item reads the current meter as the last element.
+    private(set) var waveformLevels: [CGFloat] = [0]
     var recordingDuration: TimeInterval = 0
     var lastTranscript: String = ""
     private(set) var historyCount = 0
@@ -324,8 +296,9 @@ final class AppController {
     var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
     private(set) var learnedNotice: CorrectionLearning.Learned? {
-        didSet { phaseDidChange?(panelPhase) }
+        didSet { phaseDidChange?(phase) }
     }
+    var canUndoLearnedCorrection: Bool { learnedNotice != nil && (phase == .ready || phase == .loadingModel) }
     var inputDevices: [AudioInputDevice] = []
     var statusText: String = "Loading local model..."
     var modelPreparationError: String?
@@ -352,8 +325,9 @@ final class AppController {
     var defaultInputDeviceID: AudioObjectID = kAudioObjectUnknown
     var inputPreference: AudioInputPreference = .systemDefault
     var pendingTranscriptDeletion: PendingTranscriptDeletion?
-    var insertionTargetName: String?
-    var insertionTargetIcon: NSImage?
+    private(set) var insertionTargetIcon: NSImage?
+    private(set) var missedCopyChangeCount: Int?
+    private(set) var recorderRecoveryText: String?
 
     func setGlobalHotkeyRegistrationFailure(status: Int32?) {
         hotkeyRegistrationFailure = status != nil
@@ -361,21 +335,16 @@ final class AppController {
 
     init(
         libraryDirectory: URL = ModelLocator.appSupportDirectory,
-        isRender: Bool = false
+        isRender: Bool = false,
+        insertionService: TextInsertionService? = nil
     ) {
         self.libraryDirectory = libraryDirectory
         self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
         self.isRender = isRender
+        self.insertionService = insertionService ?? TextInsertionService(isOffscreen: isRender)
         guard !isRender else { return }
         configureInputDeviceObservation()
         configurePermissionObservation()
-    }
-
-    var formattedDuration: String {
-        let total = Int(recordingDuration.rounded(.down))
-        let minutes = total / 60
-        let seconds = total % 60
-        return String(format: "%02d:%02d", minutes, seconds)
     }
 
     var canPasteLastTranscript: Bool {
@@ -405,7 +374,7 @@ final class AppController {
         do {
             try ModelLocator.prepareDirectories()
         } catch {
-            setError("Could not prepare Fluid Speech Pro Trial storage.")
+            setError("Couldn’t open local storage.")
             return
         }
 
@@ -555,8 +524,12 @@ final class AppController {
     func startRecording() async {
         guard dictationTask == nil else { return }
 
-        guard phase != .loadingModel else {
-            statusText = "Still loading the local model…"
+        if modelPreparationError != nil {
+            setRecorderIssue(.modelUnavailable)
+            return
+        }
+        guard phase != .loadingModel, modelPreparationTask == nil else {
+            setRecorderIssue(.modelLoading)
             return
         }
 
@@ -572,8 +545,9 @@ final class AppController {
             return
         }
 
-        insertionService.stopWatchingForCorrection()
+        if canUndoLearnedCorrection { clearLearnedNotice() }
         phase = .starting
+        insertionService.stopWatchingForCorrection()
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
@@ -583,34 +557,31 @@ final class AppController {
                 dictationTask = nil
                 stopSignal = nil
             }
+            await finishDictation(makeDictation(using: transcriptionEngine, stop: stop), until: stop)
+        }
+    }
 
-            let dictation = makeDictation(using: transcriptionEngine, stop: stop)
-            do {
-                guard let insertion = try await dictation.run(until: stop) else {
-                    setNoSpeechDetected()
-                    return
-                }
-
-                insertionTargetName = insertion.appName
-                insertionTargetIcon = insertion.appIcon
-                switch insertion.outcome {
-                case .pasted:
-                    statusText = insertionStatusText(targetName: insertionTargetName)
-                case .notLanded:
-                    statusText = insertion.copiedOriginal ? "Didn't land. It's on your clipboard, press ⌘V." : "Didn't land."
-                }
-                phase = .inserted(insertion.outcome)
-                transitionToReady(after: 0.9)
-            } catch is CancellationError {
-                recordingDuration = 0
-                resetWaveform(active: false)
-                phase = self.transcriptionEngine == nil ? .loadingModel : .ready
-                statusText = idleStatusText
-            } catch let issue as RecorderIssue {
-                setRecorderIssue(issue)
-            } catch {
-                setError(error.localizedDescription)
+    private func finishDictation(_ dictation: Dictation<TextInsertionService.Result>, until stop: StopSignal) async {
+        do {
+            guard let insertion = try await dictation.run(until: stop) else {
+                setNoSpeechDetected()
+                return
             }
+            if Task.isCancelled { returnToIdle(); return }
+            insertionTargetIcon = insertion.appIcon
+            missedCopyChangeCount = insertion.copiedOriginalAt
+            switch insertion.landing {
+            case .landed, .unknown: statusText = "Pasted"
+            case .copied: statusText = "Copied"
+            case .notLanded: statusText = "Didn't land."
+            }
+            phase = .inserted(insertion.outcome)
+        } catch is CancellationError {
+            returnToIdle()
+        } catch let issue as RecorderIssue {
+            setRecorderIssue(issue)
+        } catch {
+            setError("Couldn’t finish the dictation.")
         }
     }
 
@@ -629,22 +600,30 @@ final class AppController {
             },
             polish: { polish($0, dictionary: self.wordDictionary) },
             insert: {
-                try await self.insertionService.insert($0, dictionary: self.wordDictionary,
-                    log: self.libraryDirectory == ModelLocator.appSupportDirectory,
-                    timing: (audioSeconds, transcriptionMs, stop?.firedAt), onCorrection: { [weak self] pair in
-                    self?.observeCorrection(pair, dictation: id)
-                })
+                do {
+                    return try await self.insertionService.insert($0, dictionary: self.wordDictionary,
+                        log: self.libraryDirectory == ModelLocator.appSupportDirectory,
+                        timing: (audioSeconds, transcriptionMs, stop?.firedAt), onCorrection: { [weak self] pair in
+                        self?.observeCorrection(pair, dictation: id)
+                    })
+                } catch is RecorderIssue {
+                    throw RecorderIssue.unsent("Text wasn’t sent.")
+                }
             },
             save: { samples, _, text, insertion in
-                if let insertion {
+                if !text.isEmpty {
+                    if (self.historyRetention == .never || self.pendingNever > 0), !Task.isCancelled,
+                       insertion == nil || (insertion?.landing == .notLanded && insertion?.copiedOriginalAt == nil) {
+                        self.recorderRecoveryText = text
+                    }
                     let entry = TranscriptEntry(
                         id: id,
                         text: text,
                         createdAt: Date(),
                         duration: Double(samples.count) / AudioRecorderService.targetSampleRate,
-                        outcome: insertion.outcome,
-                        insertionTargetName: insertion.appName,
-                        insertionTargetBundleIdentifier: insertion.bundleID,
+                        outcome: insertion?.outcome ?? .notSent,
+                        insertionTargetName: insertion?.appName,
+                        insertionTargetBundleIdentifier: insertion?.bundleID,
                         modelName: self.modelDisplayName
                     )
                     self.saveDictation(entry)
@@ -708,25 +687,47 @@ final class AppController {
         }, dictionary: &entries)
         guard learning != correctionLearning || learned != nil, saveDictionary(entries, learning: learning),
               let learned else { return }
-        learnedNotice = learned
         learnedNoticeTask?.cancel()
+        learnedNoticeTask = nil
+        learnedNotice = learned
+        showLearnedNoticeIfReady()
+    }
+
+    private func showLearnedNoticeIfReady() {
+        guard canUndoLearnedCorrection, learnedNoticeTask == nil else { return }
         learnedNoticeTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(6)) } catch { return }
-            self?.learnedNotice = nil
+            self?.clearLearnedNotice()
         }
     }
 
+    private func clearLearnedNotice() {
+        learnedNoticeTask?.cancel()
+        learnedNoticeTask = nil
+        if learnedNotice != nil { learnedNotice = nil }
+    }
+
     func undoLearnedCorrection() {
-        guard let learnedNotice else { return }
+        guard canUndoLearnedCorrection, let learnedNotice else { return }
         var learning = correctionLearning
         var entries = wordDictionary
         learning.undo(learnedNotice, dictionary: &entries)
-        learnedNoticeTask?.cancel()
         guard saveDictionary(entries, learning: learning) else { return }
-        self.learnedNotice = nil
+        clearLearnedNotice()
     }
 
 #if DEBUG
+    func runRecorderInsertionFixture(text: String) async {
+        let engine = FluidSpeechProEngine(modelURL: libraryDirectory)
+        var pipeline = makeDictation(using: engine)
+        pipeline.record = { _ in Array(repeating: 0.25, count: 16_000) }
+        pipeline.transcribe = { _ in text }
+        phase = .transcribing
+        await finishDictation(pipeline, until: StopSignal())
+    }
+
+    func finishRecorderCancellationFixture() { returnToIdle() }
+
     func runInsertionCheck(samples: [Float], using engine: FluidSpeechProEngine, fixedText: String?,
                            pid: pid_t, bundleID: String, identity: String, roles: Set<String>,
                            clipboardOwner: URL, prefilled: Bool, learning: Bool, activateFrom: pid_t?) async throws -> [String: Any] {
@@ -809,7 +810,7 @@ final class AppController {
         let expectedText = prefilled ? "Hello world the answer." : lastTranscript
         let fieldMatches = insertionService.debugFieldMatches(expectedText, validate: checkTarget,
                                                                replacement: learning ? "Please call Brynlow today." : nil)
-        let copied = insertion.copiedOriginal && ownsClipboard()
+        let copied = insertion.copiedOriginalAt == NSPasteboard.general.changeCount && ownsClipboard()
             && NSPasteboard.general.string(forType: .string) == lastTranscript && ownsClipboard()
         try await insertionService.waitForClipboardRestore()
         if learning { await insertionService.waitForFieldWatch() }
@@ -819,7 +820,38 @@ final class AppController {
             $0.text == "Brynlow" && $0.heardAs == ["Brinlow"] && $0.learnedAt != nil
         }
         return ["result": insertion.landing.rawValue, "fieldMatches": fieldMatches, "copied": copied,
-                "learnedVariant": learned]
+                "postedPaste": insertion.postedAt != nil, "learnedVariant": learned]
+    }
+
+    func checkRecorderMeterFixture(firstFrame: (ContinuousClock.Instant) -> Void) {
+        let stop = StopSignal()
+        stopSignal = stop
+        phase = .starting
+        receiveRecorderMeter(level: 1, duration: 10, for: StopSignal())
+        precondition(phase == .starting)
+        let started = ContinuousClock.now
+        receiveRecorderMeter(level: 0.73, duration: 11.98, for: stop)
+        precondition(phase == .recording)
+        firstFrame(started)
+        stopRecording()
+        receiveRecorderMeter(level: 0.95, duration: 12.01, for: stop)
+        precondition(phase == .transcribing && recordingDuration == 11.98)
+        cancelRecording()
+        precondition(phase == .cancellingStart)
+        stopSignal = nil
+        returnToIdle()
+    }
+
+    func showRecorderLearningFixture() {
+        let pair = correction(from: "Please call Brynloe today.", to: "Please call Brynlow today.")!
+        observeCorrection(pair, dictation: UUID())
+        observeCorrection(pair, dictation: UUID())
+        precondition(learnedNotice?.pair == pair && wordDictionary.contains { $0.text == pair.preferred })
+    }
+
+    func showRecorderMissFixture(clipboardCount: Int) {
+        missedCopyChangeCount = clipboardCount
+        phase = .inserted(.notLanded)
     }
 
     func runDelayedPhaseResetIntegrationCheck() async -> Bool {
@@ -833,26 +865,49 @@ final class AppController {
         try? await Task.sleep(for: .milliseconds(60))
         let currentErrorWasPreserved = phase == .error(currentError)
         try? await Task.sleep(for: .milliseconds(180))
-        return currentErrorWasPreserved && phase == .ready
+        return currentErrorWasPreserved && phase == .loadingModel
     }
 #endif
 
     func stopRecording() {
         guard phase == .recording else { return }
         stopSignal?.fire()
+        statusText = "Transcribing locally…"
+        phase = .transcribing
+    }
+
+    func dismissRecorderNotice() {
+        guard phase.dismissesRecorderNotice else { return }
+        // Suppress a retract animation for explicit dismissal.
+        recorderDidDismiss?()
+        returnToIdle()
     }
 
     func cancelRecording() {
-        switch phase {
-        case .starting, .recording, .transcribing:
-            dictationTask?.cancel()
-        default:
-            return
+        guard phase.canCancelDictation else { return }
+        phase = .cancellingStart
+        dictationTask?.cancel()
+    }
+
+    func copyRecorderRecovery() {
+        guard phase.dismissesRecorderNotice, let recorderRecoveryText else { return }
+        if insertionService.copyRecovery(recorderRecoveryText) {
+            dismissRecorderNotice()
+        } else if case .error(.unsent) = phase {
+            setRecorderIssue(.unsent("Couldn’t copy the transcript."))
         }
     }
 
     func clearHistory() {
-        if queueHistoryMutation({ $0.clearHistory() }) { return }
+        switch phase {
+        case .error(.unsent), .inserted(.notLanded): dismissRecorderNotice()
+        default: break
+        }
+        recorderRecoveryText = nil
+        if !queueHistoryMutation({ $0.eraseHistory() }) { eraseHistory() }
+    }
+
+    private func eraseHistory() {
         discardPendingDeletion()
         defer { updateHistoryStorageStatus() }
         guard library.clearHistory(includingRecordings: historyRetention == .never) else {
@@ -894,6 +949,7 @@ final class AppController {
     }
 
     private func stopKeepingPrivateHistory() {
+        if case .error(.unsent) = phase, recorderRecoveryText == nil { dismissRecorderNotice() }
         lastTranscript = ""
         recordingPlayer?.stop()
         recordingPlayer = nil
@@ -1142,19 +1198,15 @@ final class AppController {
         recordingDuration = 0
         lastTranscript = ""
         insertionService.enableExpandedAccessibilityTree()
-        resetWaveform(active: true)
+        waveformLevels = [0]
         let recorder = try await startRecorderWithRecovery(until: stop)
 
-        statusText = "Listening…"
-        phase = .recording
         await stop.wait()
         if Task.isCancelled {
             recorder.cancel()
             throw CancellationError()
         }
 
-        statusText = "Transcribing locally…"
-        phase = .transcribing
         return recorder.stop()
     }
 
@@ -1166,11 +1218,9 @@ final class AppController {
             try Task.checkCancellation()
             let recorder = AudioRecorderService(
                 deviceID: prepareInputDeviceForRecording(),
-                onDeviceLost: { [weak self] in if self?.phase == .recording { stop.fire() } }
+                onDeviceLost: { [weak self] in self?.stopRecording() }
             ) { [weak self] level, duration in
-                guard let self else { return }
-                self.recordingDuration = duration
-                self.pushWaveform(level: CGFloat(level))
+                self?.receiveRecorderMeter(level: CGFloat(level), duration: duration, for: stop)
             }
             do {
                 try await recorder.start()
@@ -1184,11 +1234,7 @@ final class AppController {
                     NSLog("Recorder start attempt %d failed with unexpected error: %@", attempt + 1, error.localizedDescription)
                 }
 
-                guard attempt < 2 else {
-                    let message = (error as? AudioRecorderService.RecorderError)?.errorDescription
-                        ?? "Failed to start recording."
-                    throw RecorderIssue.recordingStartFailed(message)
-                }
+                guard attempt < 2 else { throw RecorderIssue.recordingStartFailed }
 
                 refreshInputDevices()
                 try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
@@ -1231,6 +1277,7 @@ final class AppController {
         modelPreparationError = nil
         phase = .loadingModel
         statusText = "Checking local model…"
+        guard !isRender else { return }
         let modelURL = ModelLocator.fluidSpeechProModelURL
         modelPreparationTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1253,8 +1300,8 @@ final class AppController {
 
     private func showModelPreparationError(_ message: String) {
         modelPreparationError = message
-        phase = .loadingModel
-        statusText = message
+        if hasCompletedOnboarding { setRecorderIssue(.modelUnavailable) }
+        else { phase = .loadingModel; statusText = message }
     }
 
     private func startModelPreparation() {
@@ -1314,23 +1361,15 @@ final class AppController {
         refreshPermissions()
     }
 
-    private func pushWaveform(level: CGFloat) {
-        let clampedLevel = max(0, min(level, 1.0))
-        let previous = waveformLevels.last ?? WaveformHistory.activeFloor
-        let gatedLevel = clampedLevel < 0.015 ? 0 : clampedLevel
-        let responsiveness: CGFloat = gatedLevel > previous ? 0.34 : 0.20
-        let smoothedLevel = previous + (gatedLevel - previous) * responsiveness
-        waveformLevels.append(smoothedLevel)
-        if waveformLevels.count > WaveformHistory.sampleCount {
-            waveformLevels.removeFirst(waveformLevels.count - WaveformHistory.sampleCount)
+    private func receiveRecorderMeter(level: CGFloat, duration: TimeInterval, for stop: StopSignal) {
+        guard stopSignal === stop, stop.firedAt == nil, phase == .starting || phase == .recording else { return }
+        recordingDuration = duration
+        waveformLevels = [log1p(9 * max(0, min(level, 1))) / log(10)]
+        if phase == .starting {
+            statusText = "Listening…"
+            phase = .recording
         }
-    }
-
-    private func resetWaveform(active: Bool) {
-        waveformLevels = Array(
-            repeating: active ? WaveformHistory.activeFloor : WaveformHistory.idleFloor,
-            count: WaveformHistory.sampleCount
-        )
+        recorderMeterDidChange?()
     }
 
     private func setError(_ message: String) {
@@ -1344,47 +1383,28 @@ final class AppController {
     private func setRecorderIssue(_ issue: RecorderIssue) {
         statusText = issue.statusMessage
         phase = .error(issue)
-        recordingDuration = 0
-        resetWaveform(active: false)
-        transitionToReady(after: issue.autoDismissDelay)
     }
 
     private func transitionToReady(after delay: TimeInterval) {
         pendingPhaseResetTask?.cancel()
         pendingPhaseResetTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(delay))
-            } catch {
-                return
-            }
-
-            guard let self else { return }
-            guard self.phase != .starting,
-                  self.phase != .cancellingStart,
-                  self.phase != .recording,
-                  self.phase != .transcribing else {
-                return
-            }
-
-            self.phase = self.transcriptionEngine == nil ? .loadingModel : .ready
-            self.statusText = self.idleStatusText
-            self.insertionTargetName = nil
-            self.insertionTargetIcon = nil
-            self.recordingDuration = 0
-            self.resetWaveform(active: false)
-            self.pendingPhaseResetTask = nil
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.returnToIdle()
         }
     }
 
-    private func insertionStatusText(targetName: String?) -> String {
-        guard let targetName, !targetName.isEmpty else {
-            return "Pasted into your app."
-        }
-
-        return "Pasted into \(targetName)."
+    private func returnToIdle() {
+        recorderRecoveryText = nil
+        statusText = idleStatusText
+        insertionTargetIcon = nil
+        missedCopyChangeCount = nil
+        recordingDuration = 0
+        waveformLevels = [0]
+        phase = transcriptionEngine == nil || modelPreparationTask != nil ? .loadingModel : .ready
     }
 
     private var idleStatusText: String {
+        if modelPreparationError != nil { return RecorderIssue.modelUnavailable.statusMessage }
         if !microphoneGranted {
             return "Grant microphone access to start dictation."
         }
@@ -1397,7 +1417,8 @@ final class AppController {
         accessibilityGranted = permissionsManager.isAccessibilityGranted
         microphoneGranted = permissionsManager.isMicrophoneGranted
 
-        guard phase != .recording, phase != .transcribing, !phase.isInsertedPhase else {
+        if microphoneGranted, phase == .error(.microphonePermissionRequired) { dismissRecorderNotice() }
+        guard phase != .recording, phase != .transcribing, !phase.isInsertedPhase, !phase.dismissesRecorderNotice else {
             return
         }
 

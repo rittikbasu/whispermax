@@ -1,225 +1,39 @@
-import SwiftUI
+import AppKit
 
-struct WaveformBarsView: View {
-    let levels: [CGFloat]
-    var isRecording: Bool = false
-    var isTranscribing: Bool = false
-    var isInserted: Bool = false
-    var isError: Bool = false
-    var transcribingStartTime: TimeInterval? = nil
-
-    private enum Mode: Equatable {
-        case idle
-        case recording
-        case transcribing
-        case inserted
-        case error
-    }
-
-    private var mode: Mode {
-        if isInserted { return .inserted }
-        if isTranscribing { return .transcribing }
-        if isError { return .error }
-        if isRecording { return .recording }
-        return .idle
-    }
-
-    var body: some View {
-        ZStack {
-            switch mode {
-            case .inserted:
-                InsertedFlashIndicator()
-                    .transition(.opacity)
-            case .transcribing:
-                TranscribingRippleIndicator(startTime: transcribingStartTime)
-                    .transition(.opacity)
-            case .recording:
-                Canvas(rendersAsynchronously: true) { context, size in
-                    drawBars(context: &context, size: size)
-                }
-                .transition(.opacity)
-            case .error:
-                ErrorStateIndicator()
-                    .transition(.opacity)
-            case .idle:
-                Color.clear
-            }
-        }
-        .animation(.easeInOut(duration: 0.22), value: mode)
-    }
-
-    private func drawBars(context: inout GraphicsContext, size: CGSize) {
-        let count = max(levels.count, 1)
-        let activeWidth = waveWidth(for: size.width)
-        let pitch = activeWidth / CGFloat(count)
-        let barWidth = min(max(pitch * 0.38, 2.4), 3.6)
-        let spacing = max(3.4, pitch - barWidth)
-        let renderedWidth = (CGFloat(count) * barWidth) + (CGFloat(max(0, count - 1)) * spacing)
-        let startX = (size.width - renderedWidth) * 0.5
-        let minHeight = max(1.6, size.height * 0.04)
-        let maxHeight = size.height * 0.90
-        let midY = size.height / 2
-
-        for index in levels.indices {
-            let progress = CGFloat(index) / CGFloat(max(count - 1, 1))
-            let visual = visualLevel(for: levels[index])
-            let barHeight = minHeight + ((maxHeight - minHeight) * visual)
-            let x = startX + (CGFloat(index) * (barWidth + spacing))
-            let rect = CGRect(
-                x: x,
-                y: midY - barHeight / 2,
-                width: barWidth,
-                height: barHeight
-            )
-            let path = Path(
-                roundedRect: rect,
-                cornerRadius: barWidth * 0.5,
-                style: .continuous
-            )
-
-            context.opacity = leftFadeOpacity(for: progress)
-            context.fill(
-                path,
-                with: .linearGradient(
-                    Gradient(stops: [
-                        .init(color: Color.white.opacity(0.62), location: 0),
-                        .init(color: Color.white.opacity(0.98), location: 0.5),
-                        .init(color: Color.white.opacity(0.62), location: 1),
-                    ]),
-                    startPoint: CGPoint(x: rect.midX, y: rect.minY),
-                    endPoint: CGPoint(x: rect.midX, y: rect.maxY)
-                )
-            )
-        }
-    }
-
-    private func waveWidth(for totalWidth: CGFloat) -> CGFloat {
-        min(totalWidth * 0.82, 480)
-    }
-
-    private func visualLevel(for level: CGFloat) -> CGFloat {
-        let noiseFloor: CGFloat = 0.035
-        let speechPeak: CGFloat = 0.30
-        let range = speechPeak - noiseFloor
-        let normalized = max(0, (level - noiseFloor) / range)
-        let clamped = min(normalized, 1.0)
-        return min(pow(clamped, 0.85), 0.96)
-    }
-
-    private func leftFadeOpacity(for progress: CGFloat) -> Double {
-        let fadeLength: CGFloat = 0.18
-        if progress >= fadeLength { return 1.0 }
-        let t = progress / fadeLength
-        let eased = t * t * (3 - 2 * t)
-        return Double(eased)
+@MainActor
+func drawRecorderMeter(at origin: CGPoint, level: CGFloat, listeningTime: Double, transitionTime: Double,
+                       rippling: Bool, fromLevel: CGFloat, reduced: Bool, color: NSColor) {
+    let weights: [CGFloat] = [0.5, 0.8, 1, 0.8, 0.5]
+    for (index, weight) in weights.enumerated() {
+        let index = CGFloat(index)
+        let settle = min(1, transitionTime / 0.15)
+        let wave = reduced || !rippling ? 0 : max(0, sin((transitionTime - 0.15) * 2 * .pi - index * 0.9))
+        let signal = rippling ? fromLevel * (1 - settle) : level
+        let shimmer = 0.86 + 0.14 * sin(listeningTime * 9 + index * 1.7)
+        let h = 3.5 + 13 * weight * (reduced ? (rippling ? 0 : 0.65) : signal * shimmer)
+        color.withAlphaComponent(rippling ? 1 - settle * (0.66 - 0.66 * wave) : 1).setFill()
+        let rect = CGRect(x: origin.x + index * 6.5, y: origin.y - h / 2 - 1.5 * wave * settle,
+                          width: 3.5, height: h)
+        NSBezierPath(roundedRect: rect, xRadius: 1.75, yRadius: 1.75).fill()
     }
 }
 
-private struct TranscribingRippleIndicator: View {
-    let startTime: TimeInterval?
-
-    private let barCount = 9
-    private let barWidth: CGFloat = 3.4
-    private let spacing: CGFloat = 7.0
-    private let tint = Color(red: 0.58, green: 0.82, blue: 0.98)
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: false)) { timeline in
-            Canvas(rendersAsynchronously: true) { context, size in
-                let totalWidth = (CGFloat(barCount) * barWidth) + (CGFloat(barCount - 1) * spacing)
-                let startX = (size.width - totalWidth) / 2
-                let midY = size.height / 2
-                let minHeight = max(3, size.height * 0.14)
-                let maxHeight = size.height * 0.72
-
-                let now = timeline.date.timeIntervalSinceReferenceDate
-                let elapsed = startTime.map { max(0, now - $0) } ?? now
-
-                for index in 0..<barCount {
-                    let phase = sin(elapsed * 3.05 - Double(index) * 0.58)
-                    let normalized = 0.22 + 0.78 * max(0, phase)
-                    let h = minHeight + (maxHeight - minHeight) * CGFloat(normalized)
-                    let x = startX + CGFloat(index) * (barWidth + spacing)
-                    let rect = CGRect(x: x, y: midY - h / 2, width: barWidth, height: h)
-                    let path = Path(
-                        roundedRect: rect,
-                        cornerRadius: barWidth * 0.5,
-                        style: .continuous
-                    )
-
-                    context.opacity = 0.50 + 0.48 * normalized
-                    context.fill(
-                        path,
-                        with: .linearGradient(
-                            Gradient(stops: [
-                                .init(color: tint.opacity(0.60), location: 0),
-                                .init(color: tint.opacity(1.0), location: 0.5),
-                                .init(color: tint.opacity(0.60), location: 1),
-                            ]),
-                            startPoint: CGPoint(x: rect.midX, y: rect.minY),
-                            endPoint: CGPoint(x: rect.midX, y: rect.maxY)
-                        )
-                    )
-                }
-            }
-        }
+@MainActor
+func drawRecorderTick(in rect: CGRect, progress: Double, color: NSColor) {
+    guard progress > 0 else { return }
+    let start = CGPoint(x: rect.minX + 3, y: rect.minY + 8)
+    let bend = CGPoint(x: start.x + 3, y: start.y + 3)
+    let path = NSBezierPath()
+    path.move(to: start)
+    let first = min(1, progress / 0.32)
+    path.line(to: CGPoint(x: start.x + 3 * first, y: start.y + 3 * first))
+    if first == 1 {
+        let second = (progress - 0.32) / 0.68
+        path.line(to: CGPoint(x: bend.x + 5.5 * second, y: bend.y - 6 * second))
     }
-}
-
-private struct ErrorStateIndicator: View {
-    private let tint = Color(red: 0.93, green: 0.38, blue: 0.34)
-    private let period: Double = 2.2
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: false)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            let phase = (sin(t * (2 * .pi / period)) + 1) / 2
-            let fillOpacity = 0.62 + 0.20 * phase
-            let shadowOpacity = 0.28 + 0.30 * phase
-            let shadowRadius = 6.0 + 5.0 * phase
-
-            Circle()
-                .fill(tint.opacity(fillOpacity))
-                .frame(width: 7, height: 7)
-                .shadow(color: tint.opacity(shadowOpacity), radius: shadowRadius)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-}
-
-private struct InsertedFlashIndicator: View {
-    @State private var expand: CGFloat = 0
-    @State private var opacity: Double = 0
-
-    var body: some View {
-        GeometryReader { geo in
-            let targetWidth = min(geo.size.width * 0.55, 320)
-
-            Capsule(style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(0),
-                            Color.white.opacity(0.95),
-                            Color.white.opacity(0),
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-                .frame(width: targetWidth * expand, height: 2.5)
-                .position(x: geo.size.width / 2, y: geo.size.height / 2)
-                .opacity(opacity)
-                .task {
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        expand = 1
-                        opacity = 1
-                    }
-                    try? await Task.sleep(for: .milliseconds(450))
-                    withAnimation(.easeIn(duration: 0.30)) {
-                        opacity = 0
-                    }
-                }
-        }
-    }
+    path.lineWidth = 1.7
+    path.lineCapStyle = .round
+    path.lineJoinStyle = .round
+    color.setStroke()
+    path.stroke()
 }

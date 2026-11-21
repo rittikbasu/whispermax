@@ -36,15 +36,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 #endif
 
         menuBar.install()
-        recorderPanelController = RecorderPanelController(controller: controller)
+        recorderPanelController = RecorderPanelController(controller: controller) { [weak self] issue in
+            guard let self else { return }
+            switch issue {
+            case .microphonePermissionRequired: controller.openMicrophoneSettings()
+            case .unsent:
+                controller.sidebarSelection = .home
+                controller.isSearchingHistory = false
+                openWindow?(false)
+            default: openWindow?(true)
+            }
+        }
+        controller.recorderMeterDidChange = { [weak self] in self?.recorderPanelController?.updateMeter() }
+        controller.recorderDidDismiss = { [weak self] in self?.recorderPanelController?.retract() }
         hotkeyMonitor = GlobalHotkeyMonitor(controller: controller)
 
         controller.phaseDidChange = { [weak self] phase in
-            self?.hotkeyMonitor?.updateCancelHotKey(for: phase)
+            self?.hotkeyMonitor?.updateEscapeMonitor(for: phase)
             self?.menuBar.update(for: phase)
-            Task { @MainActor [weak self] in
-                self?.recorderPanelController?.update(for: phase)
-            }
+            self?.recorderPanelController?.update(for: phase)
         }
 
         controller.onOnboardingComplete = { [weak self] in

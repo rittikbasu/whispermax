@@ -70,8 +70,8 @@ struct SettingsPage: View {
                             .frame(width: 84)
                             .accessibilityLabel("Speech model download")
                     } else if controller.modelPreparationError != nil {
-                        Text("Unavailable")
-                    } else if controller.phase == .loadingModel {
+                        Button("Retry preparation", action: controller.retryModelPreparation).controlSize(.small)
+                    } else if controller.phase == .loadingModel || controller.phase == .error(.modelLoading) {
                         Text("Preparing")
                     } else {
                         Text("Ready")

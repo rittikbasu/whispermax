@@ -1,103 +1,281 @@
 import AppKit
-import CoreGraphics
-import SwiftUI
+import QuartzCore
 
 @MainActor
-final class RecorderPanelController {
-    private let panel: NSPanel
-    private let panelHeight: CGFloat = 112
-    private let minPanelWidth: CGFloat = 440
-    private let maxPanelWidth: CGFloat = 520
+final class RecorderPanelController: NSObject {
+    private final class Panel: NSPanel {
+        override var canBecomeMain: Bool { false }
+        override var canBecomeKey: Bool { false }
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    }
 
-    init(controller: AppController) {
-        let rootView = RecorderPanelView()
-            .environment(controller)
-            .preferredColorScheme(.dark)
+    private let panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+    private let view = RecorderPanelView(frame: .zero)
+    private weak var controller: AppController?
+    private let settings: (RecorderIssue) -> Void
+#if DEBUG
+    private var isOffscreen = false
+    private var offscreenClipboardCount: (() -> Int)?
+    private var offscreenDestination: (() -> RecorderPanelGeometry)?
+#endif
+    private var displayLink: CADisplayLink?
+    private var clipboardTimer: Timer?
+    private var pointerMonitors: [Any] = []
+    private var accessibilityObserver: NSObjectProtocol?
 
-        let hostingController = NSHostingController(rootView: rootView)
-
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: maxPanelWidth, height: panelHeight),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-
-        panel.contentViewController = hostingController
+    init(controller: AppController, settings: @escaping (RecorderIssue) -> Void) {
+        self.controller = controller
+        self.settings = settings
+        super.init()
+        panel.contentView = view
         panel.isFloatingPanel = true
-        panel.level = .statusBar
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.isExcludedFromWindowsMenu = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.ignoresMouseEvents = true
+        panel.acceptsMouseMovedEvents = true
+        view.onAction = { [weak self] in self?.performNoticeAction() }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.updateDisplayOptions() } }
+        updateDisplayOptions()
     }
 
     func update(for phase: RecordingPhase) {
+        guard let controller else { return }
+        let next: RecorderPanelState
         switch phase {
-        case .starting, .cancellingStart, .recording, .transcribing, .inserted, .error:
-            show()
+        case .starting, .cancellingStart:
+            retract()
+            return
         case .ready, .loadingModel:
-            hide()
+            next = controller.learnedNotice.map { .learned($0.pair.preferred) } ?? .hidden
+        case .recording: next = .listening
+        case .transcribing: next = .transcribing
+        case .inserted(.pasted): next = .pasted(controller.insertionTargetIcon)
+        case .inserted(.copied): next = .copied
+        case .inserted(.notLanded): next = .missed(controller.missedCopyChangeCount, recovery: controller.recorderRecoveryText != nil)
+        case .inserted(.notSent): next = .hidden
+        case .error(let issue):
+            let action: String?
+            switch issue {
+            case .modelLoading: action = nil
+            case .modelUnavailable: action = "Retry"
+            case .unsent: action = controller.recorderRecoveryText == nil ? "History" : "Copy"
+            default: action = "Settings"
+            }
+            next = .problem(issue.statusMessage, action: action)
         }
-    }
-
-    private func show() {
+        guard next != view.state else { return }
+        let offscreen: Bool
+#if DEBUG
+        offscreen = isOffscreen
+#else
+        offscreen = false
+#endif
+        if next != .hidden {
+            guard let geometry = destinationGeometry() ?? (panel.isVisible ? view.geometry : nil) else { return }
+            if geometry.frame != panel.frame {
+                view.geometry = geometry
+                panel.setFrame(geometry.frame, display: false)
+            }
+        }
+        clipboardTimer?.invalidate()
+        clipboardTimer = nil
+        view.stillOwnsCopy = false
+        if case .missed(let count?, _) = next, ownsCopy(count) {
+            view.stillOwnsCopy = true
+            let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.ownsCopy(count) else { return }
+                    self.view.stillOwnsCopy = false
+                    self.view.needsDisplay = true
+                    self.clipboardTimer?.invalidate()
+                    self.clipboardTimer = nil
+                }
+            }
+            clipboardTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        view.elapsed = controller.recordingDuration
+        view.level = controller.waveformLevels.last ?? 0
+        view.present(next, at: ProcessInfo.processInfo.systemUptime)
+        if offscreen {
+            view.displayIfNeeded()
+            return
+        }
         if !panel.isVisible {
-            positionPanel()
+            // Draw the prepared view on the very first submitted window frame.
+            view.displayIfNeeded()
             panel.orderFrontRegardless()
         }
+        updatePointerMonitors(showAction: next.action != nil)
+        if next != .hidden {
+            NSAccessibility.post(element: view, notification: .announcementRequested,
+                                 userInfo: [.announcement: view.spokenLabel, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+        startAnimating()
     }
 
-    private func hide() {
+    private func ownsCopy(_ count: Int) -> Bool {
+#if DEBUG
+        if isOffscreen { return offscreenClipboardCount?() == count }
+#endif
+        return NSPasteboard.general.changeCount == count
+    }
+
+    private func performNoticeAction() {
+        guard let controller else { return }
+        switch view.state {
+        case .learned:
+            controller.undoLearnedCorrection()
+        case .missed:
+            controller.copyRecorderRecovery()
+        case .problem:
+            guard case .error(let issue) = controller.phase else { return }
+            if case .unsent = issue, controller.recorderRecoveryText != nil {
+                controller.copyRecorderRecovery()
+                return
+            }
+            controller.dismissRecorderNotice()
+            if issue == .modelUnavailable { controller.retryModelPreparation() }
+            else { settings(issue) }
+        default: break
+        }
+    }
+
+    private func updateDisplayOptions() {
+        view.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        view.increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        if panel.isVisible { startAnimating() }
+    }
+
+    private func startAnimating() {
+        guard displayLink == nil else { return }
+        let link = view.displayLink(target: self, selector: #selector(animate(_:)))
+        displayLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func animate(_ link: CADisplayLink) {
+        if view.state == .listening, let controller {
+            view.elapsed = controller.recordingDuration
+            view.level = controller.waveformLevels.last ?? 0
+        }
+        let animate = view.advance(to: ProcessInfo.processInfo.systemUptime)
+        updatePointer()
+        if !animate {
+            displayLink?.invalidate()
+            displayLink = nil
+            if view.state == .hidden { retract() }
+        }
+    }
+
+    func updateMeter() {
+        guard view.state == .listening, view.reduceMotion, let controller else { return }
+        let duration = controller.recordingDuration
+        guard Int(duration) != Int(view.elapsed) else { return }
+        view.elapsed = duration
+        view.needsDisplay = true
+    }
+
+    func retract() {
+        displayLink?.invalidate()
+        displayLink = nil
+        clipboardTimer?.invalidate()
+        clipboardTimer = nil
+        view.hideImmediately()
+        if !pointerMonitors.isEmpty { updatePointerMonitors(showAction: false) }
+        panel.ignoresMouseEvents = true
         panel.orderOut(nil)
     }
 
-    private func positionPanel() {
-        let frontmostWindowFrame = frontmostWindowFrame()
-        let anchorPoint = frontmostWindowFrame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
-        let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(anchorPoint, $0.frame, false) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let frame = targetScreen?.visibleFrame else { return }
-
-        let widthBase = frontmostWindowFrame.map { $0.width * 0.58 } ?? (frame.width - 420)
-        let width = max(minPanelWidth, min(maxPanelWidth, widthBase))
-        let anchorMidX = frontmostWindowFrame?.midX ?? frame.midX
-        let originX = min(max(anchorMidX - width / 2, frame.minX + 26), frame.maxX - width - 26)
-        let origin = NSPoint(
-            x: originX,
-            y: frame.maxY - panelHeight - 28
-        )
-
-        panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: panelHeight)), display: false)
+    private func updatePointerMonitors(showAction: Bool) {
+        if showAction && pointerMonitors.isEmpty {
+            let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            if let token = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { [weak self] _ in
+                MainActor.assumeIsolated { self?.updatePointer() }
+            }) { pointerMonitors.append(token) }
+            if let token = NSEvent.addLocalMonitorForEvents(matching: events, handler: { [weak self] event in
+                self?.updatePointer()
+                return event
+            }) { pointerMonitors.append(token) }
+        } else if !showAction {
+            pointerMonitors.forEach(NSEvent.removeMonitor)
+            pointerMonitors.removeAll()
+        }
+        updatePointer()
     }
 
-    private func frontmostWindowFrame() -> CGRect? {
-        guard let processIdentifier = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
-        }
+    private func updatePointer() {
+        updatePointer(at: NSEvent.mouseLocation)
+    }
 
-        for window in windowList {
-            let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
-            let layer = window[kCGWindowLayer as String] as? Int ?? 0
-            let alpha = window[kCGWindowAlpha as String] as? Double ?? 1
+    private func updatePointer(at screenPoint: CGPoint) {
+        let point = view.convert(panel.convertPoint(fromScreen: screenPoint), from: nil)
+        panel.ignoresMouseEvents = !view.hitButton(at: point)
+    }
 
-            guard ownerPID == processIdentifier, layer == 0, alpha > 0 else {
-                continue
+#if DEBUG
+    func prepareOffscreen(_ geometry: RecorderPanelGeometry, destination: (() -> RecorderPanelGeometry)? = nil,
+                          clipboardCount: @escaping () -> Int) -> RecorderPanelView {
+        isOffscreen = true
+        offscreenDestination = destination
+        offscreenClipboardCount = clipboardCount
+        view.geometry = geometry
+        panel.setFrame(geometry.frame, display: false)
+        precondition(panel.frame == geometry.frame && !panel.canBecomeKey && !panel.canBecomeMain
+            && panel.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle])
+            && panel.isExcludedFromWindowsMenu && !panel.isVisible)
+        return view
+    }
+
+    func offscreenLetsPointerThrough(at point: CGPoint) -> Bool {
+        precondition(isOffscreen)
+        updatePointer(at: panel.convertPoint(toScreen: view.convert(point, to: nil)))
+        return panel.ignoresMouseEvents
+    }
+#endif
+
+    private func destinationGeometry() -> RecorderPanelGeometry? {
+#if DEBUG
+        if isOffscreen { return offscreenDestination?() ?? view.geometry }
+#endif
+        guard let screen = destinationScreen() else { return nil }
+        return RecorderPanelGeometry(screen: screen.frame, safeTop: screen.safeAreaInsets.top,
+                                     left: screen.auxiliaryTopLeftArea, right: screen.auxiliaryTopRightArea)
+    }
+
+    private func destinationScreen() -> NSScreen? {
+        let screens = NSScreen.screens
+        if screens.count < 2 { return screens.first }
+        if NSApp.isActive, let screen = NSApp.keyWindow?.screen { return screen }
+        if let primary = screens.first, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]],
+           let first = windows.first(where: {
+               ($0[kCGWindowOwnerPID as String] as? pid_t) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
+                   && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0
+           }), let bounds = first[kCGWindowBounds as String] as? NSDictionary,
+           let quartz = CGRect(dictionaryRepresentation: bounds) {
+            let frame = Self.appKitFrame(for: quartz, primary: primary.frame)
+            let sizes = screens.map { screen in
+                let overlap = frame.intersection(screen.frame)
+                return (screen, overlap.isNull ? 0 : overlap.width * overlap.height)
             }
-
-            guard let boundsDictionary = window[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDictionary),
-                  bounds.width > 240,
-                  bounds.height > 160 else {
-                continue
-            }
-
-            return bounds
+            if let best = sizes.max(by: { $0.1 < $1.1 }), best.1 > 0 { return best.0 }
         }
+        return screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+    }
 
-        return nil
+    static func appKitFrame(for quartz: CGRect, primary: CGRect) -> CGRect {
+        CGRect(x: primary.minX + quartz.minX, y: primary.maxY - quartz.maxY,
+               width: quartz.width, height: quartz.height)
     }
 }

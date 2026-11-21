@@ -4,7 +4,8 @@ import Foundation
 import SQLite3
 
 public enum InsertionOutcome: String, Codable, Equatable, Sendable {
-    case pasted, notLanded
+    case pasted, notLanded, notSent
+    case copied = "copiedWithoutTarget"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -13,6 +14,10 @@ public enum InsertionOutcome: String, Codable, Equatable, Sendable {
             self = .pasted
         case "notLanded", "copied", "Copied to Clipboard":
             self = .notLanded
+        case Self.copied.rawValue:
+            self = .copied
+        case Self.notSent.rawValue:
+            self = .notSent
         default:
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown insertion outcome")
         }

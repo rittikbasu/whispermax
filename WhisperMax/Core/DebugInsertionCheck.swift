@@ -78,6 +78,11 @@ extension WhisperMaxApp {
             throw RecorderIssue.generic("Could not save dictation to the temporary history.")
         }
 
+        if result["result"] as? String == "copied" {
+            guard entry.outcome == .copied, entry.insertionTargetName == nil, entry.insertionTargetBundleIdentifier == nil else {
+                throw RecorderIssue.generic("A copy without a text target must be anonymous in history.")
+            }
+        }
         var json = try JSONSerialization.data(withJSONObject: result, options: .sortedKeys)
         json.append(0x0A)
         FileHandle.standardOutput.write(json)

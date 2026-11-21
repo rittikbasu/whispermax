@@ -1,495 +1,344 @@
-import SwiftUI
+import AppKit
+import CoreText
 
-private enum RecorderTheme {
-    static let statusRecording = Color(red: 0.32, green: 0.82, blue: 0.56)
-    static let statusInserted = Color(red: 0.33, green: 0.54, blue: 0.90)
-    static let shellTop = Color(red: 0.038, green: 0.039, blue: 0.045)
-    static let shellBottom = Color(red: 0.025, green: 0.026, blue: 0.031)
-    static let waveTop = Color(red: 0.043, green: 0.044, blue: 0.05)
-    static let waveBottom = Color(red: 0.02, green: 0.021, blue: 0.025)
-    static let railTop = Color(red: 0.05, green: 0.051, blue: 0.058)
-    static let railBottom = Color(red: 0.034, green: 0.035, blue: 0.04)
-    static let shellStroke = Color.white.opacity(0.10)
-    static let softStroke = Color.white.opacity(0.055)
-    static let mutedText = Color.white.opacity(0.46)
-}
+enum RecorderPanelState: Equatable {
+    case hidden, listening, transcribing, pasted(NSImage?), copied
+    case missed(Int?, recovery: Bool = false), learned(String), problem(String, action: String? = "Settings")
 
-struct RecorderPanelView: View {
-    @Environment(AppController.self) private var controller
-
-    var body: some View {
-        GeometryReader { proxy in
-            let outerHorizontalPadding: CGFloat = 8
-            let outerVerticalPadding: CGFloat = 8
-            let cornerRadius = min(max(proxy.size.height * 0.18, 18), 22)
-            let contentHeight = proxy.size.height - (outerVerticalPadding * 2)
-            let railHeight: CGFloat = 44
-            let waveHeight = max(48, contentHeight - railHeight - 1)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [RecorderTheme.shellTop, RecorderTheme.shellBottom],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(RecorderTheme.shellStroke, lineWidth: 1)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.14), .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                    )
-
-                VStack(spacing: 0) {
-                    RecorderWaveStage(
-                        levels: controller.waveformLevels,
-                        isRecording: controller.phase == .recording,
-                        isTranscribing: controller.phase == .transcribing,
-                        isInserted: controller.phase.isInsertedPhase,
-                        isError: controller.phase.isErrorPhase,
-                        transcribingStartTime: controller.transcribingAnimationStartTime
-                    )
-                    .frame(height: waveHeight)
-                    .overlay {
-                        if let notice = controller.learnedNotice {
-                            HStack(spacing: 12) {
-                                Text("Learned \(notice.pair.preferred)")
-                                Button("Undo", action: controller.undoLearnedCorrection)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(RecorderTheme.waveBottom)
-                        }
-                    }
-
-                    Rectangle()
-                        .fill(Color.white.opacity(0.09))
-                        .frame(height: 1)
-
-                    RecorderControlRail(
-                        phase: controller.phase,
-                        insertionTargetName: controller.insertionTargetName,
-                        insertionTargetIcon: controller.insertionTargetIcon,
-                        duration: controller.formattedDuration,
-                        hotkeyText: controller.hotkeyDisplay,
-                        height: railHeight,
-                        openMicrophoneSettings: controller.openMicrophoneSettings,
-                        stop: controller.stopRecording,
-                        cancel: controller.cancelRecording
-                    )
-                }
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            }
-            .padding(.horizontal, outerHorizontalPadding)
-            .padding(.vertical, outerVerticalPadding)
-        }
-    }
-}
-
-private struct RecorderWaveStage: View {
-    let levels: [CGFloat]
-    let isRecording: Bool
-    let isTranscribing: Bool
-    let isInserted: Bool
-    let isError: Bool
-    let transcribingStartTime: TimeInterval?
-
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [RecorderTheme.waveTop, RecorderTheme.waveBottom],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            RadialGradient(
-                colors: [Color.white.opacity(0.06), .clear],
-                center: .center,
-                startRadius: 8,
-                endRadius: 280
-            )
-            .blendMode(.screen)
-
-            WaveformBarsView(
-                levels: levels,
-                isRecording: isRecording,
-                isTranscribing: isTranscribing,
-                isInserted: isInserted,
-                isError: isError,
-                transcribingStartTime: transcribingStartTime
-            )
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-        }
-    }
-}
-
-private struct RecorderControlRail: View {
-    let phase: RecordingPhase
-    let insertionTargetName: String?
-    let insertionTargetIcon: NSImage?
-    let duration: String
-    let hotkeyText: String
-    let height: CGFloat
-    let openMicrophoneSettings: () -> Void
-    let stop: () -> Void
-    let cancel: () -> Void
-
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [RecorderTheme.railTop, RecorderTheme.railBottom],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            HStack(spacing: 12) {
-                RecorderStatusDot(color: statusDotColor, pulseStyle: pulseStyle)
-
-                leadContent
-
-                Spacer(minLength: 18)
-
-                trailingContent
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        }
-        .frame(height: height)
-    }
-
-    @ViewBuilder
-    private var leadContent: some View {
-        switch phase {
-        case .recording, .ready:
-            Text(duration)
-                .monospacedDigit()
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.96))
-        case .starting:
-            RecorderStateLabel(title: "Starting…")
-        case .cancellingStart:
-            RecorderStateLabel(title: "Cancelling…")
-        case .transcribing:
-            RecorderStateLabel(title: "Transcribing")
-        case .inserted(let outcome):
-            RecorderInsertionLabel(
-                title: insertedTitle(for: outcome),
-                targetName: insertionTargetName(for: outcome),
-                targetIcon: insertionTargetIcon(for: outcome)
-            )
-        case .error(let issue):
-            RecorderStateLabel(title: issue.title, subtitle: issue.subtitle)
-        case .loadingModel:
-            RecorderStateLabel(title: "Loading model", subtitle: "Preparing local engine")
+    var label: String {
+        switch self {
+        case .hidden: ""
+        case .listening: "Listening"
+        case .transcribing: "Transcribing"
+        case .pasted: "Pasted"
+        case .copied: "Copied"
+        case .missed: "Didn't land."
+        case .learned(let word): "Learned \(word)"
+        case .problem(let message, _): message
         }
     }
 
-    @ViewBuilder
-    private var trailingContent: some View {
-        switch phase {
-        case .starting:
-            RecorderCancelAction(cancel: cancel)
-        case .recording:
-            RecorderActionStrip(hotkeyText: hotkeyText, stop: stop, cancel: cancel)
-        case .transcribing:
-            RecorderCancelAction(cancel: cancel)
-        case .error(.microphonePermissionRequired):
-            RecorderRecoveryStrip(title: "Grant Access", action: openMicrophoneSettings)
-        default:
-            EmptyView()
+    var isSuccess: Bool {
+        switch self {
+        case .pasted, .copied: true
+        default: false
         }
     }
 
-    private var statusDotColor: Color {
-        switch phase {
-        case .recording: RecorderTheme.statusRecording
-        case .transcribing: Color(red: 0.42, green: 0.76, blue: 0.95)
-        case .inserted: RecorderTheme.statusInserted
-        case .error: Color(red: 0.93, green: 0.38, blue: 0.34)
-        default: Color.white.opacity(0.24)
-        }
-    }
-
-    private var pulseStyle: RecorderStatusDot.PulseStyle? {
-        switch phase {
-        case .recording: .recording
-        case .transcribing: .transcribing
+    var action: String? {
+        switch self {
+        case .learned: "Undo"
+        case .missed(_, true): "Copy"
+        case .problem(_, let action): action
         default: nil
         }
     }
-
-    private func insertedTitle(for outcome: InsertionOutcome) -> String {
-        switch outcome {
-        case .pasted:
-            return "Pasted"
-        case .notLanded:
-            return "Didn't land. It's on your clipboard, press ⌘V."
-        }
-    }
-
-    private func insertionTargetName(for outcome: InsertionOutcome) -> String? {
-        guard outcome == .pasted,
-              let insertionTargetName,
-              !insertionTargetName.isEmpty else {
-            return nil
-        }
-
-        return insertionTargetName
-    }
-
-    private func insertionTargetIcon(for outcome: InsertionOutcome) -> NSImage? {
-        outcome == .notLanded ? nil : insertionTargetIcon
-    }
 }
 
-private struct RecorderStatusDot: View {
-    enum PulseStyle {
-        case recording
-        case transcribing
+/// All display coordinates here are AppKit points. The faux center on an unnotched display
+/// preserves the same spacing without applying any mask to that display.
+struct RecorderPanelGeometry {
+    static let shoulder: CGFloat = 8
+    let centerX: CGFloat
+    let topY: CGFloat
+    let width: CGFloat
+    let earHeight: CGFloat
 
-        var period: Double {
-            switch self {
-            case .recording: 1.3
-            case .transcribing: 1.9
-            }
-        }
-
-        var scaleAmplitude: CGFloat {
-            switch self {
-            case .recording: 0.11
-            case .transcribing: 0.07
-            }
-        }
-
-        var shadowRadius: (low: CGFloat, high: CGFloat) {
-            switch self {
-            case .recording: (4, 14)
-            case .transcribing: (3, 9)
-            }
-        }
-
-        var shadowOpacity: (low: Double, high: Double) {
-            switch self {
-            case .recording: (0.32, 0.82)
-            case .transcribing: (0.26, 0.58)
-            }
-        }
-    }
-
-    let color: Color
-    let pulseStyle: PulseStyle?
-
-    var body: some View {
-        if let pulseStyle {
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: false)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                let phase = (sin(t * (2 * .pi / pulseStyle.period)) + 1) / 2
-                let scale = 1.0 + pulseStyle.scaleAmplitude * CGFloat(phase)
-                let shadowRadius = lerp(pulseStyle.shadowRadius.low, pulseStyle.shadowRadius.high, CGFloat(phase))
-                let shadowOpacity = lerp(pulseStyle.shadowOpacity.low, pulseStyle.shadowOpacity.high, phase)
-
-                Circle()
-                    .fill(color)
-                    .frame(width: 8, height: 8)
-                    .shadow(color: color.opacity(shadowOpacity), radius: shadowRadius)
-                    .scaleEffect(scale)
-            }
+    init(screen: CGRect, safeTop: CGFloat = 0, left: CGRect? = nil, right: CGRect? = nil) {
+        topY = screen.maxY
+        if safeTop > 0, let left, let right, !left.isEmpty, !right.isEmpty, left.maxX < right.minX {
+            centerX = (left.maxX + right.minX) / 2
+            width = right.minX - left.maxX + 92
+            earHeight = safeTop
         } else {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-                .shadow(color: color.opacity(0.30), radius: 4)
+            centerX = screen.midX
+            width = 300
+            earHeight = 28
         }
     }
 
-    private func lerp<T: BinaryFloatingPoint>(_ a: T, _ b: T, _ t: T) -> T {
-        a + (b - a) * t
+    var frame: CGRect {
+        CGRect(x: centerX - width / 2 - Self.shoulder, y: topY - earHeight - 55,
+               width: width + 2 * Self.shoulder, height: earHeight + 55)
     }
 }
 
-private struct RecorderStateLabel: View {
-    let title: String
-    let subtitle: String?
+@MainActor
+final class RecorderPanelView: NSView {
+    override var isFlipped: Bool { true }
 
-    init(title: String, subtitle: String? = nil) {
-        self.title = title
-        self.subtitle = subtitle
+    private static let ink = NSColor(srgbRed: 0.949, green: 0.949, blue: 0.949, alpha: 1)
+    private final class NoticeButton: NSButton {
+        var textLine: CTLine?
+        override var isFlipped: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func draw(_ dirtyRect: NSRect) {
+            guard let textLine else { return }
+            RecorderPanelView.drawLine(textLine, at: bounds.midX - RecorderPanelView.lineWidth(textLine) / 2,
+                                       midY: bounds.midY, font: RecorderPanelView.buttonFont)
+        }
+    }
+    private static let buttonFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private let noticeButton = NoticeButton()
+    var button: NSButton { noticeButton }
+    var onAction: (() -> Void)?
+    var geometry = RecorderPanelGeometry(screen: .zero)
+    var reduceMotion = false
+    var increaseContrast = false
+    var stillOwnsCopy = false {
+        didSet { if oldValue != stillOwnsCopy { setAccessibilityLabel(spokenLabel) } }
+    }
+    var level: CGFloat = 0
+    var elapsed: TimeInterval = 0
+
+    private(set) var state: RecorderPanelState = .hidden
+    var spokenLabel: String {
+        if case .missed = state, stillOwnsCopy { return state.label + " It's on your clipboard, press Command V." }
+        return state.label
+    }
+    private var previous: RecorderPanelState = .hidden
+    private var changedAt: TimeInterval = 0
+    private var previousChangedAt: TimeInterval = 0
+    private var now: TimeInterval = 0
+    private var fromHeight: CGFloat = 0
+    private var fromLevel: CGFloat = 0
+    private var listeningAt: TimeInterval = 0
+    private var previousElapsed: TimeInterval = 0
+    private var progress: Double { max(0, now - changedAt) }
+    private var targetHeight: CGFloat { height(for: state) }
+    private var shapeHeight: CGFloat {
+        if reduceMotion { return max(targetHeight, progress < 0.15 ? fromHeight : 0) }
+        let t = min(1, progress / 0.35)
+        let remaining = t == 1 ? 0 : (1 + 8 * t) * exp(-8 * t)
+        return targetHeight + (fromHeight - targetHeight) * remaining
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: subtitle == nil ? 0 : 2) {
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.94))
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 10.5
+        button.target = self
+        button.action = #selector(performAction)
+        button.isHidden = true
+        addSubview(button)
+    }
 
-            if let subtitle {
-                Text(subtitle)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(RecorderTheme.mutedText)
+    required init?(coder: NSCoder) { nil }
+
+    func present(_ next: RecorderPanelState, at time: TimeInterval) {
+        guard next != state else { return }
+        now = time
+        fromHeight = state == .hidden && next != .hidden ? geometry.earHeight - 4 : shapeHeight
+        fromLevel = level
+        previousElapsed = elapsed
+        previous = state
+        previousChangedAt = changedAt
+        state = next
+        changedAt = time
+        if next == .listening { listeningAt = time }
+        setAccessibilityElement(next != .hidden)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(spokenLabel)
+        if let action = next.action {
+            let line = Self.textLine(action, font: Self.buttonFont)
+            noticeButton.textLine = line
+            noticeButton.needsDisplay = true
+            button.setAccessibilityLabel(action)
+            let width = ceil(Self.lineWidth(line)) + 18
+            button.frame = CGRect(x: bounds.width - RecorderPanelGeometry.shoulder - 15 - width,
+                                  y: geometry.earHeight + 2, width: width, height: 21)
+        }
+        advance(to: time)
+    }
+
+    @discardableResult
+    func advance(to time: TimeInterval) -> Bool {
+        now = time
+        button.isHidden = state.action == nil || shapeHeight < button.frame.maxY + 2
+        if !button.isHidden {
+            button.alphaValue = min(1, progress / 0.15)
+            button.layer?.backgroundColor = NSColor(white: increaseContrast ? 0.26 : 0.12, alpha: 1).cgColor
+        }
+        needsDisplay = true
+        return progress < (reduceMotion ? 0.15 : 0.35) || (!reduceMotion && (state == .listening || state == .transcribing))
+    }
+
+    var canHitButton: Bool { !button.isHidden && button.alphaValue > 0.5 }
+
+    func hitButton(at point: CGPoint) -> Bool {
+        let rect = button.frame
+        guard canHitButton, rect.contains(point) else { return false }
+        let radius = rect.height / 2
+        let x = min(max(point.x, rect.minX + radius), rect.maxX - radius)
+        return hypot(point.x - x, point.y - rect.midY) <= radius
+    }
+
+    @objc private func performAction() {
+        guard canHitButton else { return }
+        onAction?()
+    }
+
+    func hideImmediately() {
+        state = .hidden
+        previous = .hidden
+        fromHeight = 0
+        button.isHidden = true
+        setAccessibilityElement(false)
+        needsDisplay = true
+    }
+
+    private func height(for state: RecorderPanelState) -> CGFloat {
+        switch state {
+        case .hidden: 0
+        case .learned, .problem, .missed: geometry.earHeight + 35
+        default: geometry.earHeight
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        NSColor.clear.setFill()
+        dirtyRect.fill(using: .copy)
+        guard shapeHeight > 0.1 else { return }
+        let fade = min(1, progress / 0.15)
+        let context = NSGraphicsContext.current!.cgContext
+        context.saveGState()
+        if reduceMotion && (state == .hidden || previous == .hidden) {
+            context.setAlpha(state == .hidden ? 1 - fade : fade)
+        }
+        NSColor.black.setFill()
+        let s = RecorderPanelGeometry.shoulder
+        let right = bounds.width - s
+        let h = shapeHeight
+        let r = min(h / 2, 11 + 7 * max(0, min(1, (h - geometry.earHeight) / 35)))
+        let path = NSBezierPath()
+        path.move(to: .zero)
+        path.curve(to: CGPoint(x: s, y: s), controlPoint1: CGPoint(x: s * 0.55, y: 0),
+                   controlPoint2: CGPoint(x: s, y: s * 0.45))
+        path.line(to: CGPoint(x: s, y: h - r))
+        path.curve(to: CGPoint(x: s + r, y: h), controlPoint1: CGPoint(x: s, y: h - r * 0.45),
+                   controlPoint2: CGPoint(x: s + r * 0.45, y: h))
+        path.line(to: CGPoint(x: right - r, y: h))
+        path.curve(to: CGPoint(x: right, y: h - r), controlPoint1: CGPoint(x: right - r * 0.45, y: h),
+                   controlPoint2: CGPoint(x: right, y: h - r * 0.45))
+        path.line(to: CGPoint(x: right, y: s))
+        path.curve(to: CGPoint(x: bounds.width, y: 0), controlPoint1: CGPoint(x: right, y: s * 0.45),
+                   controlPoint2: CGPoint(x: bounds.width - s * 0.55, y: 0))
+        path.close()
+        path.fill()
+        path.addClip()
+        switch (previous, state) {
+        case (.hidden, _):
+            draw(state, alpha: reduceMotion ? fade : 1)
+        case (_, .hidden) where reduceMotion:
+            draw(previous, alpha: 1 - fade, previousState: true)
+        case (.listening, .transcribing) where !reduceMotion:
+            draw(state, alpha: 1)
+        default:
+            draw(previous, alpha: 1 - fade, previousState: true)
+            draw(state, alpha: fade)
+        }
+        context.restoreGState()
+    }
+
+    private func draw(_ item: RecorderPanelState, alpha: Double, previousState: Bool = false) {
+        guard item != .hidden, alpha > 0 else { return }
+        let context = NSGraphicsContext.current!.cgContext
+        context.saveGState()
+        context.setAlpha(alpha)
+        let midY = geometry.earHeight / 2
+        let x = RecorderPanelGeometry.shoulder + 13
+        let right = bounds.width - x
+        let symbol = CGRect(x: x, y: midY - 7.5, width: 15, height: 15)
+        let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+        let rightAlpha: Double
+        if !reduceMotion, (previous == .transcribing || previous == .listening), state.isSuccess {
+            rightAlpha = previousState ? max(0, 1 - progress / 0.075) : min(1, max(0, (progress - 0.075) / 0.075))
+        } else {
+            rightAlpha = alpha
+        }
+        switch item {
+        case .listening, .transcribing:
+            let age = previousState ? max(0, now - previousChangedAt) : progress
+            drawRecorderMeter(at: CGPoint(x: x, y: midY), level: previousState ? fromLevel : level,
+                             listeningTime: now - listeningAt, transitionTime: age,
+                             rippling: item == .transcribing, fromLevel: fromLevel,
+                             reduced: reduceMotion, color: Self.ink)
+            context.setAlpha(rightAlpha)
+            let total = Int((previousState ? previousElapsed : elapsed).rounded(.down))
+            let timer = String(format: "%d:%02d", total / 60, total % 60)
+            drawText(timer, at: right, midY: midY, font: mono,
+                     color: Self.ink.withAlphaComponent(increaseContrast ? 1 : 0.68), trailing: true)
+        case .pasted, .copied:
+            drawRecorderTick(in: symbol, progress: reduceMotion || previousState ? 1 : min(1, progress / 0.20), color: Self.ink)
+            context.setAlpha(rightAlpha)
+            if case .pasted(let icon) = item {
+                icon?.draw(in: CGRect(x: right - 15, y: symbol.minY, width: 15, height: 15),
+                           from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            } else {
+                drawText("Copied", at: right + 5, midY: midY, font: .systemFont(ofSize: 10.5, weight: .medium), trailing: true)
             }
-        }
-    }
-}
-
-private struct RecorderInsertionLabel: View {
-    let title: String
-    let targetName: String?
-    let targetIcon: NSImage?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.94))
-                .lineLimit(1)
-
-            if let targetName {
-                Text("to")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(RecorderTheme.mutedText)
-                    .lineLimit(1)
-
-                if let targetIcon {
-                    Image(nsImage: targetIcon)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: 14, height: 14)
-                        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-                }
-
-                Text(targetName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+        case .learned, .missed, .problem:
+            if case .learned = item {
+                let star = NSImage(systemSymbolName: "star", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))?
+                    .withSymbolConfiguration(.init(paletteColors: [Self.ink]))
+                star?.draw(in: symbol, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            } else {
+                drawText("!", at: x + 1, midY: midY, font: mono)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-private struct RecorderActionStrip: View {
-    let hotkeyText: String
-    let stop: () -> Void
-    let cancel: () -> Void
-
-    var body: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 8) {
-                Button("Stop", action: stop)
-                    .buttonStyle(RecorderRailButtonStyle(weight: .semibold, color: .white.opacity(0.88)))
-
-                RecorderKeyBadge(text: hotkeyText)
+            let left = x + 2
+            let available = (item.action == nil ? right - 2 : button.frame.minX - 10) - left
+            let font = NSFont.systemFont(ofSize: 12.5)
+            let mid = geometry.earHeight + 12.5
+            if case .learned(let word) = item {
+                let lead = "Learned "
+                let line = Self.textLine(lead, font: font)
+                let prefix = Self.lineWidth(line) + 4
+                Self.drawLine(line, at: left, midY: mid, font: font)
+                drawText(word, at: left + prefix, midY: mid, font: .systemFont(ofSize: 12.5, weight: .semibold),
+                         width: available - prefix)
+            } else {
+                drawText(item.label, at: left, midY: mid, font: font, width: available)
             }
-
-            Rectangle()
-                .fill(Color.white.opacity(0.11))
-                .frame(width: 1, height: 20)
-
-            Button("Cancel", action: cancel)
-            .buttonStyle(RecorderRailButtonStyle(weight: .medium, color: .white.opacity(0.50)))
+            if case .missed = item, stillOwnsCopy {
+                let prefix = Self.lineWidth(Self.textLine(item.label, font: font)) + 6
+                drawText("It's on your clipboard, press ⌘V.", at: left + prefix, midY: mid, font: font,
+                         color: Self.ink.withAlphaComponent(increaseContrast ? 1 : 0.70), width: available - prefix)
+            }
+        case .hidden: break
         }
-        .frame(height: 38)
+        context.restoreGState()
     }
-}
 
-private struct RecorderCancelAction: View {
-    let cancel: () -> Void
-
-    var body: some View {
-        Button("Cancel", action: cancel)
-        .buttonStyle(RecorderRailButtonStyle(weight: .medium, color: .white.opacity(0.62)))
-        .frame(height: 38)
+    private func drawText(_ value: String, at x: CGFloat, midY: CGFloat, font: NSFont, color: NSColor = ink,
+                          trailing: Bool = false, width: CGFloat? = nil) {
+        let line = Self.textLine(value, font: font, color: color)
+        let length = Self.lineWidth(line)
+        if let width, width < length {
+            guard width > 0, let truncated = CTLineCreateTruncatedLine(
+                line, width, .end, Self.textLine("…", font: font, color: color)) else { return }
+            Self.drawLine(truncated, at: x, midY: midY, font: font)
+        } else {
+            Self.drawLine(line, at: trailing ? x - length : x, midY: midY, font: font)
+        }
     }
-}
 
-private struct RecorderRecoveryStrip: View {
-    let title: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(title, action: action)
-            .buttonStyle(RecorderRecoveryButtonStyle())
-            .frame(height: 38)
+    private static func textLine(_ text: String, font: NSFont, color: NSColor = ink) -> CTLine {
+        CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color]))
     }
-}
 
-private struct RecorderRecoveryButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.94))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(configuration.isPressed ? 0.13 : 0.10),
-                                Color.white.opacity(configuration.isPressed ? 0.07 : 0.045),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(Color.white.opacity(configuration.isPressed ? 0.16 : 0.12), lineWidth: 1)
-                    )
-            )
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
+    private static func lineWidth(_ line: CTLine) -> CGFloat { CTLineGetTypographicBounds(line, nil, nil, nil) }
 
-private struct RecorderRailButtonStyle: ButtonStyle {
-    let weight: Font.Weight
-    let color: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 15, weight: weight))
-            .foregroundStyle(color)
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-private struct RecorderKeyBadge: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.82))
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.black.opacity(0.34), Color.white.opacity(0.06)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                    )
-            )
+    private static func drawLine(_ line: CTLine, at x: CGFloat, midY: CGFloat, font: NSFont) {
+        let context = NSGraphicsContext.current!.cgContext
+        context.saveGState()
+        context.translateBy(x: x, y: midY + (font.ascender + font.descender) / 2)
+        context.scaleBy(x: 1, y: -1)
+        context.textMatrix = .identity
+        context.textPosition = .zero
+        CTLineDraw(line, context)
+        context.restoreGState()
     }
 }

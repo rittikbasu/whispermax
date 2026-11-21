@@ -59,7 +59,13 @@ public struct Dictation<Insertion> {
             return nil
         }
 
-        let insertion = try await insert(text)
+        let insertion: Insertion
+        do {
+            insertion = try await insert(text)
+        } catch {
+            if !(error is CancellationError) { save(audio, raw, text, nil) }
+            throw error
+        }
         save(audio, raw, text, insertion)
         return insertion
     }

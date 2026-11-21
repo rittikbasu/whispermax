@@ -59,6 +59,7 @@ func decodesLegacyInsertionMethods() throws {
     decoder.dateDecodingStrategy = .iso8601
     let legacy: [(String, InsertionOutcome)] = [
         ("accessibility", .pasted), ("clipboard", .pasted), ("copied", .notLanded),
+        ("pasted", .pasted), ("notLanded", .notLanded), ("copiedWithoutTarget", .copied), ("notSent", .notSent),
         ("Direct Insert", .pasted), ("Clipboard Fallback", .pasted), ("Copied to Clipboard", .notLanded),
     ]
     for (method, expected) in legacy {
