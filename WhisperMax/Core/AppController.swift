@@ -76,13 +76,15 @@ enum SidebarSelection: String, CaseIterable {
 struct PendingTranscriptDeletion: Equatable {
     let token = UUID()
     let entries: [Library.DeletedTranscript]
+    var restoreFailed = false
 
     var count: Int {
         entries.count
     }
 
     var title: String {
-        count == 1 ? "Transcript deleted" : "\(count) transcripts deleted"
+        if restoreFailed { return count == 1 ? "Couldn’t restore transcript" : "Couldn’t restore \(count) transcripts" }
+        return count == 1 ? "Transcript deleted" : "\(count) transcripts deleted"
     }
 }
 
@@ -120,6 +122,7 @@ final class AppController {
     private var stopSignal: StopSignal?
     private weak var disconnectedStop: StopSignal?
     private var pendingDeleteResetTask: Task<Void, Never>?
+    @ObservationIgnored private var deletionNoticeHeld = false
     private var pendingPhaseResetTask: Task<Void, Never>?
 
     var phase: RecordingPhase = .loadingModel {
@@ -951,7 +954,8 @@ final class AppController {
         guard let pendingTranscriptDeletion else { return }
         guard library.restore(pendingTranscriptDeletion.entries, retention: historyRetention, limit: legacyHistoryLimit) else {
             pendingDeleteResetTask?.cancel()
-            historyStorageMessage = "Could not restore the transcript. Try again."
+            pendingDeleteResetTask = nil
+            self.pendingTranscriptDeletion?.restoreFailed = true
             return
         }
         updateHistoryStorageStatus()
@@ -979,18 +983,27 @@ final class AppController {
         pendingDeleteResetTask?.cancel()
         pendingDeleteResetTask = nil
         pendingTranscriptDeletion = nil
+        deletionNoticeHeld = false
+    }
+
+    func holdDeletionNotice(_ held: Bool) {
+        guard pendingTranscriptDeletion != nil, held != deletionNoticeHeld else { return }
+        deletionNoticeHeld = held
+        guard pendingDeleteResetTask != nil else { return } // A failed restore stays available for Retry.
+        if held { pendingDeleteResetTask?.cancel() }
+        else { schedulePendingDeletionDismissal() }
     }
 
     private func schedulePendingDeletionDismissal() {
         pendingDeleteResetTask?.cancel()
         pendingDeleteResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(4.25))
+            guard self?.deletionNoticeHeld == false else { return }
+            try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled else {
                 return
             }
 
-            self?.pendingTranscriptDeletion = nil
-            self?.pendingDeleteResetTask = nil
+            self?.discardPendingDeletion()
         }
     }
 

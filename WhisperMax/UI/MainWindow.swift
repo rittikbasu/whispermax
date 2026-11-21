@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MainWindow: View {
     @Environment(AppController.self) private var controller
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var fixedDate: Date?
     @State private var today = Date()
     var scene = HistoryScene()
@@ -55,23 +56,32 @@ struct MainWindow: View {
                     }
                     .padding(10).background(WindowStyle.raised, in: WindowStyle.row)
                 }
-                if let deletion = controller.pendingTranscriptDeletion {
-                    HStack(spacing: 12) {
-                        Text(deletion.title)
-                        Button("Undo", action: controller.undoPendingDeletion)
-                            .keyboardShortcut("z", modifiers: .command)
-                    }
-                    .padding(10)
-                    .background(WindowStyle.raised, in: WindowStyle.row)
-                }
             }
             .font(WindowStyle.small)
             .padding(16)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                if let deletion = controller.pendingTranscriptDeletion {
+                    DeletionNotice(deletion: deletion, undo: controller.undoPendingDeletion,
+                                   interaction: controller.holdDeletionNotice)
+                        .transition(reduceMotion ? .opacity : .offset(y: 5).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: reduceMotion ? 0.12 : 0.18), value: controller.pendingTranscriptDeletion != nil)
+        }
+        .onChange(of: controller.pendingTranscriptDeletion?.title) { _, _ in
+            if let deletion = controller.pendingTranscriptDeletion, let window = NSApp.keyWindow {
+                NSAccessibility.post(element: window, notification: .announcementRequested,
+                                     userInfo: [.announcement: deletion.title + (deletion.restoreFailed ? ". Try again." : ". Undo available."),
+                                                .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
             .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))) { _ in today = Date() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             if (notification.object as? NSWindow)?.toolbar?.identifier == "MainWindow" {
+                controller.holdDeletionNotice(false)
                 controller.isSearchingHistory = false
             }
         }
@@ -127,6 +137,55 @@ struct MainWindow: View {
             scene.searchCompleted?(results)
 #endif
         }
+    }
+}
+
+private struct DeletionNotice: View {
+    let deletion: PendingTranscriptDeletion
+    let undo: () -> Void
+    let interaction: (Bool) -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ScaledMetric(relativeTo: .callout) private var size: CGFloat = 13
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+    private enum Element: Hashable { case message, action }
+    @AccessibilityFocusState private var reading: Element?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(deletion.title)
+                .font(.system(size: size))
+                .foregroundStyle(WindowStyle.primary)
+                .accessibilityFocused($reading, equals: .message)
+            Spacer(minLength: 14)
+            Button(action: undo) {
+                Label(deletion.restoreFailed ? "Try again" : "Undo", systemImage: "arrow.uturn.backward")
+                    .labelStyle(.titleAndIcon)
+                    .font(.system(size: size, weight: .medium))
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
+                    .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focused($focused)
+            .keyboardShortcut("z", modifiers: .command)
+            .help("Undo deletion (⌘Z)")
+            .accessibilityLabel(deletion.restoreFailed ? "Retry restoring transcripts" : "Undo deletion")
+            .accessibilityFocused($reading, equals: .action)
+        }
+        .padding(.vertical, 8)
+        .overlay(alignment: .top) {
+            Rectangle().fill(contrast == .increased ? WindowStyle.tertiary : WindowStyle.future)
+                .frame(height: 1).allowsHitTesting(false).accessibilityHidden(true)
+        }
+        .frame(maxWidth: WindowStyle.width)
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity)
+        .background(WindowStyle.background)
+        .onHover { hovered = $0 }
+        .onChange(of: hovered || focused || reading != nil) { _, active in interaction(active) }
+        .onDisappear { interaction(false) }
     }
 }
 

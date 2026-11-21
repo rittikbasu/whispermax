@@ -249,6 +249,30 @@ enum RenderMode {
         let png = bitmap.representation(using: .png, properties: [:])!
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
         chrome.checkGeometry(window: window, settings: scene.page == .settings, searching: scene.search != nil)
+        if scene.name == "history-hovered", CommandLine.arguments.contains("--whispermax-deletion-timing") {
+            let original = Library(directory: scratch).load()
+            controller.deleteEntry(original[0])
+            controller.holdDeletionNotice(true)
+            controller.deleteEntry(original[1])
+            RunLoop.main.run(until: Date().addingTimeInterval(8.25))
+            precondition(controller.pendingTranscriptDeletion?.count == 2)
+            frame.layoutSubtreeIfNeeded()
+            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("history-undo.png"))
+            let database = scratch.appendingPathComponent("history.sqlite3")
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
+            controller.undoPendingDeletion()
+            precondition(controller.pendingTranscriptDeletion?.restoreFailed == true && controller.historyCount == original.count - 2)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
+            controller.undoPendingDeletion()
+            precondition(controller.pendingTranscriptDeletion == nil && Library(directory: scratch).load() == original)
+            controller.deleteEntry(original[0])
+            controller.holdDeletionNotice(true)
+            controller.holdDeletionNotice(false)
+            runLoop(timeout: 10) { controller.pendingTranscriptDeletion == nil }
+            precondition(Library(directory: scratch).load() == Array(original.dropFirst()))
+            print("History: grouped deletion stayed available while held, Undo restored both in order, released notice expired")
+        }
         if scene.name == "window-wide" {
             for width: CGFloat in [560, 680, 960] {
                 var next = window.frame

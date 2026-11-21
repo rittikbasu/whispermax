@@ -19,7 +19,7 @@ struct HistoryRow: View {
     @ScaledMetric(relativeTo: .caption) private var timeSize: CGFloat = 11.5
     @FocusState private var editing: Bool
     @FocusState private var focusedAction: Action?
-    private enum Action { case copy, fix }
+    private enum Action { case copy, fix, delete }
 
     private var range: NSRange? { selection ?? scene.correction }
     private var raised: Bool { hovered || scene.hovered != nil || range != nil || choosingWords || focusedAction != nil }
@@ -69,7 +69,7 @@ struct HistoryRow: View {
                             .foregroundStyle(WindowStyle.tertiary)
                     }
                     Spacer(minLength: 8)
-                    if range == nil {
+                    if range == nil && !choosingWords {
                         HStack(spacing: 14) {
                             Button("Fix a Word…", action: beginChoosing)
                                 .focusable()
@@ -77,10 +77,14 @@ struct HistoryRow: View {
                                 .opacity(focusedAction == .fix ? 1 : 0)
                             Button("Copy") { controller.copy(entry) }
                                 .focused($focusedAction, equals: .copy)
+                            Button("Delete", role: .destructive) { controller.deleteEntry(entry) }
+                                .foregroundStyle(raised ? WindowStyle.secondary : WindowStyle.tertiary)
+                                .focused($focusedAction, equals: .delete)
+                                .accessibilityLabel("Delete transcript")
+                                .help("Delete this transcript")
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(WindowStyle.secondary)
-                        .opacity(raised ? 1 : 0)
                     }
                 }
                 .font(.system(size: smallSize))
