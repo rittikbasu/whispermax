@@ -5,7 +5,8 @@ import ServiceManagement
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let controller = AppController()
-    private lazy var menuBar = MenuBar(controller: controller)
+    let updates = AppUpdateController()
+    private lazy var menuBar = MenuBar(controller: controller, updates: updates)
     var openWindow: ((Bool) -> Void)? { didSet { menuBar.openWindow = openWindow } }
 
     private var hotkeyMonitor: GlobalHotkeyMonitor?
@@ -54,7 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.hotkeyConfigurationDidChange = { [weak self] in self?.hotkeyMonitor?.refreshModifierTapMonitoring() }
         controller.shortcutScopeDidChange = { [weak self] in self?.hotkeyMonitor?.resetTapSequence() }
 
-        LoginItem.main.applyFirstLaunchDefault(defaults: .standard, directory: ModelLocator.appSupportDirectory)
+#if !DEBUG
+        controller.launchStorageDidLoad = { [weak self] in self?.updates.start() }
+#endif
         controller.launch()
         hotkeyMonitor?.start()
     }
@@ -114,11 +117,15 @@ struct LoginItem {
         status == .requiresApproval ? openSettings : nil
     }
 
-    private static let handled = "OpenAtLoginDefaultHandled"
+    private static let handled = ReleaseStorageMigration.loginDefaultHandled
 
     static var main: Self {
+#if DEBUG
+        return Self(status: { .notFound }, register: {}, unregister: {}, openSettings: {})
+#else
         let service = SMAppService.mainApp
         return Self(status: { service.status }, register: service.register, unregister: service.unregister)
+#endif
     }
 
     func applyFirstLaunchDefault(defaults: UserDefaults, directory: URL) {
@@ -126,7 +133,8 @@ struct LoginItem {
         defaults.set(true, forKey: Self.handled)
         let preferences = ["ShortcutModifier", "HistoryRetention", "HistoryRetentionLimit", "LearnFromCorrections", "RestoreClipboard"]
         let data = ["onboarding-complete", "history.sqlite3", "history.jsonl", "history.json", "history-migrated.json",
-                    "daily-totals.json", "daily-totals-retry.json", "Recordings", "word-dictionary.json", "audio-input-preference.json"]
+                    "daily-totals.json", "daily-totals-retry.json", "Recordings", "word-dictionary.json", "audio-input-preference.json",
+                    "insertion-policy.json", "learning.json"]
         guard !preferences.contains(where: { defaults.object(forKey: $0) != nil }),
               !data.contains(where: { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }),
               status() == .notRegistered else { return }

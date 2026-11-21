@@ -4,7 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TRIAL_BUNDLE_ID="com.whispermax.fluid-speech-pro-trial"
 TRIAL_SUPPORT_DIR="$HOME/Library/Application Support/WhisperMax Fluid Speech Pro Trial"
-PROJECT_BUNDLE_ID="$(awk '/PRODUCT_BUNDLE_IDENTIFIER:/ { print $2; exit }' "$ROOT_DIR/project.yml")"
+PROJECT_BUNDLE_ID="$(awk '
+  /^    Debug:/ { debug = 1; next }
+  /^    [^ ]/ { debug = 0 }
+  debug && /^      PRODUCT_BUNDLE_IDENTIFIER:/ { print $2; exit }
+' "$ROOT_DIR/project.yml")"
 
 if [[ "$PROJECT_BUNDLE_ID" != "$TRIAL_BUNDLE_ID" ]]; then
   echo "Refusing to reset or launch: this is not the isolated Fluid Speech Pro trial project." >&2

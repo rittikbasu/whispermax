@@ -6,19 +6,32 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    PRODUCT_NAME: whispermax-fluid-speech-pro-trial
-    PRODUCT_BUNDLE_IDENTIFIER: com.whispermax.fluid-speech-pro-trial
+    PRODUCT_NAME: whispermax
+    PRODUCT_BUNDLE_IDENTIFIER: com.whispermax.app
     MARKETING_VERSION: 0.1.7
-    CURRENT_PROJECT_VERSION: 9001
+    CURRENT_PROJECT_VERSION: 9002
     VERSIONING_SYSTEM: apple-generic
     CODE_SIGN_ENTITLEMENTS: WhisperMax/WhisperMax.entitlements
     SWIFT_VERSION: 6.0
     MACOSX_DEPLOYMENT_TARGET: "26.0"
     ENABLE_DEBUG_DYLIB: NO
     GENERATE_INFOPLIST_FILE: NO
-    INFOPLIST_FILE: WhisperMax/Info.plist
+    REGISTER_PRODUCT_WITH_LAUNCH_SERVICES: NO
     CLANG_CXX_LANGUAGE_STANDARD: "gnu++20"
+  configs:
+    Debug:
+      PRODUCT_NAME: whispermax-fluid-speech-pro-trial
+      PRODUCT_BUNDLE_IDENTIFIER: com.whispermax.fluid-speech-pro-trial
+      CURRENT_PROJECT_VERSION: 9001
+      OTHER_LDFLAGS: "$(inherited) -Wl,-dead_strip_dylibs"
+    Release:
+      ARCHS: arm64
+      ONLY_ACTIVE_ARCH: NO
+      ENABLE_HARDENED_RUNTIME: YES
 packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.9.1
   Engine:
     path: Engine
   FluidAudio:
@@ -31,8 +44,15 @@ targets:
     settings:
       base:
         SWIFT_OBJC_BRIDGING_HEADER: WhisperMax/Audio/AudioInputDeviceListeners.h
+      configs:
+        Debug:
+          INFOPLIST_FILE: WhisperMax/Info.plist
+        Release:
+          INFOPLIST_FILE: WhisperMax/Info-Release.plist
     sources:
       - path: WhisperMax
+        excludes: [Info.plist, Info-Release.plist]
     dependencies:
+      - package: Sparkle
       - package: Engine
       - package: FluidAudio

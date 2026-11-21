@@ -2,93 +2,91 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-DIST_DIR="$ROOT_DIR/dist"
+source "$ROOT_DIR/Scripts/verify-release-app.sh"
+DIST_DIR="$ROOT_DIR/dist/release"
 DOCS_DIR="$ROOT_DIR/docs"
-RELEASE_NOTES_DIR="$DOCS_DIR/releases"
+if [[ $# -ne 1 || "$1" != --release ]]; then
+  echo "Usage: $0 --release (signs a release ZIP and writes dist/release/appcast.xml for review)" >&2
+  exit 2
+fi
 
-PRODUCT_NAME="$(sed -n 's/^    PRODUCT_NAME: //p' "$ROOT_DIR/project.yml" | head -n 1)"
-VERSION="$(sed -n 's/^    MARKETING_VERSION: //p' "$ROOT_DIR/project.yml" | head -n 1)"
-PRODUCT_BUNDLE_IDENTIFIER="$(sed -n 's/^    PRODUCT_BUNDLE_IDENTIFIER: //p' "$ROOT_DIR/project.yml" | head -n 1)"
-
-if [[ "$PRODUCT_NAME" != "whispermax" || "$PRODUCT_BUNDLE_IDENTIFIER" != "com.whispermax.app" ]]; then
-  echo "Refusing to update the production appcast from an experimental or separately identified build." >&2
+VERSION="$(release_yaml_value MARKETING_VERSION)"
+BUILD_NUMBER="$(release_yaml_value CURRENT_PROJECT_VERSION)"
+if [[ "$(release_yaml_value PRODUCT_NAME)" != whispermax || "$(release_yaml_value PRODUCT_BUNDLE_IDENTIFIER)" != com.whispermax.app ||
+      -z "$VERSION" || "$BUILD_NUMBER" != <-> ]] || (( BUILD_NUMBER <= 7 )); then
+  echo "Refusing to generate an appcast from a separately identified or older build." >&2
   exit 1
 fi
 
-if [[ -z "$PRODUCT_NAME" || -z "$VERSION" ]]; then
-  echo "Failed to read PRODUCT_NAME or MARKETING_VERSION from project.yml" >&2
-  exit 1
-fi
-
-RELEASE_NAME="${PRODUCT_NAME}-v${VERSION}-macos"
+RELEASE_NAME="whispermax-v${VERSION}-macos"
 ARCHIVE_PATH="$DIST_DIR/${RELEASE_NAME}.zip"
-RELEASE_NOTES_PATH="$RELEASE_NOTES_DIR/v${VERSION}.md"
-DOWNLOAD_URL_PREFIX="https://github.com/rittikbasu/whispermax/releases/download/v${VERSION}/"
-FULL_RELEASE_NOTES_URL="https://github.com/rittikbasu/whispermax/releases/tag/v${VERSION}"
+RELEASE_NOTES_PATH="$DOCS_DIR/releases/v${VERSION}.md"
 PRODUCT_LINK="https://github.com/rittikbasu/whispermax"
-
-require_command() {
-  local command_name="$1"
-  if ! command -v "$command_name" >/dev/null 2>&1; then
-    echo "Missing required command: $command_name" >&2
-    exit 1
-  fi
-}
-
-if [[ ! -f "$ARCHIVE_PATH" ]]; then
-  echo "Missing release archive: $ARCHIVE_PATH" >&2
-  echo "Run ./Scripts/package-release.sh first." >&2
+DOWNLOAD_URL_PREFIX="$PRODUCT_LINK/releases/download/v${VERSION}/"
+FULL_RELEASE_NOTES_URL="$PRODUCT_LINK/releases/tag/v${VERSION}"
+if [[ ! -f "$ARCHIVE_PATH" || ! -f "$DIST_DIR/${RELEASE_NAME}.sha256" ]]; then
+  echo "Package the signed app with ./Scripts/package-release.sh --release <app> first." >&2
   exit 1
 fi
-
-find_generate_appcast_bin() {
-  if [[ -n "${WHISPERMAX_GENERATE_APPCAST_BIN:-}" && -x "${WHISPERMAX_GENERATE_APPCAST_BIN}" ]]; then
-    echo "${WHISPERMAX_GENERATE_APPCAST_BIN}"
-    return 0
-  fi
-
-  local candidate
-  while IFS= read -r candidate; do
-    if [[ -x "$candidate" ]]; then
-      echo "$candidate"
-      return 0
-    fi
-  done < <(find "$HOME/Library/Developer/Xcode/DerivedData" \
-    -path '*SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast' \
-    -type f 2>/dev/null | sort -r)
-
-  echo "Could not find Sparkle's generate_appcast binary in Xcode DerivedData." >&2
-  echo "Build whispermax once with Xcode/xcodebuild first, or set WHISPERMAX_GENERATE_APPCAST_BIN." >&2
-  exit 1
-}
-
-mkdir -p "$RELEASE_NOTES_DIR"
-
-GENERATE_APPCAST_BIN="$(find_generate_appcast_bin)"
+(cd "$DIST_DIR" && shasum -a 256 -c "${RELEASE_NAME}.sha256")
 
 TMP_DIR="$(mktemp -d)"
-cleanup() {
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
-
-cp "$ARCHIVE_PATH" "$TMP_DIR/"
-
-if [[ -f "$RELEASE_NOTES_PATH" ]]; then
-  cp "$RELEASE_NOTES_PATH" "$TMP_DIR/${RELEASE_NAME}.md"
+trap 'rm -rf "$TMP_DIR"' EXIT
+mkdir "$TMP_DIR/archive"
+ditto -x -k "$ARCHIVE_PATH" "$TMP_DIR/archive"
+APP_PATH="$TMP_DIR/archive/whispermax.app"
+verify_release_bundle "$APP_PATH" "$VERSION" "$BUILD_NUMBER"
+verify_distribution_app "$APP_PATH" "$TMP_DIR/entitlements.plist"
+GENERATE_APPCAST_BIN="${WHISPERMAX_GENERATE_APPCAST_BIN:-}"
+if [[ -z "$GENERATE_APPCAST_BIN" ]]; then
+  for candidate in "$ROOT_DIR"/build/*/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast(N) \
+    "$HOME"/Library/Developer/Xcode/DerivedData/WhisperMax-*/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast(N); do
+    if [[ -x "$candidate" ]]; then GENERATE_APPCAST_BIN="$candidate"; break; fi
+  done
+fi
+if [[ -z "$GENERATE_APPCAST_BIN" || ! -x "$GENERATE_APPCAST_BIN" ]]; then
+  echo "Set WHISPERMAX_GENERATE_APPCAST_BIN to Sparkle's generate_appcast tool." >&2
+  exit 1
 fi
 
-"$GENERATE_APPCAST_BIN" \
-  --download-url-prefix "$DOWNLOAD_URL_PREFIX" \
-  --full-release-notes-url "$FULL_RELEASE_NOTES_URL" \
-  --embed-release-notes \
-  --link "$PRODUCT_LINK" \
-  --maximum-versions 1 \
-  "$TMP_DIR" >/dev/null
+rm -rf "$TMP_DIR/archive"
+cp "$ARCHIVE_PATH" "$TMP_DIR/"
+cp "$DOCS_DIR/appcast.xml" "$TMP_DIR/appcast.xml"
+if [[ -f "$RELEASE_NOTES_PATH" ]]; then cp "$RELEASE_NOTES_PATH" "$TMP_DIR/${RELEASE_NAME}.md"; fi
 
-mkdir -p "$DOCS_DIR"
-cp "$TMP_DIR/appcast.xml" "$DOCS_DIR/appcast.xml"
+"$GENERATE_APPCAST_BIN" --download-url-prefix "$DOWNLOAD_URL_PREFIX" \
+  --full-release-notes-url "$FULL_RELEASE_NOTES_URL" --embed-release-notes --link "$PRODUCT_LINK" \
+  --versions "$BUILD_NUMBER" --maximum-versions 0 --maximum-deltas 0 "$TMP_DIR"
 
-echo "Updated $DOCS_DIR/appcast.xml"
-echo "Archive $ARCHIVE_PATH"
-echo "Feed URL https://raw.githubusercontent.com/rittikbasu/whispermax/master/docs/appcast.xml"
+# Match the signing key against the shipping public key and verify the exact ZIP before leaving a candidate.
+PUBLIC_KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$ROOT_DIR/WhisperMax/Info-Release.plist")"
+swift - "$TMP_DIR/appcast.xml" "$ARCHIVE_PATH" "$PUBLIC_KEY" "$BUILD_NUMBER" "$VERSION" \
+  "$DOWNLOAD_URL_PREFIX${RELEASE_NAME}.zip" <<'SWIFT'
+import CryptoKit
+import Foundation
+
+let args = CommandLine.arguments
+let xml = try XMLDocument(contentsOf: URL(fileURLWithPath: args[1]))
+let archive = try Data(contentsOf: URL(fileURLWithPath: args[2]), options: .mappedIfSafe)
+let sparkle = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+func value(_ item: XMLElement, _ localName: String) -> String? {
+    item.elements(forLocalName: localName, uri: sparkle).first?.stringValue
+}
+let items = try xml.nodes(forXPath: "/rss/channel/item").compactMap { $0 as? XMLElement }
+let matches = items.filter { value($0, "version") == args[4] }
+guard matches.count == 1, let item = matches.first, value(item, "shortVersionString") == args[5],
+      value(item, "minimumSystemVersion") == "26.0", value(item, "hardwareRequirements") == "arm64",
+      let enclosure = item.elements(forName: "enclosure").first,
+      enclosure.attribute(forName: "url")?.stringValue == args[6],
+      enclosure.attribute(forName: "length")?.stringValue == String(archive.count),
+      let encoded = enclosure.attribute(forLocalName: "edSignature", uri: sparkle)?.stringValue,
+      let signature = Data(base64Encoded: encoded), let publicKey = Data(base64Encoded: args[3]),
+      try Curve25519.Signing.PublicKey(rawRepresentation: publicKey).isValidSignature(signature, for: archive)
+else {
+    FileHandle.standardError.write(Data("Invalid appcast metadata or signature for the release ZIP.\n".utf8))
+    exit(1)
+}
+SWIFT
+
+mv "$TMP_DIR/appcast.xml" "$DIST_DIR/appcast.xml"
+echo "Created $DIST_DIR/appcast.xml. Review it against docs/appcast.xml before publishing."

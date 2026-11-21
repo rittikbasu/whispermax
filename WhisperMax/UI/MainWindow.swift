@@ -11,6 +11,7 @@ struct MainWindow: View {
     var chrome: MainWindowChrome?
     var renderLogin: Bool?
     var renderUpdate: (version: String, restart: () -> Void)?
+    var updates: AppUpdateController?
     @State var query = ""
     @State private var dictionaryDraft: DictionaryPage.Draft?
     @State private var historyCorrection: HistoryCorrection?
@@ -19,7 +20,17 @@ struct MainWindow: View {
 
     var body: some View {
         Group {
-            if controller.onboarding.isComplete {
+            if !controller.storageReady {
+                VStack(spacing: 12) {
+                    if let message = controller.modelFailure {
+                        Text(message).multilineTextAlignment(.center)
+                        Button("Retry", action: controller.retryModelPreparation)
+                    } else {
+                        Text("Preparing local storage…")
+                    }
+                }
+                .padding(24)
+            } else if controller.onboarding.isComplete {
                 pages
             } else {
                 OnboardingView()
@@ -126,7 +137,7 @@ struct MainWindow: View {
             .accessibilityHidden(backgroundHidden)
 
             if settings {
-                SettingsPage(renderLogin: renderLogin, update: renderUpdate)
+                SettingsPage(renderLogin: renderLogin, update: renderUpdate, updates: updates)
             } else if let results {
                 HistoryPage(now: fixedDate ?? today, scene: scene, correction: $historyCorrection, results: results,
                             awaitingSearch: results.request != request)

@@ -96,6 +96,9 @@ final class AppController {
     @ObservationIgnored private var pendingNever = 0
     private(set) var historyPreparing = false
     private let libraryDirectory: URL
+    private let defaults: UserDefaults
+    private let prepareLaunchStorage: () throws -> Void
+    private(set) var storageReady: Bool
     private let isRender: Bool
     private var recordingPlayer: AVAudioPlayer?
     private let wordDictionaryStore: WordDictionaryStore
@@ -108,7 +111,7 @@ final class AppController {
         directory: libraryDirectory, isOffscreen: isRender, permissions: permissions,
         modelReady: { [weak self] in self?.modelSetup == .ready },
         isTrialSaved: { [weak self] id in
-            guard let self else { return false }
+            guard let self, storageReady else { return false }
             _ = historyRevision
             return !historyPreparing && library.entry(id: id) != nil
         }
@@ -117,7 +120,6 @@ final class AppController {
 
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
-    private var launchStorageFailed = false
     private var dictationTask: Task<Void, Never>?
     private var stopSignal: StopSignal?
     private weak var disconnectedStop: StopSignal?
@@ -137,6 +139,7 @@ final class AppController {
         }
     }
 
+    @ObservationIgnored var launchStorageDidLoad: (() -> Void)?
     var phaseDidChange: ((RecordingPhase) -> Void)?
     var recorderMeterDidChange: (() -> Void)?
     var recorderDidDismiss: (() -> Void)?
@@ -159,7 +162,7 @@ final class AppController {
     }
 
     func completeOnboarding() {
-        guard !phase.canCancelDictation, phase != .cancellingStart else { return }
+        guard storageReady, !phase.canCancelDictation, phase != .cancellingStart else { return }
         let completed = onboarding.complete {
             recorderRecoveryText = nil
             sidebarSelection = .home
@@ -189,14 +192,15 @@ final class AppController {
 
     func historyEntry(at index: Int) -> TranscriptEntry? {
         _ = historyRevision
+        guard storageReady else { return nil }
         return library.page(at: index).dropFirst(index % Library.pageSize).first
     }
 
-    func containsHistoryEntry(_ entry: TranscriptEntry) -> Bool { library.contains(entry) }
-    func historyEntry(number: Int) -> TranscriptEntry? { library.entry(number: number) }
-    func historyIndex(before date: Date) -> Int { library.index(before: date) }
-    func searchHistory(_ query: String) async -> [Library.SearchHit] { await library.search(query) }
-    func mostUsedApp(since start: Date?) async -> String? { await library.mostUsedApp(since: start) }
+    func containsHistoryEntry(_ entry: TranscriptEntry) -> Bool { storageReady && library.contains(entry) }
+    func historyEntry(number: Int) -> TranscriptEntry? { storageReady ? library.entry(number: number) : nil }
+    func historyIndex(before date: Date) -> Int { storageReady ? library.index(before: date) : 0 }
+    func searchHistory(_ query: String) async -> [Library.SearchHit] { storageReady ? await library.search(query) : [] }
+    func mostUsedApp(since start: Date?) async -> String? { storageReady ? await library.mostUsedApp(since: start) : nil }
 
     var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
@@ -213,8 +217,13 @@ final class AppController {
     private(set) var dictionaryCleanupNeeded = false
     private(set) var dictionaryStorageMessage: String?
     var shortcutModifier: ShortcutModifier = .option {
-        didSet { if !isRender { UserDefaults.standard.set(shortcutModifier.rawValue, forKey: "ShortcutModifier") } }
+        didSet {
+            if storageReady, !isRender, !loadingShortcut {
+                defaults.set(shortcutModifier.rawValue, forKey: "ShortcutModifier")
+            }
+        }
     }
+    private var loadingShortcut = false
     var isRecordingShortcut = false {
         didSet { if isRecordingShortcut { shortcutScopeDidChange?() } }
     }
@@ -228,6 +237,12 @@ final class AppController {
     private(set) var missedCopyChangeCount: Int?
     private(set) var recorderRecoveryText: String?
 
+    func chooseAudioInput(_ device: AudioInputDevice?) {
+        guard storageReady else { return }
+        if let device { audioInput.pinInputDevice(device) }
+        else { audioInput.useSystemDefaultInput() }
+    }
+
     func setGlobalHotkeyRegistrationFailure(status: Int32?) {
         hotkeyRegistrationFailure = status != nil
     }
@@ -235,9 +250,14 @@ final class AppController {
     init(
         libraryDirectory: URL = ModelLocator.appSupportDirectory,
         isRender: Bool = false,
-        insertionService: TextInsertionService? = nil
+        insertionService: TextInsertionService? = nil,
+        defaults: UserDefaults = .standard,
+        prepareLaunchStorage: (() throws -> Void)? = nil
     ) {
         self.libraryDirectory = libraryDirectory
+        self.defaults = defaults
+        self.prepareLaunchStorage = prepareLaunchStorage ?? { try Self.prepareStorage(in: libraryDirectory, defaults: defaults) }
+        self.storageReady = isRender && prepareLaunchStorage == nil
         self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
         self.isRender = isRender
         self.insertionService = insertionService ?? TextInsertionService(isOffscreen: isRender)
@@ -254,43 +274,62 @@ final class AppController {
     }
 
     func launch() {
-        if isRender {
+        if isRender && storageReady {
             onboarding.load()
-        } else {
-            guard loadLaunchState() else { return }
+        } else if !storageReady, !loadLaunchState() {
+            return
         }
         startModelPreparation()
     }
 
+    private static func prepareStorage(in libraryDirectory: URL, defaults: UserDefaults) throws {
+#if !DEBUG
+        let fresh = try ReleaseStorageMigration.prepare(release: libraryDirectory,
+            trial: ModelLocator.trialSupportDirectory, defaults: defaults) {
+                !NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseStorageMigration.trialID).isEmpty
+            }
+#endif
+        try FileManager.default.createDirectory(at: libraryDirectory, withIntermediateDirectories: true)
+#if !DEBUG
+        if fresh { LoginItem.main.applyFirstLaunchDefault(defaults: defaults, directory: libraryDirectory) }
+        if let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            ModelLocator.cleanOldCaptureFiles(in: cache.appendingPathComponent("WhisperMax", isDirectory: true))
+        }
+#endif
+    }
+
     private func loadLaunchState() -> Bool {
         do {
-            try ModelLocator.prepareDirectories()
+            try prepareLaunchStorage()
         } catch {
-            launchStorageFailed = true
             modelSetup = .failed
-            modelFailure = "Couldn’t open local storage. Check available space and try again."
+            modelFailure = (error as? ReleaseStorageMigration.Failure)?.errorDescription
+                ?? "Couldn’t prepare local storage. Existing data was kept. Try again."
+            NSLog("WhisperMax could not prepare local storage: %@", error.localizedDescription)
             setError("Couldn’t open local storage.")
             return false
         }
 
-        launchStorageFailed = false
+        storageReady = true
         onboarding.load()
         audioInput.loadPreference()
-        let defaults = UserDefaults.standard
+        loadingShortcut = true
         shortcutModifier = defaults.string(forKey: "ShortcutModifier").flatMap(ShortcutModifier.init(rawValue:)) ?? .option
+        loadingShortcut = false
         loadHistory(defaults: defaults)
         _ = loadDictionary()
         audioInput.refresh()
         permissions.refresh()
         statusText = idleStatusText
+        launchStorageDidLoad?()
         return true
     }
 
     func loadHistory(defaults: UserDefaults, migrateInBackground: Bool? = nil) {
-        guard !historyPreparing else { return }
+        guard storageReady, !historyPreparing else { return }
         let retention = defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:))
         let limit = defaults.integer(forKey: "HistoryRetentionLimit")
-        legacyHistoryLimit = retention == nil && [100, 500, 1000].contains(limit) ? limit : nil
+        legacyHistoryLimit = retention != .never && [100, 500, 1000].contains(limit) ? limit : nil
         historyRetention = retention ?? .forever
         if (migrateInBackground ?? !isRender) && library.needsPreparation {
             historyPreparing = true
@@ -337,6 +376,7 @@ final class AppController {
     }
 
     func startRecording() async {
+        guard storageReady else { return }
         let editor = onboarding.focusedEditor
         guard dictationTask == nil, onboarding.isComplete || editor != nil else { return }
 
@@ -490,6 +530,7 @@ final class AppController {
     }
 
     private func loadDictionary() -> Bool {
+        guard storageReady else { return false }
         if dictionaryLoaded {
             if dictionaryCleanupNeeded { retryDictionaryCleanup() }
             return true
@@ -526,6 +567,7 @@ final class AppController {
     }
 
     func retryDictionaryCleanup() {
+        guard storageReady else { return }
         wordDictionaryStore.retryCleanup()
         dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
     }
@@ -757,6 +799,7 @@ final class AppController {
     }
 
     func clearHistory() {
+        guard storageReady else { return }
         switch phase {
         case .error(.unsent), .inserted(.notLanded): dismissRecorderNotice()
         default: break
@@ -776,7 +819,9 @@ final class AppController {
         historyStorageMessage = nil
     }
 
-    func setHistoryRetention(_ retention: HistoryRetention, defaults: UserDefaults = .standard) {
+    func setHistoryRetention(_ retention: HistoryRetention, defaults: UserDefaults? = nil) {
+        guard storageReady else { return }
+        let defaults = defaults ?? self.defaults
         if queueHistoryMutation({ $0.setHistoryRetention(retention, defaults: defaults) }) {
             if retention == .never {
                 pendingNever += 1
@@ -814,12 +859,13 @@ final class AppController {
     }
 
     func retryHistoryCleanup() {
-        guard !historyPreparing else { return }
+        guard storageReady, !historyPreparing else { return }
         _ = library.load(retention: historyRetention, limit: legacyHistoryLimit)
         updateHistoryStorageStatus()
     }
 
     func saveDictation(_ entry: TranscriptEntry, now: Date = Date()) {
+        guard storageReady else { return }
         if pendingNever > 0 || (historyPreparing && historyRetention == .never) {
             let words = entry.text.split(whereSeparator: \.isWhitespace).count
             let seconds = entry.duration, date = entry.createdAt
@@ -838,6 +884,7 @@ final class AppController {
     }
 
     func saveRecording(_ samples: [Float], id: UUID) {
+        guard storageReady else { return }
         guard pendingNever == 0, historyRetention != .never else { return }
         if queueHistoryMutation({ $0.saveRecording(samples, id: id) }) { return }
         library.keepRecording(samples, id: id, retention: historyRetention)
@@ -902,7 +949,7 @@ final class AppController {
 
     func fixWord(in entry: TranscriptEntry, range: NSRange, replacement: String) -> String? {
         let word = normalizedDictionaryTerm(replacement)
-        guard !word.isEmpty, let range = Range(range, in: entry.text), !range.isEmpty, library.contains(entry) else {
+        guard storageReady, !word.isEmpty, let range = Range(range, in: entry.text), !range.isEmpty, library.contains(entry) else {
             return "This transcript changed. Cancel and select the words again."
         }
         guard loadDictionary() else { return "Could not load the dictionary. The transcript was not changed." }
@@ -921,7 +968,7 @@ final class AppController {
     }
 
     func recordingURL(for entry: TranscriptEntry) -> URL? {
-        guard !isRender else { return nil }
+        guard storageReady, !isRender else { return nil }
         let url = library.recordingsDirectory.appendingPathComponent("\(entry.id.uuidString).wav")
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
@@ -938,6 +985,7 @@ final class AppController {
     }
 
     func deleteEntry(_ entry: TranscriptEntry) {
+        guard storageReady else { return }
         guard !historyPreparing, let deletion = library.delete(entry) else {
             historyStorageMessage = "Could not delete the transcript. Try again."
             return
@@ -950,6 +998,7 @@ final class AppController {
     }
 
     func undoPendingDeletion() {
+        guard storageReady else { return }
         if queueHistoryMutation({ $0.undoPendingDeletion() }) { return }
         guard let pendingTranscriptDeletion else { return }
         guard library.restore(pendingTranscriptDeletion.entries, retention: historyRetention, limit: legacyHistoryLimit) else {
@@ -1088,25 +1137,22 @@ final class AppController {
         return engine
     }
 
-    private func warmLegacyModel() async throws -> FluidSpeechProEngine? {
-        let url = ModelLocator.fluidSpeechProModelURL
-        guard FluidSpeechProModelPackage.isValidLegacyInstallation(at: url) else { return nil }
-        do { return try await warmModel(at: url) }
-        catch {
-            try Task.checkCancellation()
-            // A legacy trial pack is optional. Leave it in place even if it fails to load.
-            return nil
-        }
-    }
-
     private func prepareInitialModel() async throws {
-        if let engine = try await warmLegacyModel() {
-            transcriptionEngine = engine
-            return
-        }
-        let package = try FluidSpeechProModelPackage.publicPack(in: ModelLocator.fluidSpeechProDeliveryDirectory)
-        let installed = try await downloadModel(package)
-        transcriptionEngine = try await warmModel(at: installed)
+#if DEBUG
+        let trial: URL? = nil
+#else
+        let trial = ModelLocator.trialModelDirectory
+#endif
+        transcriptionEngine = try await ModelLocator.prepareModel(
+            release: ModelLocator.modelsDirectory, trial: trial,
+            isLegacy: FluidSpeechProModelPackage.isValidLegacyInstallation,
+            verify: { try await FluidSpeechProModelPackage.publicPack(in: $0).verifiedInstallation() },
+            warm: { try await self.warmModel(at: $0) },
+            downloadAndWarm: {
+                let package = try FluidSpeechProModelPackage.publicPack(in: $0)
+                return try await self.warmModel(at: self.downloadModel(package))
+            }
+        )
     }
 
     private func downloadModel(_ package: FluidSpeechProModelPackage) async throws -> URL {
@@ -1126,14 +1172,15 @@ final class AppController {
     }
 
     private func setModelFailure(_ error: Error) {
-        let failure = error as? FluidSpeechProModelPackage.Failure
+        let terminal = (error as? ModelLocator.ModelPreparationFailure)?.terminal ?? error
+        let failure = terminal as? FluidSpeechProModelPackage.Failure
         modelFailure = failure?.errorDescription ?? "Couldn’t prepare the speech model. Try again."
         NSLog("WhisperMax could not prepare the speech model: %@", error.localizedDescription)
     }
 
     func retryModelPreparation() {
         if modelSetup == .missing || modelSetup == .failed {
-            if launchStorageFailed, !loadLaunchState() { return }
+            if !storageReady, !loadLaunchState() { return }
             startModelPreparation()
         }
     }
@@ -1145,7 +1192,7 @@ final class AppController {
 #endif
 
     private func startModelPreparation() {
-        guard modelPreparationTask == nil, modelSetup != .ready else { return }
+        guard storageReady, modelPreparationTask == nil, modelSetup != .ready else { return }
         modelFailure = nil
         modelSetup = .preparing
         phase = .loadingModel

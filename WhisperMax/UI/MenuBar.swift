@@ -5,12 +5,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
     let menu = NSMenu()
     var openWindow: ((Bool) -> Void)?
     private let controller: AppController
+    private let updates: AppUpdateController?
     private var statusItem: NSStatusItem?
     private var animation: Timer?
     private let idleImage = MenuBar.mark([4, 8, 11, 8, 4])
 
-    init(controller: AppController) {
+    init(controller: AppController, updates: AppUpdateController? = nil) {
         self.controller = controller
+        self.updates = updates
         super.init()
         menu.delegate = self
         menu.autoenablesItems = false
@@ -65,12 +67,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
         let inputs = NSMenu()
         inputs.autoenablesItems = false
         let automatic = NSMenuItem(title: "Automatic", action: #selector(chooseInput(_:)), keyEquivalent: "")
+        automatic.isEnabled = controller.storageReady
         automatic.target = self
         automatic.state = controller.audioInput.prefersSystemDefaultInput ? .on : .off
         inputs.addItem(automatic)
         for device in controller.audioInput.devices {
             let item = NSMenuItem(title: device.name, action: #selector(chooseInput(_:)), keyEquivalent: "")
             item.target = self
+            item.isEnabled = controller.storageReady
             item.representedObject = device
             item.state = controller.audioInput.isPreferredInput(device) ? .on : .off
             inputs.addItem(item)
@@ -85,6 +89,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
             add("Accessibility Is Off…", #selector(fixAccessibility))
         } else if !controller.permissions.microphoneGranted {
             add("Microphone Is Off…", #selector(fixMicrophone))
+        }
+        if let version = updates?.availableUpdate?.version {
+            add("Update to \(version)…", #selector(checkForUpdates)).isEnabled = updates?.canCheckForUpdates == true
         }
         menu.addItem(.separator())
         add("Quit", #selector(NSApplication.terminate(_:)), key: "q").target = NSApp
@@ -128,11 +135,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func copyRecovery() { controller.copyRecorderRecovery() }
     @objc private func openMainWindow() { openWindow?(false) }
     @objc private func openSettings() { openWindow?(true) }
+    @objc private func checkForUpdates() { updates?.checkForUpdates() }
     @objc private func fixAccessibility() { controller.permissions.beginAccessibilityPermissionFlow() }
     @objc private func fixMicrophone() { controller.permissions.beginMicrophonePermissionFlow() }
 
     @objc private func chooseInput(_ item: NSMenuItem) {
-        if let device = item.representedObject as? AudioInputDevice { controller.audioInput.pinInputDevice(device) }
-        else { controller.audioInput.useSystemDefaultInput() }
+        controller.chooseAudioInput(item.representedObject as? AudioInputDevice)
     }
 }

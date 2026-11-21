@@ -1,5 +1,5 @@
 {
-  "originHash" : "51b6a0d19527a4eb5ad5ab622172dbe5a26fb5b6145abca4413a08e26aaf84f5",
+  "originHash" : "a02717c1e551fd4c9e3d0ba08371633014c6b705f4f0cca8d0c2722b0571707a",
   "pins" : [
     {
       "identity" : "eventsource",
@@ -16,6 +16,15 @@
       "location" : "https://github.com/altic-dev/FluidAudio.git",
       "state" : {
         "revision" : "386f7195670b77f2954c7ee143ec63fcb50b6c3b"
+      }
+    },
+    {
+      "identity" : "sparkle",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/sparkle-project/Sparkle",
+      "state" : {
+        "revision" : "066e75a8b3e99962685d6a90cdd5293ebffd9261",
+        "version" : "2.9.1"
       }
     },
     {

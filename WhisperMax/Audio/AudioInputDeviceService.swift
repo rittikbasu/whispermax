@@ -46,6 +46,7 @@ final class AudioInputDeviceService {
     private var preference: AudioInputPreference = .systemDefault
     private let preferenceStore = AudioInputPreferenceStore()
     private let isOffscreen: Bool
+    private var preferencesLoaded = false
     @ObservationIgnored private lazy var deviceListeners = AudioInputDeviceListeners { @Sendable [weak self] in
         Task { @MainActor [weak self] in self?.refresh() }
     }
@@ -75,6 +76,7 @@ final class AudioInputDeviceService {
     func loadPreference() {
         guard !isOffscreen else { return }
         preference = preferenceStore.load()
+        preferencesLoaded = true
     }
 
     func refresh() {
@@ -95,7 +97,7 @@ final class AudioInputDeviceService {
     func isPreferredInput(_ device: AudioInputDevice) -> Bool { preferredPinnedInput?.matches(device) == true }
 
     private func setPreference(_ newValue: AudioInputPreference) {
-        guard preference != newValue else { return }
+        guard (preferencesLoaded || isOffscreen), preference != newValue else { return }
         preference = newValue
         if !isOffscreen { preferenceStore.save(newValue) }
     }

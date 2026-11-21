@@ -483,14 +483,15 @@ public final class Library {
         DailyTotal(words: a.words + b.words, seconds: a.seconds + b.seconds, dictations: a.dictations + b.dictations)
     }
 
-    private func saveTotals(seeding baseline: ((Set<UUID>) throws -> [String: DailyTotal])?) -> Bool {
+    private func saveTotals(writeOptions: Data.WritingOptions = .atomic,
+                            seeding baseline: ((Set<UUID>) throws -> [String: DailyTotal])?) -> Bool {
         totalsFailed = true
         do {
             var retry = try dataIfPresent(retryURL).map { try decoder.decode(TotalsRetry.self, from: $0) } ?? TotalsRetry()
             if !bufferedTotals.isEmpty {
                 retry.pending.merge(bufferedTotals, uniquingKeysWith: sum)
                 retry.pendingIDs = (retry.pendingIDs ?? []).union(bufferedIDs)
-                try encoder.encode(retry).write(to: retryURL, options: .atomic)
+                try encoder.encode(retry).write(to: retryURL, options: writeOptions)
                 bufferedTotals.removeAll()
                 bufferedIDs.removeAll()
             }
@@ -501,10 +502,10 @@ public final class Library {
             if !retry.pending.isEmpty {
                 result.merge(retry.pending, uniquingKeysWith: sum)
                 // Replay an absolute total after interruption.
-                try encoder.encode(TotalsRetry(commit: result)).write(to: retryURL, options: .atomic)
+                try encoder.encode(TotalsRetry(commit: result)).write(to: retryURL, options: writeOptions)
             }
             if stored == nil || retry.commit != nil || !retry.pending.isEmpty {
-                try encoder.encode(result).write(to: totalsURL, options: .atomic)
+                try encoder.encode(result).write(to: totalsURL, options: writeOptions)
             }
             if stored != nil || !result.isEmpty { lastTotals = result }
             totalsFailed = !remove(retryURL)
@@ -548,5 +549,74 @@ public final class Library {
         for (url, _) in recordings.sorted(by: { $0.1 > $1.1 }).dropFirst(20) {
             try? fileManager.removeItem(at: url)
         }
+    }
+}
+
+extension Library {
+    /// Imports a quiescent trial history into a private staging directory. The trial is read only.
+    public static func importTrialHistory(from source: URL, into staging: URL, retention: HistoryRetention,
+                                          limit: Int?, now: Date) throws -> [UUID] {
+        let library = Library(directory: staging)
+        let database = source.appendingPathComponent(library.databaseURL.lastPathComponent)
+        let json = source.appendingPathComponent(library.legacyURL.lastPathComponent)
+        let lines = source.appendingPathComponent(library.linesURL.lastPathComponent)
+        let archive = source.appendingPathComponent(library.archiveURL.lastPathComponent)
+        let histories = [database, json, lines].filter { library.fileManager.fileExists(atPath: $0.path) }
+        // 703f77e moved the old array into an archive after writing JSON Lines. Only the
+        // live JSONL or its validated SQLite successor supplies text. Never replay the archive.
+        let hasArchive = library.fileManager.fileExists(atPath: archive.path)
+        guard histories.count <= 1, !(hasArchive && histories == [json]) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+
+        let rows: [TranscriptEntry]
+        switch histories.first {
+        case database:
+            let input = try HistoryStorage(database, readOnly: true)
+            // A read transaction pins the schema, checks and rows to the same SQLite snapshot.
+            try input.run("BEGIN")
+            defer { try? input.run("ROLLBACK") }
+            guard try input.integer("PRAGMA user_version") == 1 else { throw CocoaError(.fileReadCorruptFile) }
+            try input.run("PRAGMA quick_check") {
+                guard HistoryStorage.text($0, 0) == "ok" else { throw CocoaError(.fileReadCorruptFile) }
+                return true
+            }
+            rows = try input.entries(HistoryStorage.order)
+        case json:
+            rows = try library.decoder.decode([TranscriptEntry].self, from: Data(contentsOf: json))
+        case lines:
+            rows = try Data(contentsOf: lines).split(separator: 0x0A).reversed().map {
+                try library.decoder.decode(TranscriptEntry.self, from: $0)
+            }
+        default:
+            rows = []
+        }
+        guard Set(rows.map(\.id)).count == rows.count,
+              rows.allSatisfy({ $0.createdAt.timeIntervalSinceReferenceDate.isFinite && $0.duration.isFinite && $0.duration >= 0 })
+        else { throw CocoaError(.fileReadCorruptFile) }
+
+        // Reuse totals recovery. The directory rename publishes all staged writes together;
+        // write to known filenames so a killed import leaves no untracked temporary copies.
+        for target in [library.totalsURL, library.retryURL] {
+            if let data = try library.dataIfPresent(source.appendingPathComponent(target.lastPathComponent)) {
+                try data.write(to: target)
+            }
+        }
+        guard library.saveTotals(writeOptions: [], seeding: { pendingIDs in
+            var totals: [String: DailyTotal] = [:]
+            for row in rows where !pendingIDs.contains(row.id) { library.add(row, to: &totals) }
+            return totals
+        }) else { throw CocoaError(.fileWriteUnknown) }
+
+        let cutoff = retention.cutoff(from: now) ?? .distantPast
+        let kept = retention == .never ? [] : Array(rows.filter { $0.createdAt >= cutoff }
+            .sorted { $0.createdAt > $1.createdAt }.prefix(limit ?? Int.max))
+        let output = try HistoryStorage(library.databaseURL)
+        try output.transaction {
+            try output.create()
+            for row in kept.reversed() { try output.insert(row) }
+            try output.run("PRAGMA user_version=1")
+        }
+        return kept.map(\.id)
     }
 }

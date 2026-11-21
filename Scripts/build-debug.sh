@@ -8,7 +8,11 @@ CONFIGURATION="Debug"
 SIGNING_IDENTITY="${WHISPERMAX_SIGNING_IDENTITY:-}"
 INSTALL_DIR="$HOME/Applications"
 TRIAL_BUNDLE_ID="com.whispermax.fluid-speech-pro-trial"
-PROJECT_BUNDLE_ID="$(awk '/PRODUCT_BUNDLE_IDENTIFIER:/ { print $2; exit }' "$ROOT_DIR/project.yml")"
+PROJECT_BUNDLE_ID="$(awk '
+  /^    Debug:/ { debug = 1; next }
+  /^    [^ ]/ { debug = 0 }
+  debug && /^      PRODUCT_BUNDLE_IDENTIFIER:/ { print $2; exit }
+' "$ROOT_DIR/project.yml")"
 
 if [[ "$PROJECT_BUNDLE_ID" != "$TRIAL_BUNDLE_ID" ]]; then
   echo "Refusing to install or launch: this is not the isolated Fluid Speech Pro trial project." >&2

@@ -29,7 +29,7 @@ final class WordDictionaryStore {
         return decoder
     }()
 
-    func load() throws -> State {
+    func load(writeOptions: Data.WritingOptions = .atomic) throws -> State {
         let data = try dataIfPresent(at: dictionaryURL)
         if let data, let state = try? decoder.decode(State.self, from: data) {
             retryCleanup()
@@ -38,15 +38,15 @@ final class WordDictionaryStore {
         let entries = try data.map { try decoder.decode([WordDictionaryEntry].self, from: $0) } ?? []
         let learning = try dataIfPresent(at: learningURL).map { try decoder.decode(CorrectionLearning.self, from: $0) }
         let state = State(entries: entries, learning: learning ?? CorrectionLearning())
-        if learning != nil { try save(state) }
+        if learning != nil { try save(state, writeOptions: writeOptions) }
         return state
     }
 
-    func save(_ state: State) throws {
+    func save(_ state: State, writeOptions: Data.WritingOptions = .atomic) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let data = try encoder.encode(state)
         _ = try decoder.decode(State.self, from: data)
-        try data.write(to: dictionaryURL, options: .atomic)
+        try data.write(to: dictionaryURL, options: writeOptions)
         retryCleanup()
     }
 

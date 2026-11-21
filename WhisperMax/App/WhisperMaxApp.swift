@@ -9,6 +9,10 @@ enum WhisperMaxLaunch {
             RenderMode.run(in: output)
             return
         }
+#else
+        // Test and render entry points belong to the isolated Debug app.
+        guard !ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--whispermax-") }),
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
 #endif
         WhisperMaxApp.main()
     }
@@ -20,7 +24,7 @@ struct WhisperMaxApp: App {
 
     var body: some Scene {
         Window("whispermax", id: "main") {
-            MainWindow()
+            MainWindow(updates: appDelegate.updates)
                 .environment(appDelegate.controller)
                 .onAppear {
                     let controller = appDelegate.controller

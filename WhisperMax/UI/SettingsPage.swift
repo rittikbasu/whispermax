@@ -15,6 +15,7 @@ struct SettingsPage: View {
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
     var renderLogin: Bool?
     var update: (version: String, restart: () -> Void)?
+    var updates: AppUpdateController?
 
     var body: some View {
         ScrollView {
@@ -85,9 +86,14 @@ struct SettingsPage: View {
                     }
                 }
                 row("whispermax \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")",
-                    update.map { "Version \($0.version) is downloaded." }) {
+                    update.map { "Version \($0.version) is downloaded." }
+                    ?? updates?.availableUpdate.map { "Version \($0.version) is available." }) {
                     if let update {
                         Button("Restart to update", action: update.restart).controlSize(.small)
+                    } else if let updates, updates.isStarted {
+                        Button(updates.availableUpdate == nil ? "Check for updates…" : "Update…", action: updates.checkForUpdates)
+                            .controlSize(.small)
+                            .disabled(!updates.canCheckForUpdates)
                     }
                 }
             }
@@ -136,10 +142,10 @@ struct SettingsPage: View {
             set: { uid in
                 if let uid {
                     if let device = controller.audioInput.devices.first(where: { $0.uid == uid }) {
-                        controller.audioInput.pinInputDevice(device)
+                        controller.chooseAudioInput(device)
                     }
                 } else {
-                    controller.audioInput.useSystemDefaultInput()
+                    controller.chooseAudioInput(nil)
                 }
             }
         )) {
