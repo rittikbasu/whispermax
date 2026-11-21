@@ -4,7 +4,9 @@ import SwiftUI
 struct YearStrip: View {
     @Environment(\.locale) private var locale
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isEnabled) private var enabled
     let summary: HistorySummary
+    var matchingDays: [Date: Int]?
     var choose: ((HistorySummary.Day) -> Void)?
     @State private var hovered: Int?
     @State private var keyboard: Int?
@@ -26,13 +28,14 @@ struct YearStrip: View {
                 for (index, day) in summary.days.enumerated() {
                     let rect = CGRect(x: 3 + CGFloat(index / 7) * pitch, y: 3 + CGFloat(index % 7) * pitch,
                                       width: square, height: square)
-                    if let level = day.level {
+                    let matched = matchingDays?[day.date] != nil
+                    if let level = matchingDays != nil ? (matched ? 4 : 0) : day.level {
                         levels[level].addRoundedRect(in: rect, cornerSize: CGSize(width: 2, height: 2))
                     } else {
                         future.addRoundedRect(in: rect.insetBy(dx: 0.25, dy: 0.25),
                                               cornerSize: CGSize(width: 1.75, height: 1.75))
                     }
-                    if day.isToday || index == hovered || (focused && index == keyboard) {
+                    if (day.isToday && matchingDays == nil) || index == hovered || (focused && index == keyboard) {
                         let outline = rect.insetBy(dx: -2, dy: -2)
                         let radius = CGSize(width: 3, height: 3)
                         if day.isToday { todayOutline.addRoundedRect(in: outline, cornerSize: radius) }
@@ -68,21 +71,22 @@ struct YearStrip: View {
                 }
             }
             .onContinuousHover { phase in
-                guard choose != nil else { return }
+                guard enabled, choose != nil else { return }
                 if case .active(let point) = phase { hovered = index(at: point) }
                 else { hovered = nil }
             }
             .onTapGesture { point in
-                if let index = index(at: point) { choose?(summary.days[index]) }
+                if enabled, let index = index(at: point) { choose?(summary.days[index]) }
             }
-            .focusable(choose != nil)
+            .focusable(enabled && choose != nil)
             .focused($focused)
             .onKeyPress(.leftArrow) { move(-7) }
             .onKeyPress(.rightArrow) { move(7) }
             .onKeyPress(.upArrow) { move(-1) }
             .onKeyPress(.downArrow) { move(1) }
             .onKeyPress(.return) {
-                if let keyboard { choose?(summary.days[keyboard]) }
+                guard enabled, let keyboard, let choose else { return .ignored }
+                choose(summary.days[keyboard])
                 return .handled
             }
 
@@ -100,13 +104,18 @@ struct YearStrip: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Year of dictation")
-        .accessibilityValue(keyboard.map { tip(for: summary.days[$0]) } ?? "\(summary.words.formatted(.number.locale(locale))) words")
+        .accessibilityValue(keyboard.map { tip(for: summary.days[$0]) }
+                            ?? matchingDays.map { starts in
+                                let count = summary.days.count { starts[$0.date] != nil }
+                                return "\(count.formatted()) matching \(count == 1 ? "day" : "days")"
+                            }
+                            ?? "\(summary.words.formatted(.number.locale(locale))) words")
         .accessibilityHint("Use the arrow keys to select a day, then press Return to see it in History.")
         .accessibilityAdjustableAction { direction in
             _ = move(direction == .increment ? 1 : -1)
         }
         .accessibilityAction {
-            if let keyboard { choose?(summary.days[keyboard]) }
+            if enabled, let keyboard { choose?(summary.days[keyboard]) }
         }
     }
 
@@ -120,6 +129,7 @@ struct YearStrip: View {
     }
 
     private func move(_ distance: Int) -> KeyPress.Result {
+        guard enabled, choose != nil else { return .ignored }
         let origin = keyboard ?? summary.days.firstIndex(where: \.isToday) ?? 0
         keyboard = min(max(origin + distance, 0), summary.days.count - 1)
         return .handled
@@ -133,6 +143,8 @@ struct YearStrip: View {
     }
 
     private func tip(for day: HistorySummary.Day) -> String {
-        "\(day.words.formatted(.number.locale(locale))) \(day.words == 1 ? "word" : "words") · \(day.date.formatted(.dateTime.day().month(.abbreviated).locale(Locale(identifier: "en_GB"))))"
+        let date = day.date.formatted(.dateTime.day().month(.abbreviated).locale(Locale(identifier: "en_GB")))
+        if let matchingDays { return "\(matchingDays[day.date] == nil ? "No matches" : "Matches") · \(date)" }
+        return "\(day.words.formatted(.number.locale(locale))) \(day.words == 1 ? "word" : "words") · \(date)"
     }
 }

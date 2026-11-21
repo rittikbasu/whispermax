@@ -176,11 +176,12 @@ public final class Library {
         try? reader?.entries("WHERE seq=? AND created>=?", [number, cutoff]).first
     }
 
-    public func matches(_ query: String) -> [Int] {
-        Self.matches(query, database: databaseURL, cutoff: cutoff, limit: limit)
+    public struct SearchHit: Equatable, Sendable {
+        public let number: Int
+        public let date: Date
     }
 
-    public nonisolated(nonsending) func search(_ query: String) async -> [Int] {
+    public nonisolated(nonsending) func search(_ query: String) async -> [SearchHit] {
         let url = databaseURL, cutoff = cutoff, limit = limit
         let task = Task.detached(priority: .userInitiated) { @Sendable in
             Library.matches(query, database: url, cutoff: cutoff, limit: limit)
@@ -188,25 +189,29 @@ public final class Library {
         return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
-    private static func matches(_ query: String, database: URL, cutoff: Double, limit: Int) -> [Int] {
+    private static func matches(_ query: String, database: URL, cutoff: Double, limit: Int) -> [SearchHit] {
         guard !query.isEmpty, let reader = try? HistoryStorage(database, readOnly: true) else { return [] }
-        var needle = folded(query)
+        let asciiQuery = query.utf8.count == query.utf16.count
+        var needle = query.lowercased()
         return needle.withUTF8 { needle in
-            (try? reader.scan("body", cutoff: cutoff, limit: limit, into: [Int](),
-                              read: { HistoryStorage.text($0, 2) }) { ids, number, text in
-                if var body = text.map(folded), body.withUTF8({
-                    memmem($0.baseAddress, $0.count, needle.baseAddress, needle.count) != nil
-                }) {
-                    ids.append(number)
+            (try? reader.scan("body", cutoff: cutoff, limit: limit, batchSize: 512, into: [SearchHit](), read: {
+                (HistoryStorage.text($0, 2), sqlite3_column_double($0, 1))
+            }) { hits, number, row in
+                guard let text = row.0 else { return }
+                let contains: Bool
+                if asciiQuery && text.utf8.count == text.utf16.count {
+                    var body = text.lowercased()
+                    contains = body.withUTF8 {
+                        memmem($0.baseAddress, $0.count, needle.baseAddress, needle.count) != nil
+                    }
+                } else {
+                    contains = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                }
+                if contains {
+                    hits.append(SearchHit(number: number, date: Date(timeIntervalSinceReferenceDate: row.1)))
                 }
             }) ?? []
         }
-    }
-
-    private static func folded(_ text: String) -> String {
-        if text.utf8.count == text.utf16.count { return text.lowercased() }
-        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            .precomposedStringWithCanonicalMapping
     }
 
     public nonisolated(nonsending) func mostUsedApp(since start: Date?) async -> String? {

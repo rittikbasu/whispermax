@@ -10,38 +10,38 @@ struct SettingsPage: View {
     @State private var confirmClear = false
     @State private var shortcutMonitor: Any?
     @State private var candidate: UInt16?
+    @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
+    @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
     var renderLogin: Bool?
+    var update: (version: String, restart: () -> Void)?
 
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                row("Shortcut", "Tap twice to start, once to stop.") {
-                    Button(action: toggleShortcutRecording) {
-                        if controller.isRecordingShortcut {
-                            Text("Press a modifier key…")
-                        } else {
-                            ShortcutKeycaps(modifier: controller.shortcutModifier)
+                heading("Dictating")
+                row("Shortcut", shortcutDetail) {
+                    if controller.usesOptionTapShortcut {
+                        Button(action: toggleShortcutRecording) {
+                            if controller.isRecordingShortcut { Text("Press a modifier key…") }
+                            else { ShortcutKeycaps(modifier: controller.shortcutModifier) }
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(controller.isRecordingShortcut ? "Cancel recording shortcut"
+                                            : "Change shortcut, currently \(controller.shortcutModifier.title)")
+                        .help("Option, Command, Control, Shift or Fn")
+                    } else {
+                        Text(controller.hotkeyDisplay == "Menu Bar" ? "Menu bar" : controller.hotkeyDisplay)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(controller.isRecordingShortcut ? "Cancel recording shortcut"
-                                        : "Change shortcut, currently \(controller.shortcutModifier.title)")
-                    .help("Option, Command, Control, Shift or Fn")
                 }
-                row("Microphone", microphoneDetail) {
-                    microphonePicker
-                }
-                hairline
+                row("Microphone", microphoneDetail) { microphonePicker }
+
+                heading("Afterwards").padding(.top, 28)
                 row("Learn from my corrections") {
                     settingsToggle("Learn from my corrections", $learnFromCorrections)
                 }
                 row("Restore my clipboard after pasting") {
                     settingsToggle("Restore my clipboard after pasting", $restoreClipboard)
                 }
-                row("Open at login") {
-                    settingsToggle("Open at login", Binding(get: { renderLogin ?? openAtLogin }, set: { changeLogin($0) }))
-                }
-                hairline
                 row("Keep what I said", "Your daily totals are kept either way. They hold numbers, not words.") {
                     Picker("Keep what I said", selection: Binding(
                         get: { controller.legacyHistoryLimit == nil ? controller.historyRetention : nil },
@@ -57,10 +57,13 @@ struct SettingsPage: View {
                 Button("Clear history…") { confirmClear = true }
                     .buttonStyle(.plain)
                     .foregroundStyle(WindowStyle.tertiary)
-                    .font(WindowStyle.small)
+                    .font(.system(size: smallSize))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 8)
-                hairline
+
+                heading("On this Mac").padding(.top, 28)
+                row("Open at login") {
+                    settingsToggle("Open at login", Binding(get: { renderLogin ?? openAtLogin }, set: { changeLogin($0) }))
+                }
                 row("Fluid Speech Pro", "The speech model. Runs entirely on this Mac.") {
                     if controller.isDownloading {
                         ProgressView(value: controller.downloadProgress)
@@ -69,13 +72,16 @@ struct SettingsPage: View {
                     } else if controller.modelPreparationError != nil {
                         Text("Unavailable")
                     } else if controller.phase == .loadingModel {
-                        ProgressView().controlSize(.small).accessibilityLabel("Loading speech model")
+                        Text("Preparing")
                     } else {
                         Text("Ready")
                     }
                 }
-                row("whispermax \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")") {
-                    EmptyView()
+                row("whispermax \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")",
+                    update.map { "Version \($0.version) is downloaded." }) {
+                    if let update {
+                        Button("Restart to update", action: update.restart).controlSize(.small)
+                    }
                 }
             }
             .frame(maxWidth: WindowStyle.width)
@@ -84,6 +90,7 @@ struct SettingsPage: View {
             .padding(.bottom, 40)
             .frame(maxWidth: .infinity)
         }
+        .windowScrollFade()
         .alert("Clear history?", isPresented: $confirmClear) {
             Button("Cancel", role: .cancel) {}
             Button("Clear history", role: .destructive, action: controller.clearHistory)
@@ -103,9 +110,14 @@ struct SettingsPage: View {
         .onDisappear(perform: stopShortcutRecording)
     }
 
+    private var shortcutDetail: String {
+        if controller.usesOptionTapShortcut { return "Tap twice to start, once to stop." }
+        if controller.hotkeyDisplay == "Menu Bar" { return "Choose Start Dictating in the menu bar." }
+        return "Press once to start or stop. Allow Accessibility to use a tap shortcut."
+    }
+
     private var microphoneDetail: String? {
-        controller.prefersSystemDefaultInput && controller.defaultInputIsBluetooth
-            ? "Uses the built-in mic while AirPods are connected." : nil
+        controller.usesBuiltInInputFallback ? "Uses the built-in mic instead of Bluetooth." : nil
     }
 
     private var microphonePicker: some View {
@@ -132,28 +144,33 @@ struct SettingsPage: View {
         }
         .labelsHidden()
         .buttonStyle(.borderless)
-        .fixedSize()
+        .frame(maxWidth: 190, alignment: .trailing)
     }
 
     private func row<Control: View>(_ title: String, _ detail: String? = nil, @ViewBuilder control: () -> Control) -> some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(WindowStyle.body)
+                Text(title).font(.system(size: bodySize))
                 if let detail {
-                    Text(detail).font(WindowStyle.small).foregroundStyle(WindowStyle.tertiary)
+                    Text(detail).font(.system(size: smallSize)).foregroundStyle(WindowStyle.tertiary)
                 }
             }
             Spacer(minLength: 0)
             control()
-                .font(.system(size: 13))
+                .font(.system(size: smallSize + 1))
                 .foregroundStyle(WindowStyle.secondary)
         }
         .padding(.vertical, 7)
-        .frame(minHeight: 42)
+        .frame(minHeight: 38)
     }
 
-    private var hairline: some View {
-        Rectangle().fill(WindowStyle.hairline).frame(height: 1).padding(.vertical, 6)
+    private func heading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: smallSize, weight: .medium))
+            .foregroundStyle(WindowStyle.tertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
+            .padding(.bottom, 7)
     }
 
     private func settingsToggle(_ title: String, _ value: Binding<Bool>) -> some View {
@@ -168,6 +185,7 @@ struct SettingsPage: View {
     }
 
     private func changeLogin(_ enabled: Bool) {
+        guard renderLogin == nil else { return }
         let service = SMAppService.mainApp
         if enabled {
             if service.status != .requiresApproval { try? service.register() }

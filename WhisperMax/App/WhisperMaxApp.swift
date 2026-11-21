@@ -42,13 +42,14 @@ struct WhisperMaxApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
             CommandMenu("View") {
-                Button("Search History") {
+                Button("Search") {
                     openWindow(id: "main")
                     appDelegate.controller.isSearchingHistory = true
+                    appDelegate.controller.focusSearchField?()
                     NSApp.activate()
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(!appDelegate.controller.hasCompletedOnboarding)
+                .disabled(!appDelegate.controller.hasCompletedOnboarding || appDelegate.controller.sidebarSelection == .settings)
                 Button("History") {
                     appDelegate.controller.sidebarSelection = .home
                     openWindow(id: "main")

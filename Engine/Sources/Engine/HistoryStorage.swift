@@ -129,7 +129,7 @@ final class HistoryStorage {
     }
 
     func scan<Row, Value>(
-        _ columns: String, cutoff: Double, limit: Int, into initial: Value,
+        _ columns: String, cutoff: Double, limit: Int, batchSize: Int = 128, into initial: Value,
         read: (OpaquePointer) -> Row, add: (inout Value, Int, Row) -> Void
     ) throws -> Value {
         while !Task.isCancelled {
@@ -137,7 +137,7 @@ final class HistoryStorage {
                 let version = try integer("PRAGMA data_version")
                 var cursor = (Double.infinity, Int.max), remaining = limit, result = initial
                 while remaining > 0 && !Task.isCancelled {
-                    let size = min(128, remaining)
+                    let size = min(batchSize, remaining)
                     var rows: [(Int, Row)] = []
                     try run("""
                         SELECT seq,created,\(columns) FROM history WHERE created=? AND seq<?

@@ -6,7 +6,10 @@ struct HistoryScene {
     var hovered: UUID?
     var correction: NSRange?
     var replacement = ""
-    var jumpTo: Date?
+#if DEBUG
+    var connectDayPicker: ((@escaping (Date) -> Void) -> Void)?
+    var searchCompleted: ((SearchResults) -> Void)?
+#endif
 }
 
 struct HistoryPage: View {
@@ -14,10 +17,13 @@ struct HistoryPage: View {
     @Environment(\.locale) private var locale
     let now: Date
     let scene: HistoryScene
+    var results: SearchResults?
+    var awaitingSearch = false
     @State private var more = false
     @State private var mostUsedApp: String?
     @State private var missing: HistorySummary.Day?
     @State private var rows = 0..<Library.pageSize
+    @State private var pagedRequest: SearchResults.Request?
     @State private var anchor: (Int, UnitPoint) = (0, .top)
     @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
@@ -25,20 +31,31 @@ struct HistoryPage: View {
 
     var body: some View {
         let summary = HistorySummary(totals: controller.dailyTotals, now: now, locale: locale)
-        let facts = summary.facts(mostUsedApp: mostUsedApp)
-        let count = controller.historyCount
         let revision = controller.historyRevision
+        let request = results?.request
+        let count = results?.hits.count ?? controller.historyCount
         let missingIndex = missing.map { firstIndex(on: $0.date) }
-        let lower = min(rows.lowerBound, count)
-        let upper = min(rows.upperBound, count)
+        func transcript(at index: Int) -> TranscriptEntry? {
+            if let results { return controller.historyEntry(number: results.hits[index].number) }
+            return controller.historyEntry(at: index)
+        }
+        let visibleRows = pagedRequest == request ? rows : 0..<Library.pageSize
+        let lower = min(visibleRows.lowerBound, count)
+        let upper = min(visibleRows.upperBound, count)
         return ScrollViewReader { scroll in
             let choose: (HistorySummary.Day) -> Void = { day in
-                let index = firstIndex(on: day.date)
-                if let entry = controller.historyEntry(at: index),
-                   Calendar.current.isDate(entry.createdAt, inSameDayAs: day.date) {
-                    missing = nil
+                let index: Int
+                if let results {
+                    guard let match = results.dayStarts[day.date] else { return }
+                    index = match
                 } else {
-                    missing = day
+                    index = firstIndex(on: day.date)
+                    if let entry = controller.historyEntry(at: index),
+                       Calendar.current.isDate(entry.createdAt, inSameDayAs: day.date) {
+                        missing = nil
+                    } else {
+                        missing = day
+                    }
                 }
                 anchor = (index, .top)
                 rows = index..<(index + Library.pageSize * 2)
@@ -49,15 +66,16 @@ struct HistoryPage: View {
                     if controller.historyPreparing {
                         Text("Preparing history…").font(.system(size: bodySize))
                     } else {
-                        headline(summary, facts: facts, choose: choose)
+                        headline(summary, results: results, choose: choose)
                             .zIndex(1)
                             .padding(.bottom, 22)
+                            .id(-1)
 
                         if lower > 0 {
                             Color.clear.frame(height: 1).accessibilityHidden(true)
                                 .id("newer-\(lower)")
                                 .onAppear {
-                                    guard rows.lowerBound == lower else { return }
+                                    guard pagedRequest == request, rows.lowerBound == lower else { return }
                                     anchor = (lower, .top)
                                     let start = max(0, lower - Library.pageSize)
                                     rows = start..<min(upper, start + Library.pageSize * 4)
@@ -66,14 +84,15 @@ struct HistoryPage: View {
                         ForEach(lower..<upper, id: \.self) { index in
                             VStack(alignment: .leading, spacing: 0) {
                                 if index == missingIndex, let missing { missingRow(missing) }
-                                if let entry = controller.historyEntry(at: index) {
+                                if let entry = transcript(at: index) {
                                     if index == lower || !Calendar.current.isDate(entry.createdAt, inSameDayAs:
-                                        controller.historyEntry(at: index - 1)?.createdAt ?? .distantPast) {
+                                        results.map { $0.hits[index - 1].date } ?? transcript(at: index - 1)?.createdAt ?? .distantPast) {
                                         dayLabel(entry.createdAt)
                                             .padding(.top, index == lower ? 0 : 12)
                                             .padding(.bottom, 6)
                                     }
-                                    HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene())
+                                    HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene(),
+                                               query: request?.query ?? "")
                                         .id(entry.id)
                                 }
                             }
@@ -83,7 +102,7 @@ struct HistoryPage: View {
                             Color.clear.frame(height: 1).accessibilityHidden(true)
                                 .id("older-\(upper)")
                                 .onAppear {
-                                    guard rows.upperBound == upper else { return }
+                                    guard pagedRequest == request, rows.upperBound == upper else { return }
                                     anchor = (upper - 1, .bottom)
                                     let end = upper + Library.pageSize
                                     rows = max(lower, end - Library.pageSize * 4)..<end
@@ -97,13 +116,26 @@ struct HistoryPage: View {
                 .padding(.top, 14)
                 .padding(.bottom, 36)
                 .frame(maxWidth: .infinity, alignment: .top)
+                .background(PageScrollVisibility())
             }
+            .windowScrollFade()
             .onChange(of: rows) {
                 scroll.scrollTo(anchor.0, anchor: anchor.1)
             }
-            .onChange(of: scene.jumpTo, initial: true) {
-                if let date = scene.jumpTo, let day = summary.days.first(where: { $0.date == date }) { choose(day) }
+            .onChange(of: request, initial: true) {
+                guard pagedRequest != request else { return }
+                pagedRequest = request
+                anchor = (-1, .top)
+                rows = 0..<Library.pageSize
+                scroll.scrollTo(-1, anchor: .top)
             }
+#if DEBUG
+            .onChange(of: results?.dayStarts, initial: true) {
+                scene.connectDayPicker? { date in
+                    if let day = summary.days.first(where: { $0.date == date }) { choose(day) }
+                }
+            }
+#endif
             .onChange(of: count) {
                 if rows.lowerBound > 0 && count <= rows.lowerBound {
                     anchor = (0, .top)
@@ -111,18 +143,25 @@ struct HistoryPage: View {
                 }
             }
         }
-        .task(id: (more || scene.more) ? revision : nil) {
+        .task(id: results == nil && (more || scene.more) ? revision : nil) {
             mostUsedApp = nil
-            guard (more || scene.more), summary.busiestDay != nil else { return }
+            guard results == nil, (more || scene.more), summary.busiestDay != nil else { return }
             let app = await controller.mostUsedApp(since: summary.historyStart)
             if !Task.isCancelled { mostUsedApp = app }
         }
     }
 
-    private func headline(_ summary: HistorySummary, facts: [String], choose: @escaping (HistorySummary.Day) -> Void) -> some View {
+    private func headline(_ summary: HistorySummary, results: SearchResults?, choose: @escaping (HistorySummary.Day) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            YearStrip(summary: summary, choose: choose)
-            if more || scene.more {
+            YearStrip(summary: summary, matchingDays: results?.dayStarts, choose: choose)
+            if let results {
+                searchSentence(results)
+                    .font(.system(size: bodySize))
+                    .lineSpacing(4)
+                    .foregroundStyle(WindowStyle.secondary)
+                    .padding(.top, 13)
+            } else if more || scene.more {
+                let facts = summary.facts(mostUsedApp: mostUsedApp)
                 figures(summary)
                     .overlay(alignment: .topTrailing) {
                         Button("Less") { more = false }
@@ -168,6 +207,9 @@ struct HistoryPage: View {
                             .font(.system(size: smallSize))
                             .foregroundStyle(WindowStyle.tertiary)
                             .fixedSize()
+                            .opacity(awaitingSearch ? 0 : 1)
+                            .disabled(awaitingSearch)
+                            .accessibilityHidden(awaitingSearch)
                     }
                 }
                 .font(.system(size: bodySize))
@@ -176,6 +218,19 @@ struct HistoryPage: View {
                 .padding(.top, 13)
             }
         }
+    }
+
+    private func searchSentence(_ results: SearchResults) -> Text {
+        let query = results.request.query
+        guard let first = results.hits.last else { return Text("Nothing mentions “\(query)”.") }
+        if results.hits.count == 1 {
+            let lead = Text("1 dictation").foregroundStyle(WindowStyle.primary)
+            return Text("\(lead) mentions “\(query)”.")
+        }
+        let count = results.hits.count.formatted(.number.locale(locale))
+        let date = first.date.formatted(.dateTime.day().month(.wide).locale(Locale(identifier: "en_GB")))
+        let lead = Text("\(count) dictations").foregroundStyle(WindowStyle.primary)
+        return Text("\(lead) mention “\(query)”. The first was on \(date).")
     }
 
     private func figures(_ summary: HistorySummary) -> some View {

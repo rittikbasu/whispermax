@@ -5,6 +5,7 @@ struct HistoryRow: View {
     @Environment(AppController.self) private var controller
     let entry: TranscriptEntry
     let scene: HistoryScene
+    var query = ""
 
     @State private var hovered = false
     @State private var hasMore = false
@@ -31,7 +32,7 @@ struct HistoryRow: View {
                 .frame(width: max(46, timeSize * 4), height: bodySize * 1.5, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 5) {
-                TranscriptText(text: entry.text, bodySize: bodySize, expanded: expanded || choosingWords,
+                TranscriptText(text: entry.text, query: query, bodySize: bodySize, expanded: expanded || choosingWords,
                                choosingWords: choosingWords, selection: range, hasMore: $hasMore,
                                onSelection: select, onCancel: cancel, actions: menuActions)
                 if hasMore && !choosingWords && range == nil {
@@ -108,6 +109,7 @@ struct HistoryRow: View {
 
     private func menuActions() -> [TranscriptMenuAction] {
         var actions = [TranscriptMenuAction(title: "Fix a Word…", run: beginChoosing)]
+        if !query.isEmpty { actions.insert(.init(title: "Copy", run: { controller.copy(entry) }), at: 0) }
         if let url = controller.recordingURL(for: entry) {
             actions.append(.init(title: "Play Recording", run: { controller.playRecording(url) }))
         }
@@ -180,6 +182,7 @@ private struct TranscriptMenuAction {
 
 private struct TranscriptText: NSViewRepresentable {
     let text: String
+    let query: String
     let bodySize: CGFloat
     let expanded: Bool
     let choosingWords: Bool
@@ -224,7 +227,7 @@ private struct TranscriptText: NSViewRepresentable {
             }
         }
         view.onOverflow = { hasMore = $0 }
-        if view.string != text || view.highlight != selection || view.bodySize != bodySize {
+        if view.string != text || view.highlight != selection || view.bodySize != bodySize || view.query != query {
             view.bodySize = bodySize
             let paragraph = NSMutableParagraphStyle()
             paragraph.minimumLineHeight = bodySize * 1.5
@@ -234,6 +237,14 @@ private struct TranscriptText: NSViewRepresentable {
                 .foregroundColor: NSColor(WindowStyle.primary),
                 .paragraphStyle: paragraph
             ])
+            var start = text.startIndex
+            while !query.isEmpty, start < text.endIndex,
+                  let match = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive],
+                                         range: start..<text.endIndex), !match.isEmpty {
+                content.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: NSRange(match, in: text))
+                start = match.upperBound
+            }
+            view.query = query
             if let selection { content.addAttribute(.backgroundColor, value: NSColor(WindowStyle.levels[1]), range: selection) }
             view.textStorage?.setAttributedString(content)
             view.measurement = nil
@@ -249,14 +260,15 @@ private struct TranscriptText: NSViewRepresentable {
     }
 }
 
-private final class SelectableTranscript: NSTextView {
+final class SelectableTranscript: NSTextView {
     var storage: NSTextStorage?
     var onSelection: ((NSRange) -> Void)?
     var onCancel: (() -> Void)?
     var choosingWords = false
     var bodySize: CGFloat = 0
-    var actions: (() -> [TranscriptMenuAction])?
+    fileprivate var actions: (() -> [TranscriptMenuAction])?
     var onOverflow: ((Bool) -> Void)?
+    var query = ""
     var highlight: NSRange?
     var expanded = false {
         didSet { if expanded != oldValue { measurement = nil } }

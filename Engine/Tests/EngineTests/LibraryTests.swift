@@ -461,7 +461,8 @@ func pagesSearchesAndMutatesReopenedFiftyThousandWithoutDroppingUnseenRows() asy
     let deletedAgain = try #require(afterUndo.delete(deleted))
     #expect(afterUndo.totals() == totals)
     let matches = await afterUndo.search("CAFE VINTAGES")
-    #expect(matches.compactMap { afterUndo.entry(number: $0) } == [oldest])
+    #expect(matches.compactMap { afterUndo.entry(number: $0.number) } == [oldest])
+    #expect(matches.map(\.date) == [oldest.createdAt])
     let last = afterUndo.page(at: 49_999)
     #expect(last.suffix(2) == [oldest, expired][...])
     let nextDay = Calendar.current.startOfDay(for: expired.createdAt).addingTimeInterval(86_400)
@@ -688,7 +689,7 @@ func missingTotalsDoNotAuthorizeErasingConflictingCopies() throws {
 }
 
 @Test
-func undoPreservesImportedTimestampTiesAndRollsBackConflictingBatch() throws {
+func undoPreservesImportedTimestampTiesAndRollsBackConflictingBatch() async throws {
     let files = FileManager.default
     let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let library = Library(directory: directory)
@@ -700,14 +701,15 @@ func undoPreservesImportedTimestampTiesAndRollsBackConflictingBatch() throws {
     let expired = makeEntry(date.addingTimeInterval(-60 * 86_400), text: "expired detached sentinel")
     try writeLines([expired, first, middle, latest], to: directory.appendingPathComponent("history.jsonl"))
     #expect(library.load() == [latest, middle, first, expired])
-    let ids = library.matches("tie")
+    let hits = await library.search("tie")
     let dropped = try #require(library.delete(expired))
     let deletion = try #require(library.delete(middle))
     try expectErased([middle.text, expired.text], in: directory)
     let reopened = Library(directory: directory)
     #expect(reopened.load() == [latest, first])
     #expect(reopened.restore([dropped, deletion], retention: .oneMonth, limit: 3, now: date))
-    #expect(reopened.page(at: 0) == [latest, middle, first] && reopened.matches("tie") == ids)
+    #expect(reopened.page(at: 0) == [latest, middle, first])
+    #expect(await reopened.search("tie") == hits)
     let repeatDeletion = try #require(reopened.delete(middle))
     let firstDeletion = try #require(reopened.delete(first))
     reopened.append(first)
@@ -751,7 +753,8 @@ func repeatedOverlappingSearchAndMoreDoNotLoseAppendedRows() async throws {
         #expect(!writer.appendFailed && !writer.cleanupFailed)
         let matches = await search.value
         let complete = Array((1...(50_001 + index)).reversed())
-        #expect(matches == complete || matches.elementsEqual(complete.dropFirst()))
+        let numbers = matches.map(\.number)
+        #expect(numbers == complete || numbers.elementsEqual(complete.dropFirst()))
         #expect(await more.value == "Fixture")
     }
     let cancelled = Task { await reader.search("CAFE MARKER") }

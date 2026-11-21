@@ -300,6 +300,7 @@ final class AppController {
         }
     }
     var isSearchingHistory = false
+    @ObservationIgnored var focusSearchField: (() -> Void)?
     private(set) var previousPage: SidebarSelection = .home
     var waveformLevels: [CGFloat] = Array(
         repeating: WaveformHistory.idleFloor,
@@ -317,7 +318,7 @@ final class AppController {
 
     func historyEntry(number: Int) -> TranscriptEntry? { library.entry(number: number) }
     func historyIndex(before date: Date) -> Int { library.index(before: date) }
-    func searchHistory(_ query: String) async -> [Int] { await library.search(query) }
+    func searchHistory(_ query: String) async -> [Library.SearchHit] { await library.search(query) }
     func mostUsedApp(since start: Date?) async -> String? { await library.mostUsedApp(since: start) }
 
     var dailyTotals: [String: DailyTotal] = [:]
@@ -1108,17 +1109,29 @@ final class AppController {
         .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func prepareInputDeviceForRecording() -> AudioObjectID? {
-        refreshInputDevices()
+    var effectiveInput: AudioInputDevice? {
+        recordingInputOverride ?? inputDevices.first { $0.audioObjectID == defaultInputDeviceID }
+    }
 
+    var usesBuiltInInputFallback: Bool {
+        defaultInputIsBluetooth && preferredPinnedInput?.resolvedDevice(in: inputDevices) == nil
+            && recordingInputOverride != nil
+    }
+
+    private var recordingInputOverride: AudioInputDevice? {
         if let pinnedDevice = preferredPinnedInput?.resolvedDevice(in: inputDevices) {
-            return pinnedDevice.audioObjectID
+            return pinnedDevice
         }
 
         if defaultInputIsBluetooth {
-            return inputDevices.first { $0.transportType == kAudioDeviceTransportTypeBuiltIn }?.audioObjectID
+            return inputDevices.first { $0.transportType == kAudioDeviceTransportTypeBuiltIn }
         }
         return nil
+    }
+
+    private func prepareInputDeviceForRecording() -> AudioObjectID? {
+        refreshInputDevices()
+        return recordingInputOverride?.audioObjectID
     }
 
     private func record(until stop: StopSignal) async throws -> [Float] {

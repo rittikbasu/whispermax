@@ -1,30 +1,60 @@
 import SwiftUI
 
 struct DictionaryPage: View {
+    struct Draft {
+        let id: UUID
+        var word: String
+        var form = ""
+        var adding = false
+    }
+
     @Environment(AppController.self) private var controller
     let now: Date
     var openEntry: UUID?
+    var query = ""
+    @Binding var draft: Draft?
 
+    @State private var position = ScrollPosition()
+
+    @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
+    @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
     @State private var newWord = ""
-    @State private var selected: UUID?
     @FocusState private var addFocused: Bool
 
     var body: some View {
-        ScrollView {
+        let words = query.isEmpty ? controller.wordDictionary : controller.wordDictionary.filter {
+            $0.text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 addField
-                if controller.wordDictionary.isEmpty {
+                if controller.wordDictionary.isEmpty && query.isEmpty {
                     empty
                 } else {
-                    summary
-                        .padding(.vertical, 14)
-                    ForEach(controller.wordDictionary) { entry in
-                        if selected == entry.id {
-                            DictionaryEditor(entry: entry) { selected = nil }
+                    if query.isEmpty {
+                        summary.padding(.vertical, 14)
+                    } else {
+                        Text(words.isEmpty ? "Nothing matches “\(query)”." : "\(words.count.formatted()) \(words.count == 1 ? "word matches" : "words match") “\(query)”.")
+                            .foregroundStyle(WindowStyle.secondary)
+                            .font(.system(size: bodySize))
+                            .padding(.vertical, 14)
+                    }
+                    ForEach(words) { entry in
+                        if let current = draft, current.id == entry.id {
+                            let editing = Binding(
+                                get: { draft?.id == entry.id ? draft ?? current : current },
+                                set: { if draft?.id == entry.id { draft = $0 } }
+                            )
+                            DictionaryEditor(entry: entry, draft: editing) { draft = nil }
                                 .padding(.horizontal, -12)
                         } else {
                             Button {
-                                selected = entry.id
+                                if let draft, let previous = controller.wordDictionary.first(where: { $0.id == draft.id }),
+                                   draft.word != previous.text,
+                                   !controller.updateDictionaryEntry(draft.id, word: draft.word) {
+                                    return
+                                }
+                                draft = Draft(id: entry.id, word: entry.text)
                             } label: {
                                 row(entry)
                             }
@@ -38,41 +68,47 @@ struct DictionaryPage: View {
             .padding(.top, 14)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity)
+            .background(PageScrollVisibility())
         }
-        .onAppear { selected = openEntry }
+        .scrollPosition($position)
+        .onChange(of: query) {
+            if !query.isEmpty { position.scrollTo(edge: .top) }
+        }
+        .windowScrollFade()
+        .onAppear {
+            if draft == nil, let openEntry, let entry = controller.wordDictionary.first(where: { $0.id == openEntry }) {
+                draft = Draft(id: entry.id, word: entry.text)
+            }
+        }
     }
 
     private var addField: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Button {
-                    if controller.canAddWordDictionaryEntry(newWord) { add() }
-                    else { addFocused = true }
-                } label: {
-                    Image(systemName: "plus")
-                        .frame(width: 14)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(WindowStyle.tertiary)
-                .accessibilityLabel("Add a word or a name")
-                TextField("Add a word or a name", text: $newWord, prompt: Text(""))
-                    .textFieldStyle(.plain)
-                    .overlay(alignment: .leading) {
-                        if newWord.isEmpty {
-                            Text("Add a word or a name")
-                                .foregroundStyle(WindowStyle.placeholder)
-                                .accessibilityHidden(true)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .font(.system(size: 15))
-                    .onSubmit(add)
-                    .focused($addFocused)
+        HStack(spacing: 10) {
+            Button {
+                if controller.canAddWordDictionaryEntry(newWord) { add() }
+                else { addFocused = true }
+            } label: {
+                Image(systemName: "plus").frame(width: 14)
             }
-            .padding(.top, 4)
-            .padding(.bottom, 13)
-            Rectangle().fill(WindowStyle.hairline).frame(height: 1)
+            .buttonStyle(.plain)
+            .foregroundStyle(WindowStyle.tertiary)
+            .accessibilityLabel("Add a word or a name")
+            TextField("Add a word or a name", text: $newWord, prompt: Text(""))
+                .textFieldStyle(.plain)
+                .overlay(alignment: .leading) {
+                    if newWord.isEmpty {
+                        Text("Add a word or a name")
+                            .foregroundStyle(WindowStyle.placeholder)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .font(.system(size: bodySize + 1))
+                .onSubmit(add)
+                .focused($addFocused)
         }
+        .padding(.vertical, 8)
+        .background(addFocused ? WindowStyle.raised : .clear, in: WindowStyle.row)
     }
 
     private func add() {
@@ -90,7 +126,7 @@ struct DictionaryPage: View {
         let lead = Text("\(count.formatted()) \(count == 1 ? "word" : "words").").fontWeight(.medium)
         let detail = Text(learned == 0 ? "" : " \(amount) learned from your corrections.")
             .foregroundStyle(WindowStyle.secondary)
-        return Text("\(lead)\(detail)").font(WindowStyle.body).lineSpacing(4)
+        return Text("\(lead)\(detail)").font(.system(size: bodySize)).lineSpacing(4)
     }
 
     private var empty: some View {
@@ -100,7 +136,7 @@ struct DictionaryPage: View {
                 .tracking(-0.28)
                 .accessibilityAddTraits(.isHeader)
             Text("Add them here, or double-click a wrong word in History and type what you meant. Either way it is spelled your way from then on.")
-                .font(WindowStyle.body)
+                .font(.system(size: bodySize))
                 .lineSpacing(4)
                 .foregroundStyle(WindowStyle.secondary)
         }
@@ -111,19 +147,19 @@ struct DictionaryPage: View {
     private func row(_ entry: WordDictionaryEntry) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(entry.text).font(WindowStyle.body.weight(.medium))
+                Text(entry.text).font(.system(size: bodySize, weight: .medium))
                 Spacer()
                 if let learned = entry.learnedAt {
                     let date = learned.formatted(.dateTime.day().month(.abbreviated).locale(Locale(identifier: "en_GB")))
                     Text(Calendar.current.isDate(learned, inSameDayAs: now) ? "learned today" : "learned \(date)")
-                        .font(WindowStyle.small)
+                        .font(.system(size: smallSize))
                         .foregroundStyle(WindowStyle.tertiary)
                 }
             }
             if let forms = entry.heardAs, !forms.isEmpty {
                 let replaces = Text("replaces").foregroundStyle(WindowStyle.tertiary)
                 Text("\(replaces) \(forms.joined(separator: ", "))")
-                    .font(WindowStyle.small)
+                    .font(.system(size: smallSize))
                     .foregroundStyle(WindowStyle.secondary)
             }
         }
@@ -136,21 +172,19 @@ struct DictionaryPage: View {
 private struct DictionaryEditor: View {
     @Environment(AppController.self) private var controller
     let entry: WordDictionaryEntry
+    @Binding var draft: DictionaryPage.Draft
     let close: () -> Void
 
-    @State private var word = ""
-    @State private var form = ""
-    @State private var adding = false
     @FocusState private var formFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 12) {
-                TextField("Word", text: $word)
+                TextField("Word", text: $draft.word)
                     .textFieldStyle(.plain)
                     .font(WindowStyle.body.weight(.medium))
                     .onSubmit {
-                        if saveWord() { close() }
+                        if draft.word == entry.text || controller.updateDictionaryEntry(entry.id, word: draft.word) { close() }
                     }
                 Button("Remove") {
                     controller.deleteWordDictionaryEntry(entry)
@@ -179,16 +213,16 @@ private struct DictionaryEditor: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop replacing \(variant)")
                 }
-                if adding {
-                    TextField("Another way it gets written", text: $form)
+                if draft.adding {
+                    TextField("Another way it gets written", text: $draft.form)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 183)
                         .focused($formFocused)
                         .onSubmit(addForm)
-                        .onExitCommand { adding = false }
+                        .onExitCommand { draft.adding = false }
                 } else {
                     Button {
-                        adding = true
+                        draft.adding = true
                         formFocused = true
                     } label: {
                         Text("+ another way it gets written")
@@ -206,26 +240,17 @@ private struct DictionaryEditor: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(WindowStyle.raised, in: WindowStyle.row)
-        .onAppear { word = entry.text }
-        .onDisappear { _ = saveWord() }
-        .onExitCommand {
-            word = entry.text
-            close()
-        }
-    }
-
-    private func saveWord() -> Bool {
-        word == entry.text || controller.updateDictionaryEntry(entry.id, word: word)
+        .onExitCommand(perform: close)
     }
 
     private func addForm() {
-        let value = form.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let value = draft.form.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let forms = entry.heardAs ?? []
         if !value.isEmpty, !forms.contains(where: { $0.localizedCaseInsensitiveCompare(value) == .orderedSame }) {
             controller.updateDictionaryEntry(entry.id, forms: forms + [value])
         }
-        form = ""
-        adding = false
+        draft.form = ""
+        draft.adding = false
     }
 }
 

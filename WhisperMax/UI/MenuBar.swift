@@ -56,7 +56,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         paste.isEnabled = controller.canPasteLastTranscript
         menu.addItem(.separator())
 
-        let microphone = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+        let microphone = NSMenuItem(title: "Microphone: \(controller.effectiveInput?.name ?? "No input available")",
+                                    action: nil, keyEquivalent: "")
         let inputs = NSMenu()
         inputs.autoenablesItems = false
         let automatic = NSMenuItem(title: "Automatic", action: #selector(chooseInput(_:)), keyEquivalent: "")
@@ -71,7 +72,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
             inputs.addItem(item)
         }
         microphone.submenu = inputs
-        microphone.badge = NSMenuItemBadge(string: controller.preferredPinnedInput?.name ?? "Automatic")
         menu.addItem(microphone)
         menu.addItem(.separator())
 
