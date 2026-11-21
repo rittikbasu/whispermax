@@ -1,28 +1,37 @@
 import AppKit
 import SwiftUI
 
+struct HistoryCorrection {
+    let entry: TranscriptEntry
+    var selection: NSRange?
+    var replacement = ""
+    var error: String?
+    var focusReplacement = true
+
+    var original: String? {
+        guard let selection, let range = Range(selection, in: entry.text) else { return nil }
+        return String(entry.text[range])
+    }
+}
+
 struct HistoryRow: View {
     @Environment(AppController.self) private var controller
     let entry: TranscriptEntry
     let scene: HistoryScene
+    @Binding var correction: HistoryCorrection?
     var query = ""
 
     @State private var hovered = false
     @State private var hasMore = false
     @State private var expanded = false
-    @State private var choosingWords = false
-    @State private var selection: NSRange?
-    @State private var replacement = ""
-    @State private var saveError: String?
     @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
     @ScaledMetric(relativeTo: .caption) private var timeSize: CGFloat = 11.5
     @FocusState private var editing: Bool
-    @FocusState private var focusedAction: Action?
-    private enum Action { case copy, fix, delete }
 
-    private var range: NSRange? { selection ?? scene.correction }
-    private var raised: Bool { hovered || scene.hovered != nil || range != nil || choosingWords || focusedAction != nil }
+    private var draft: HistoryCorrection? { correction?.entry.id == entry.id ? correction : nil }
+    private var choosingWords: Bool { draft != nil && draft?.selection == nil }
+    private var raised: Bool { hovered || scene.hovered != nil || draft != nil }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -32,26 +41,24 @@ struct HistoryRow: View {
                 .frame(width: max(46, timeSize * 4), height: bodySize * 1.5, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 5) {
-                TranscriptText(text: entry.text, query: query, bodySize: bodySize, expanded: expanded || choosingWords,
-                               choosingWords: choosingWords, selection: range, hasMore: $hasMore,
+                TranscriptText(text: entry.text, query: query, bodySize: bodySize, expanded: expanded || draft != nil,
+                               choosingWords: choosingWords, correcting: draft != nil,
+                               selection: draft?.entry.text == entry.text ? draft?.selection : nil, hasMore: $hasMore,
                                onSelection: select, onCancel: cancel, actions: menuActions)
-                if hasMore && !choosingWords && range == nil {
+                if hasMore && draft == nil {
                     Button(expanded ? "Show less" : "Show all") { expanded.toggle() }
                         .buttonStyle(.plain)
                         .foregroundStyle(WindowStyle.secondary)
                         .font(.system(size: smallSize))
                 }
-                if let range, let old = Range(range, in: entry.text) {
-                    correction(String(entry.text[old]), range: range)
+                if let draft, let original = draft.original {
+                    editor(original, draft: draft)
                         .padding(.top, 4)
-                    if let saveError {
-                        Text(saveError).font(.system(size: smallSize)).foregroundStyle(WindowStyle.secondary)
-                    }
                 } else if choosingWords {
-                    HStack {
-                        Text("Hold Shift and use the arrow keys to select words, then press Return.")
-                        Spacer()
-                        Button("Cancel", action: cancel).buttonStyle(.plain)
+                    HStack(alignment: .top, spacing: 12) {
+                        Text("Select the words to correct. With the keyboard, hold Shift and use the arrows, then press Return.")
+                        Spacer(minLength: 0)
+                        cancelButton
                     }
                     .font(.system(size: smallSize))
                     .foregroundStyle(WindowStyle.secondary)
@@ -67,24 +74,16 @@ struct HistoryRow: View {
                     if entry.outcome == .notLanded {
                         Text(entry.insertionTargetName == nil ? "didn't land" : "· didn't land")
                             .foregroundStyle(WindowStyle.tertiary)
+                            .fixedSize()
                     }
                     Spacer(minLength: 8)
-                    if range == nil && !choosingWords {
-                        HStack(spacing: 14) {
-                            Button("Fix a Word…", action: beginChoosing)
-                                .focusable()
-                                .focused($focusedAction, equals: .fix)
-                                .opacity(focusedAction == .fix ? 1 : 0)
-                            Button("Copy") { controller.copy(entry) }
-                                .focused($focusedAction, equals: .copy)
-                            Button("Delete", role: .destructive) { controller.deleteEntry(entry) }
-                                .foregroundStyle(raised ? WindowStyle.secondary : WindowStyle.tertiary)
-                                .focused($focusedAction, equals: .delete)
-                                .accessibilityLabel("Delete transcript")
-                                .help("Delete this transcript")
+                    if draft == nil {
+                        HStack(spacing: 5) {
+                            HistoryAction(title: "Correct", size: smallSize, action: beginChoosing)
+                            HistoryAction(title: "Copy", size: smallSize) { controller.copy(entry) }
+                            HistoryAction(title: "Delete", size: smallSize, color: WindowStyle.tertiary) { controller.deleteEntry(entry) }
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(WindowStyle.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .font(.system(size: smallSize))
@@ -104,15 +103,20 @@ struct HistoryRow: View {
             }
         }
         .accessibilityAction(named: Text("Copy")) { controller.copy(entry) }
-        .accessibilityAction(named: Text("Fix a Word")) { beginChoosing() }
+        .accessibilityAction(named: Text("Correct")) { beginChoosing() }
         .accessibilityAction(named: Text("Delete")) { controller.deleteEntry(entry) }
         .onAppear {
-            if scene.correction != nil { replacement = scene.replacement }
+            if let selection = scene.correction {
+                correction = HistoryCorrection(entry: entry, selection: selection, replacement: scene.replacement)
+            }
+        }
+        .onChange(of: draft != nil) { _, active in
+            if !active { editing = false }
         }
     }
 
     private func menuActions() -> [TranscriptMenuAction] {
-        var actions = [TranscriptMenuAction(title: "Fix a Word…", run: beginChoosing)]
+        var actions = [TranscriptMenuAction(title: "Correct", run: beginChoosing)]
         if !query.isEmpty { actions.insert(.init(title: "Copy", run: { controller.copy(entry) }), at: 0) }
         if let url = controller.recordingURL(for: entry) {
             actions.append(.init(title: "Play Recording", run: { controller.playRecording(url) }))
@@ -121,61 +125,144 @@ struct HistoryRow: View {
         return actions
     }
 
-    private func correction(_ old: String, range: NSRange) -> some View {
-        HStack(spacing: 9) {
-            Text(old).strikethrough().foregroundStyle(WindowStyle.secondary).lineLimit(1)
-                .accessibilityLabel("Replace \(old)")
-            Image(systemName: "arrow.right").font(.system(size: 9)).accessibilityHidden(true)
-            TextField("Replacement", text: $replacement, prompt: Text("Type what you meant").foregroundStyle(WindowStyle.tertiary))
-                .textFieldStyle(.plain)
-                .foregroundStyle(WindowStyle.primary)
-                .focused($editing)
-                .onSubmit {
-                    guard replacement.contains(where: { !$0.isWhitespace }) else { return }
-                    saveError = controller.fixWord(in: entry, range: range, replacement: replacement)
-                    if saveError == nil { cancel() }
-                }
-                .onExitCommand(perform: cancel)
-            Text("from now on")
-                .font(.system(size: smallSize))
-                .fixedSize()
-            Image(systemName: "return")
-                .font(.system(size: 9, weight: .medium))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 5))
-                .accessibilityHidden(true)
+    private var cancelButton: some View {
+        HistoryAction(title: "Cancel", size: smallSize, action: cancel)
+    }
+
+    private func editor(_ original: String, draft: HistoryCorrection) -> some View {
+        let replacement = Binding(get: { self.draft?.replacement ?? "" }, set: {
+            guard self.draft != nil else { return }
+            correction?.replacement = $0
+        })
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(original).strikethrough().foregroundStyle(WindowStyle.secondary).lineLimit(1)
+                    .frame(maxWidth: 124, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel("Replace \(original)")
+                Image(systemName: "arrow.right").font(.system(size: 9)).accessibilityHidden(true)
+                TextField("Replacement", text: replacement, prompt: Text("Type what you meant").foregroundStyle(WindowStyle.tertiary))
+                    .textFieldStyle(.plain)
+                    .foregroundStyle(WindowStyle.primary)
+                    .focused($editing)
+                    .onAppear {
+                        guard self.draft?.focusReplacement == true else { return }
+                        correction?.focusReplacement = false
+                        editing = true
+                    }
+                    .onSubmit(save)
+            }
+            HStack(spacing: 12) {
+                Text("Also applies to future dictations")
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                cancelButton
+                HistoryAction(title: "Save", size: smallSize, color: canSave ? WindowStyle.primary : WindowStyle.placeholder, action: save)
+                    .disabled(!canSave)
+            }
+            .font(.system(size: smallSize))
+            if let error = draft.error {
+                Text(error)
+                    .font(.system(size: smallSize))
+                    .foregroundStyle(WindowStyle.secondary)
+            }
         }
         .font(.system(size: bodySize - 1))
         .foregroundStyle(WindowStyle.tertiary)
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(WindowStyle.background, in: RoundedRectangle(cornerRadius: 8))
+        .onExitCommand(perform: cancel)
+    }
+
+    private var canSave: Bool {
+        guard let draft, let original = draft.original else { return false }
+        let trimmed = draft.replacement.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return !trimmed.isEmpty && trimmed != original
+    }
+
+    private func save() {
+        guard let draft, let selection = draft.selection, canSave else { return }
+        if let error = controller.fixWord(in: draft.entry, range: selection, replacement: draft.replacement) {
+            correction?.error = error
+        } else {
+            cancel()
+        }
     }
 
     private func beginChoosing() {
-        if range == nil {
-            if hasMore { expanded = true }
-            choosingWords = true
-        } else { editing = true }
+        if draft == nil { correction = HistoryCorrection(entry: entry) }
+        else if !choosingWords { editing = true }
     }
 
     private func cancel() {
+        guard draft != nil else { return }
         editing = false
-        choosingWords = false
-        selection = nil
-        saveError = nil
+        correction = nil
     }
 
     private func select(_ selected: NSRange) {
         guard let range = Range(selected, in: entry.text),
               let first = entry.text[range].firstIndex(where: { !$0.isWhitespace }),
               let last = entry.text[range].lastIndex(where: { !$0.isWhitespace }) else { return }
-        selection = NSRange(first...last, in: entry.text)
-        replacement = ""
-        saveError = nil
-        choosingWords = false
+        let selection = NSRange(first...last, in: entry.text)
+        if draft?.selection != selection || draft?.entry != entry {
+            correction = HistoryCorrection(entry: entry, selection: selection)
+        }
         editing = true
+    }
+}
+
+private struct HistoryAction: NSViewRepresentable {
+    @Environment(\.isEnabled) private var enabled
+    let title: String
+    let size: CGFloat
+    var color = WindowStyle.secondary
+    let action: () -> Void
+
+    final class Control: NSButton {
+        var onPress: (() -> Void)?
+        @objc func press() { onPress?() }
+
+        override func keyDown(with event: NSEvent) {
+            guard event.characters == " ",
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else {
+                super.keyDown(with: event)
+                return
+            }
+            if isEnabled, !event.isARepeat { performClick(nil) }
+        }
+
+        override func accessibilityPerformPress() -> Bool {
+            guard isEnabled, !isHiddenOrHasHiddenAncestor else { return false }
+            performClick(nil)
+            return true
+        }
+    }
+
+    func makeNSView(context: Context) -> Control {
+        let button = Control()
+        button.isBordered = false
+        button.setButtonType(.momentaryChange)
+        button.target = button
+        button.action = #selector(Control.press)
+        button.setAccessibilityElement(true)
+        button.setAccessibilityRole(.button)
+        button.setAccessibilityLabel(title)
+        return button
+    }
+
+    func updateNSView(_ button: Control, context: Context) {
+        button.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor(color)
+        ])
+        button.isEnabled = enabled
+        button.onPress = action
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Control, context: Context) -> CGSize? {
+        let label = (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size)])
+        return CGSize(width: ceil(label.width) + 8, height: max(20, ceil(label.height)))
     }
 }
 
@@ -185,11 +272,13 @@ private struct TranscriptMenuAction {
 }
 
 private struct TranscriptText: NSViewRepresentable {
+    @Environment(\.isEnabled) private var enabled
     let text: String
     let query: String
     let bodySize: CGFloat
     let expanded: Bool
     let choosingWords: Bool
+    let correcting: Bool
     let selection: NSRange?
     @Binding var hasMore: Bool
     let onSelection: (NSRange) -> Void
@@ -220,10 +309,13 @@ private struct TranscriptText: NSViewRepresentable {
     func updateNSView(_ view: SelectableTranscript, context: Context) {
         view.onSelection = onSelection
         view.onCancel = onCancel
-        view.actions = actions
+        view.correcting = correcting
+        view.isSelectable = enabled
+        view.actions = enabled ? actions : nil
         if view.choosingWords != choosingWords {
             view.choosingWords = choosingWords
             if choosingWords {
+                view.setSelectedRange(NSRange(location: 0, length: 0))
                 Task { @MainActor [weak view] in
                     guard let view, view.choosingWords else { return }
                     view.window?.makeFirstResponder(view)
@@ -269,6 +361,7 @@ final class SelectableTranscript: NSTextView {
     var onSelection: ((NSRange) -> Void)?
     var onCancel: (() -> Void)?
     var choosingWords = false
+    var correcting = false
     var bodySize: CGFloat = 0
     fileprivate var actions: (() -> [TranscriptMenuAction])?
     var onOverflow: ((Bool) -> Void)?
@@ -312,7 +405,7 @@ final class SelectableTranscript: NSTextView {
         switch event.keyCode {
         case 36, 76: reportSelection()
         case 53:
-            if choosingWords { onCancel?() }
+            if correcting { onCancel?() }
             else { super.keyDown(with: event) }
         default: super.keyDown(with: event)
         }

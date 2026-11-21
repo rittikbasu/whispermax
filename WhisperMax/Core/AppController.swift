@@ -192,6 +192,7 @@ final class AppController {
         return library.page(at: index).dropFirst(index % Library.pageSize).first
     }
 
+    func containsHistoryEntry(_ entry: TranscriptEntry) -> Bool { library.contains(entry) }
     func historyEntry(number: Int) -> TranscriptEntry? { library.entry(number: number) }
     func historyIndex(before date: Date) -> Int { library.index(before: date) }
     func searchHistory(_ query: String) async -> [Library.SearchHit] { await library.search(query) }
@@ -730,7 +731,6 @@ final class AppController {
 
     func dismissRecorderNotice() {
         guard phase.dismissesRecorderNotice else { return }
-        // Suppress a retract animation for explicit dismissal.
         recorderDidDismiss?()
         returnToIdle()
     }

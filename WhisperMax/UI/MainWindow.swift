@@ -13,6 +13,7 @@ struct MainWindow: View {
     var renderUpdate: (version: String, restart: () -> Void)?
     @State var query = ""
     @State private var dictionaryDraft: DictionaryPage.Draft?
+    @State private var historyCorrection: HistoryCorrection?
     @State private var completedSearch: SearchResults?
     @State private var titlebarHeight: CGFloat = 0
 
@@ -25,9 +26,6 @@ struct MainWindow: View {
             }
         }
         .windowFullScreenBehavior(.disabled)
-        .frame(minWidth: MainWindowChrome.minimumSize.width, maxWidth: .infinity,
-               minHeight: MainWindowChrome.minimumSize.height - titlebarHeight,
-               maxHeight: .infinity)
         .background(WindowStyle.background.ignoresSafeArea())
         .foregroundStyle(WindowStyle.primary)
         .tint(WindowStyle.filled)
@@ -63,13 +61,16 @@ struct MainWindow: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 if let deletion = controller.pendingTranscriptDeletion {
-                    DeletionNotice(deletion: deletion, undo: controller.undoPendingDeletion,
+                    DeletionNotice(deletion: deletion, editing: historyCorrection != nil || dictionaryDraft != nil, undo: controller.undoPendingDeletion,
                                    interaction: controller.holdDeletionNotice)
                         .transition(reduceMotion ? .opacity : .offset(y: 5).combined(with: .opacity))
                 }
             }
             .animation(.easeOut(duration: reduceMotion ? 0.12 : 0.18), value: controller.pendingTranscriptDeletion != nil)
         }
+        .frame(minWidth: MainWindowChrome.minimumSize.width, maxWidth: .infinity,
+               minHeight: MainWindowChrome.minimumSize.height - titlebarHeight,
+               maxHeight: .infinity)
         .onChange(of: controller.pendingTranscriptDeletion?.title) { _, _ in
             if let deletion = controller.pendingTranscriptDeletion, let window = NSApp.keyWindow {
                 NSAccessibility.post(element: window, notification: .announcementRequested,
@@ -83,14 +84,19 @@ struct MainWindow: View {
             if (notification.object as? NSWindow)?.toolbar?.identifier == "MainWindow" {
                 controller.holdDeletionNotice(false)
                 controller.isSearchingHistory = false
+                historyCorrection = nil
             }
         }
         .onExitCommand {
-            if controller.isSearchingHistory { controller.isSearchingHistory = false }
+            if historyCorrection != nil { historyCorrection = nil }
+            else if controller.isSearchingHistory { controller.isSearchingHistory = false }
             else if controller.sidebarSelection == .settings { controller.sidebarSelection = controller.previousPage }
         }
         .onChange(of: controller.isSearchingHistory) { _, searching in
-            if !searching { query = "" }
+            if !searching {
+                query = ""
+                historyCorrection = nil
+            }
         }
     }
 
@@ -109,7 +115,9 @@ struct MainWindow: View {
                 if dictionary {
                     DictionaryPage(now: fixedDate ?? today, openEntry: openDictionaryEntry, query: term, draft: $dictionaryDraft)
                 } else {
-                    HistoryPage(now: fixedDate ?? today, scene: scene, awaitingSearch: request != nil && results == nil)
+                    HistoryPage(now: fixedDate ?? today, scene: scene,
+                                correction: backgroundHidden ? .constant(nil) : $historyCorrection,
+                                awaitingSearch: request != nil && results == nil)
                 }
             }
             .opacity(backgroundHidden ? 0 : 1)
@@ -120,10 +128,16 @@ struct MainWindow: View {
             if settings {
                 SettingsPage(renderLogin: renderLogin, update: renderUpdate)
             } else if let results {
-                HistoryPage(now: fixedDate ?? today, scene: scene, results: results)
+                HistoryPage(now: fixedDate ?? today, scene: scene, correction: $historyCorrection, results: results,
+                            awaitingSearch: results.request != request)
                     .background(WindowStyle.background.ignoresSafeArea())
             }
         }
+        .onChange(of: controller.historyRevision) {
+            if let draft = historyCorrection, !controller.containsHistoryEntry(draft.entry) { historyCorrection = nil }
+        }
+        .onChange(of: controller.sidebarSelection) { historyCorrection = nil }
+        .onChange(of: term) { historyCorrection = nil }
         .task(id: request) {
             guard !Task.isCancelled else { return }
             guard let request else { completedSearch = nil; return }
@@ -142,6 +156,7 @@ struct MainWindow: View {
 
 private struct DeletionNotice: View {
     let deletion: PendingTranscriptDeletion
+    let editing: Bool
     let undo: () -> Void
     let interaction: (Bool) -> Void
     @Environment(\.colorSchemeContrast) private var contrast
@@ -169,8 +184,8 @@ private struct DeletionNotice: View {
             }
             .buttonStyle(.plain)
             .focused($focused)
-            .keyboardShortcut("z", modifiers: .command)
-            .help("Undo deletion (⌘Z)")
+            .keyboardShortcut(editing ? nil : KeyboardShortcut("z", modifiers: .command))
+            .help(editing ? "Undo deletion" : "Undo deletion (⌘Z)")
             .accessibilityLabel(deletion.restoreFailed ? "Retry restoring transcripts" : "Undo deletion")
             .accessibilityFocused($reading, equals: .action)
         }
@@ -390,6 +405,8 @@ final class MainWindowChrome: NSObject, NSToolbarDelegate, NSTextFieldDelegate {
     func handleSearchUndo(_ event: NSEvent) -> Bool {
         guard controller.pendingTranscriptDeletion != nil, event.charactersIgnoringModifiers == "z",
               event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return false }
+        if let editor = window?.firstResponder as? NSTextView, editor.isEditable,
+           editor !== searchField.currentEditor() { return false }
         controller.undoPendingDeletion()
         return true
     }
@@ -577,6 +594,8 @@ struct PageScrollVisibility: NSViewRepresentable {
         var pageHidden = false {
             didSet { enclosingScrollView?.isHidden = pageHidden }
         }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

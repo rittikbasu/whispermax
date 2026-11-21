@@ -67,6 +67,8 @@ final class RecorderPanelView: NSView {
     override var isFlipped: Bool { true }
 
     private static let ink = NSColor(srgbRed: 0.949, green: 0.949, blue: 0.949, alpha: 1)
+    private static let meterInset = RecorderPanelGeometry.shoulder + 13
+    private static let rippleDelay: TimeInterval = 0.12
     private final class NoticeButton: NSButton {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func draw(_ dirtyRect: NSRect) {}
@@ -106,13 +108,19 @@ final class RecorderPanelView: NSView {
         let ownsCopy: Bool
         var alpha: CGFloat
     }
+    private struct Cue {
+        let center: CGPoint
+        var opacity: CGFloat
+    }
     private var outgoing: [Content] = []
-    private var outgoingCue: CGFloat = 0
+    private var outgoingCue: Cue?
+    private var entryCueOpacity: CGFloat = 0
     private var now: TimeInterval = 0
     private var changedAt: TimeInterval = 0
     private var listeningAt: TimeInterval = 0
     private var fromSize: CGSize = .zero
     private var duration: TimeInterval = 0.27
+    private var fadeDuration: TimeInterval = 0.14
     private var age: Double { max(0, now - changedAt) }
     private var fraction: CGFloat { min(1, age / duration) }
     private var successDelay: TimeInterval {
@@ -122,7 +130,7 @@ final class RecorderPanelView: NSView {
         default: return 0
         }
     }
-    private var fade: CGFloat { min(1, age / (reduceMotion ? duration : (successDelay > 0 ? successDelay : 0.14))) }
+    private var fade: CGFloat { min(1, age / fadeDuration) }
     private var size: CGSize {
         let target = size(for: state)
         let f = fraction
@@ -145,7 +153,12 @@ final class RecorderPanelView: NSView {
     }
 
     private var incomingAlpha: CGFloat {
+        // If stop interrupted the opening, don't bring in a second meter before
+        // the result arrives. An already visible meter continues straight through.
         guard !reduceMotion else { return fade }
+        if state == .transcribing, !outgoing.contains(where: { $0.state == .listening }) {
+            return min(room(for: state), max(0, min(1, (age - Self.rippleDelay) / fadeDuration)))
+        }
         let arrival = successDelay > 0 ? min(1, max(0, (age - successDelay) / 0.075)) : fade
         return min(arrival, room(for: state))
     }
@@ -159,16 +172,26 @@ final class RecorderPanelView: NSView {
         }
         let alpha = incomingAlpha
         if state != .hidden, alpha > 0 {
-            layers.append(Content(state: state, age: age, listeningTime: now - listeningAt, level: level,
+            let meterTime = (state == .transcribing ? changedAt : now) - listeningAt
+            layers.append(Content(state: state, age: age, listeningTime: meterTime, level: level,
                                   elapsed: elapsed, ownsCopy: stillOwnsCopy, alpha: alpha))
         }
         return layers
     }
 
-    private func cueOpacity(_ layers: [Content]) -> CGFloat {
-        if state == .hidden { return outgoingCue * (1 - fade) }
-        guard state.hasMeter || outgoingCue > 0 || outgoing.contains(where: { $0.state.hasMeter }) else { return 0 }
-        return max(0, 1 - layers.reduce(0) { $0 + (!state.hasMeter || $1.state.hasMeter ? $1.alpha : 0) })
+    private var cue: Cue? {
+        guard state == .listening else {
+            guard var cue = outgoingCue else { return nil }
+            cue.opacity *= 1 - fade
+            return cue
+        }
+        let meterX = Self.meterInset + 1.75
+        let safeX = (bounds.width - geometry.cutoutWidth) / 2 - (geometry.cutoutWidth > 0 ? 4 : 7)
+        let anchoredX = geometry.cutoutWidth > 0 ? safeX : bounds.midX
+        let x = reduceMotion ? anchoredX : max(meterX, min(safeX, bounds.midX - size.width / 2 + 7))
+        let midY = geometry.earHeight / 2
+        let y = reduceMotion ? midY : min(midY, max(5, size.height / 2))
+        return Cue(center: CGPoint(x: x, y: y), opacity: entryCueOpacity)
     }
 
     override init(frame: CGRect) {
@@ -188,7 +211,7 @@ final class RecorderPanelView: NSView {
         guard next != state else { return }
         let currentSize = size
         let layers = contents
-        outgoingCue = cueOpacity(layers)
+        outgoingCue = next == .listening ? nil : cue
         outgoing = layers
         fromSize = currentSize.height > 0 || next == .hidden ? currentSize
             : CGSize(width: 18, height: 5)
@@ -196,7 +219,11 @@ final class RecorderPanelView: NSView {
         duration = reduceMotion ? 0.15 : (next == .hidden || target.height < currentSize.height ? 0.21 : 0.275)
         state = next
         changedAt = time
-        if next == .listening { listeningAt = time }
+        fadeDuration = reduceMotion ? duration : (successDelay > 0 ? successDelay : 0.14)
+        if next == .listening {
+            listeningAt = time
+            entryCueOpacity = 1
+        }
         setAccessibilityElement(next != .hidden)
         setAccessibilityLabel(spokenLabel)
         if let action = next.action {
@@ -209,13 +236,14 @@ final class RecorderPanelView: NSView {
     @discardableResult
     func advance(to time: TimeInterval) -> Bool {
         now = time
+        if state == .listening { entryCueOpacity = min(entryCueOpacity, 1 - incomingAlpha) }
         let showAction = state.action != nil && incomingAlpha > 0.55
         if button.isHidden == showAction {
             button.isHidden = !showAction
             button.setAccessibilityElement(showAction)
         }
         needsDisplay = true
-        if fraction == 1 { outgoing.removeAll(); outgoingCue = 0 }
+        if fraction == 1 { outgoing.removeAll(); outgoingCue = nil }
         return fraction < 1 || (!reduceMotion && state.hasMeter)
     }
 
@@ -236,7 +264,7 @@ final class RecorderPanelView: NSView {
 
     func hideImmediately() {
         state = .hidden
-        outgoingCue = 0
+        outgoingCue = nil
         outgoing.removeAll()
         fromSize = size(for: .hidden)
         button.isHidden = true
@@ -294,17 +322,11 @@ final class RecorderPanelView: NSView {
             context.endTransparencyLayer()
         }
         context.restoreGState()
-        let cue = cueOpacity(layers)
-        if cue > 0 { drawCue(cue, in: context) }
+        if let cue, cue.opacity > 0 { drawCue(cue, in: context) }
     }
 
-    private func drawCue(_ opacity: CGFloat, in context: CGContext) {
-        let meterX = RecorderPanelGeometry.shoulder + 14.75
-        let safeX = (bounds.width - geometry.cutoutWidth) / 2 - (geometry.cutoutWidth > 0 ? 4 : 7)
-        let anchoredX = geometry.cutoutWidth > 0 ? safeX : bounds.midX
-        let x = reduceMotion ? anchoredX : max(meterX, min(safeX, bounds.midX - size.width / 2 + 7))
-        let midY = geometry.earHeight / 2
-        let y = reduceMotion ? midY : min(midY, max(5, size.height / 2))
+    private func drawCue(_ cue: Cue, in context: CGContext) {
+        let (x, y, opacity) = (cue.center.x, cue.center.y, cue.opacity)
         context.saveGState()
         context.setBlendMode(.destinationOver)
         NSColor.black.withAlphaComponent(opacity).setFill()
@@ -352,16 +374,17 @@ final class RecorderPanelView: NSView {
         }
         let item = content.state
         let midY = geometry.earHeight / 2
-        let x = RecorderPanelGeometry.shoulder + 13
+        let x = Self.meterInset
         let right = bounds.width - x
         let symbol = CGRect(x: x, y: midY - 7.5, width: 15, height: 15)
         let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
         let age = content.age
         switch item {
         case .listening, .transcribing:
+            let rippleTime = age - Self.rippleDelay
             drawRecorderMeter(at: CGPoint(x: x, y: midY), level: content.level,
-                             listeningTime: content.listeningTime, transitionTime: age,
-                             rippling: item == .transcribing,
+                             listeningTime: content.listeningTime, transitionTime: max(0, rippleTime),
+                             rippling: item == .transcribing && (reduceMotion || rippleTime > 0),
                              reduced: reduceMotion, color: Self.ink)
             let total = Int(content.elapsed.rounded(.down))
             let timer = String(format: "%d:%02d", total / 60, total % 60)

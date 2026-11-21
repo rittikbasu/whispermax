@@ -90,6 +90,11 @@ enum RenderMode {
                 try checkRecorder(in: directory)
                 return
             }
+            if CommandLine.arguments.contains("--whispermax-history-correction-only") {
+                try checkManualCorrection(in: directory, now: now, defaults: defaults)
+                try checkCorrectionControls(in: directory, now: now, defaults: defaults)
+                return
+            }
             if CommandLine.arguments.contains("--whispermax-onboarding-only") {
                 try checkOnboarding(in: directory, defaults: defaults)
                 try checkLoginItem(in: directory)
@@ -107,6 +112,7 @@ enum RenderMode {
             try checkMigrationOrdering(in: directory, defaults: defaults)
             try checkRetention(in: directory, now: now, defaults: defaults)
             try checkManualCorrection(in: directory, now: now, defaults: defaults)
+            try checkCorrectionControls(in: directory, now: now, defaults: defaults)
             try checkNumericLog()
             try checkRecorder(in: directory)
         } catch {
@@ -512,8 +518,8 @@ enum RenderMode {
         print("Dictionary search: command focused immediately; close restored the same page and scroll offset")
     }
 
-    private static func typeKey(_ code: UInt16, _ characters: String, in editor: NSTextView, window: NSWindow) {
-        editor.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+    private static func typeKey(_ code: UInt16, _ characters: String, in responder: NSResponder, window: NSWindow) {
+        responder.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                              windowNumber: window.windowNumber, context: nil, characters: characters,
                                              charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!)
     }
@@ -1363,6 +1369,202 @@ enum RenderMode {
         print("Manual correction: dictionary failure, history-only failure, idempotent retry and reopened accent spelling passed")
     }
 
+    private static func checkCorrectionControls(in directory: URL, now: Date, defaults: UserDefaults) throws {
+        let scratch = directory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let controller = AppController(libraryDirectory: scratch, isRender: true)
+        controller.loadHistory(defaults: defaults)
+        controller.onboarding.setCompleteForFixture(true)
+        let entry = TranscriptEntry(id: id(1), text: "juniper hill needs the resume.", createdAt: now, duration: 2,
+                                    outcome: .notLanded, insertionTargetName: "A very long application name for the history row",
+                                    insertionTargetBundleIdentifier: nil, modelName: "Fixture")
+        let other = storageFixture("Review the resume tomorrow.", date: now - 60)
+        controller.saveDictation(other)
+        controller.saveDictation(entry)
+        let window = OffscreenWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 560, height: 480),
+                                     styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                     backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let chrome = MainWindowChrome(controller: controller)
+        let hosting = NSHostingView(rootView: MainWindow(fixedDate: now, chrome: chrome, query: "the")
+            .environment(controller).defaultAppStorage(defaults))
+        hosting.sizingOptions = []
+        controller.isSearchingHistory = true
+        window.contentView = hosting
+        window.drawAsKey = true
+        window.becomeKey()
+        let frame = hosting.superview!
+
+        func row(_ string: String) -> SelectableTranscript? {
+            frame.layoutSubtreeIfNeeded()
+            return transcripts(in: frame).compactMap { $0 as? SelectableTranscript }
+                .first { $0.query == "the" && $0.string == string }
+        }
+        func screenshot(_ name: String) throws {
+            frame.layoutSubtreeIfNeeded()
+            try recorderBitmap(frame).representation(using: .png, properties: [:])!.write(
+                to: directory.appendingPathComponent("history-correction-\(name).png"))
+        }
+        func buttons(_ title: String, in view: NSView) -> [NSButton] {
+            guard !view.isHidden else { return [] }
+            if let button = view as? NSButton, button.accessibilityLabel() == title { return [button] }
+            return view.subviews.flatMap { buttons(title, in: $0) }
+        }
+        func liveButtons(_ title: String) -> [NSButton] {
+            frame.layoutSubtreeIfNeeded()
+            return buttons(title, in: hosting).sorted {
+                $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY
+            }
+        }
+        func press(_ title: String, at index: Int = 0) {
+            runLoop { liveButtons(title).count > index }
+            let button = liveButtons(title)[index]
+            precondition(button.isAccessibilityElement() && button.accessibilityRole() == .button && button.isEnabled,
+                         "\(title) AX=\(button.isAccessibilityElement()) role=\(String(describing: button.accessibilityRole())) enabled=\(button.isEnabled)")
+            precondition(button.accessibilityPerformPress(), "Could not press \(title)")
+        }
+        func choose(_ text: String, in transcript: SelectableTranscript) {
+            transcript.setSelectedRange((transcript.string as NSString).range(of: text))
+            typeKey(36, "\r", in: transcript, window: window)
+        }
+        func doubleClick(_ text: String, in transcript: SelectableTranscript) {
+            let range = (transcript.string as NSString).range(of: text)
+            let rect = transcript.firstRect(forCharacterRange: NSRange(location: range.location, length: 1), actualRange: nil)
+            let point = window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 2, pressure: 1)!
+            }
+            window.makeFirstResponder(transcript)
+            window.postEvent(event(.leftMouseUp), atStart: true)
+            transcript.mouseDown(with: event(.leftMouseDown))
+        }
+        func replacementEditor() -> NSTextView {
+            runLoop {
+                frame.layoutSubtreeIfNeeded()
+                return (window.firstResponder as? NSTextView)?.isFieldEditor == true && chrome.searchField.currentEditor() == nil
+            }
+            return window.firstResponder as! NSTextView
+        }
+        runLoop { row(entry.text) != nil && row(other.text) != nil }
+        runLoop { ["Correct", "Copy", "Delete"].allSatisfy { liveButtons($0).count == 2 } }
+        for index in 0..<2 {
+            let buttons = ["Correct", "Copy", "Delete"].map { liveButtons($0)[index] }
+            let rects = buttons.map { $0.convert($0.bounds, to: nil) }
+            precondition(rects.allSatisfy { $0.width > 20 && $0.height >= 20 }
+                         && rects[0].maxX <= rects[1].minX && rects[1].maxX <= rects[2].minX
+                         && rects[2].maxX < window.frame.width)
+            let delete = rects[2]
+            precondition(hosting.hitTest(CGPoint(x: delete.midX, y: delete.midY)) === buttons[2])
+        }
+        try screenshot("idle-narrow")
+        let text = row(entry.text)!, second = row(other.text)!
+        press("Correct")
+        runLoop { text.choosingWords && window.firstResponder === text }
+        try screenshot("choose-narrow")
+        press("Cancel")
+        runLoop { !text.correcting }
+        press("Correct")
+        runLoop { text.choosingWords }
+        press("Correct")
+        runLoop { !text.correcting && second.choosingWords && window.firstResponder === second }
+        typeKey(53, "\u{1b}", in: second, window: window)
+        runLoop { !second.correcting && controller.isSearchingHistory }
+
+        press("Correct")
+        runLoop { text.choosingWords && window.firstResponder === text }
+        text.moveWordRightAndModifySelection(nil)
+        text.moveWordRightAndModifySelection(nil)
+        typeKey(36, "\r", in: text, window: window)
+        var editor = replacementEditor()
+        precondition(liveButtons("Save").first?.isEnabled == false)
+        precondition(text.highlight.map { (entry.text as NSString).substring(with: $0) } == "juniper hill")
+        editor.insertText("Juniper Hill", replacementRange: editor.selectedRange())
+        runLoop { liveButtons("Save").first?.isEnabled == true }
+        try screenshot("edit-narrow")
+        typeKey(53, "\u{1b}", in: editor, window: window)
+        runLoop { !text.correcting && controller.isSearchingHistory }
+        precondition(controller.historyEntry(at: 0) == entry && controller.wordDictionary.isEmpty)
+
+        press("Correct")
+        runLoop { text.choosingWords && window.firstResponder === text }
+        choose("juniper hill", in: text)
+        editor = replacementEditor()
+        editor.insertText("Juniper Hill", replacementRange: editor.selectedRange())
+        window.makeFirstResponder(chrome.searchField)
+        precondition(controller.historyEntry(at: 0) == entry && controller.wordDictionary.isEmpty)
+        let database = scratch.appendingPathComponent("history.sqlite3").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database)
+        press("Save")
+        runLoop { polish("juniper hill", dictionary: controller.wordDictionary) == "Juniper Hill" }
+        precondition(text.correcting && controller.historyEntry(at: 0) == entry)
+        try screenshot("partial-save-narrow")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database)
+        press("Save")
+        let corrected = "Juniper Hill needs the resume."
+        runLoop { controller.historyEntry(at: 0)?.text == corrected && row(corrected) != nil }
+        precondition(polish("juniper hill", dictionary: controller.wordDictionary) == "Juniper Hill")
+
+        let revised = row(corrected)!
+        doubleClick("resume", in: revised)
+        editor = replacementEditor()
+        editor.insertText("résumé", replacementRange: editor.selectedRange())
+        typeKey(36, "\r", in: editor, window: window)
+        runLoop { controller.historyEntry(at: 0)?.text == "Juniper Hill needs the résumé." && row(other.text) != nil }
+
+        let stale = row(other.text)!
+        press("Correct", at: 1)
+        runLoop { stale.choosingWords && window.firstResponder === stale }
+        choose("resume", in: stale)
+        editor = replacementEditor()
+        editor.insertText("transcript", replacementRange: editor.selectedRange())
+        let external = Library(directory: scratch)
+        _ = external.load()
+        precondition(external.change(other, text: "Review the updated resume tomorrow."))
+        press("Save")
+        runLoop { stale.correcting && !stale.choosingWords }
+        precondition(external.page(at: 0).contains { $0.text == "Review the updated resume tomorrow." }
+                     && !controller.wordDictionary.contains { $0.text == "transcript" })
+        try screenshot("stale-narrow")
+        press("Cancel")
+        runLoop { !stale.correcting }
+        window.makeFirstResponder(chrome.searchField)
+        typeKey(53, "\u{1b}", in: chrome.searchField.currentEditor() as! NSTextView, window: window)
+        runLoop { !controller.isSearchingHistory }
+        print("History corrections: Correct, Cancel and Save at 560 pt; double-click, multiword selection, Return, Escape, blur, partial save and stale write passed")
+        runLoop { liveButtons("Delete").count == 2 }
+        try screenshot("before-delete-narrow")
+        press("Delete")
+        runLoop { controller.historyCount == 1 && liveButtons("Delete").count == 1 }
+        precondition(controller.pendingTranscriptDeletion != nil
+                     && allHistory(in: scratch).first?.text == "Review the updated resume tomorrow.")
+        // Capture the settled footer, not the transparent first frame of its transition.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        try screenshot("delete-narrow")
+        controller.undoPendingDeletion()
+        runLoop { controller.historyCount == 2 && liveButtons("Delete").count == 2 }
+        let delete = liveButtons("Delete")[0]
+        precondition(window.makeFirstResponder(delete) && window.firstResponder === delete)
+        typeKey(49, " ", in: delete, window: window)
+        runLoop { controller.historyCount == 1 }
+        controller.undoPendingDeletion()
+        runLoop { liveButtons("Delete").count == 2 }
+        press("Correct", at: 1)
+        runLoop { transcripts(in: frame).contains { ($0 as? SelectableTranscript)?.choosingWords == true } }
+        let choosing = transcripts(in: frame).compactMap { $0 as? SelectableTranscript }.first { $0.choosingWords }!
+        choose("Review", in: choosing)
+        let retainedDraft = replacementEditor()
+        retainedDraft.insertText("Check", replacementRange: retainedDraft.selectedRange())
+        press("Delete")
+        runLoop { controller.historyCount == 1 && liveButtons("Save").first?.isEnabled == true }
+        press("Save")
+        runLoop { controller.historyEntry(at: 0)?.text == "Check the updated resume tomorrow." }
+        controller.undoPendingDeletion()
+        precondition(controller.historyCount == 2)
+        print("History Delete: narrow hit target, AX and keyboard activation, grouped Undo and unsaved correction across adjacent deletion passed")
+    }
+
     private static func checkRecorder(in directory: URL) throws {
         let recorderDirectory = directory.appendingPathComponent("recorder", isDirectory: true)
         try FileManager.default.createDirectory(at: recorderDirectory, withIntermediateDirectories: true)
@@ -1380,6 +1582,7 @@ enum RenderMode {
         precondition(geometries[0].1.centerX == -538 && geometries[1].1.centerX == -540
                      && geometries[0].1.earHeight == 32 && geometries[1].1.earHeight == 28
                      && geometries.allSatisfy { $0.1.width == 300 && $0.1.frame.maxY == display.maxY })
+        try checkRecorderTransitions(in: recorderDirectory, geometries: geometries)
         let icon = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: nil)!
             .withSymbolConfiguration(.init(paletteColors: [.init(white: 0.94, alpha: 1)]))!
         let states: [(String, RecorderPanelState)] = [
@@ -1546,7 +1749,7 @@ enum RenderMode {
         precondition(view.state == .missed(18) && view.accessibilityLabel() == "Didn't land.")
         let plainEscape = escape(modifiers: [])
         precondition(!monitor.handleEscape(plainEscape, passive: true))
-        precondition(view.state == .hidden)
+        precondition(view.state == .hidden && !view.isAccessibilityElement() && panelIgnoresMouse(view))
         controller.phase = .inserted(.notLanded)
         controller.phase = .starting
         precondition(view.state == .hidden)
@@ -1654,6 +1857,101 @@ enum RenderMode {
         }
         runLoop(timeout: 12) { completion != nil }
         try completion!.get()
+    }
+
+    private static func panelIgnoresMouse(_ view: RecorderPanelView) -> Bool {
+        view.window?.ignoresMouseEvents == true && view.button.isHidden
+    }
+
+    private static func checkRecorderTransitions(in directory: URL, geometries: [(String, RecorderPanelGeometry)]) throws {
+        let controller = AppController(libraryDirectory: directory, isRender: true)
+        controller.onboarding.setCompleteForFixture(true)
+        let presenter = RecorderPanelController(controller: controller) { _ in preconditionFailure("Unexpected action") }
+        controller.phaseDidChange = { [weak presenter] in presenter?.update(for: $0) }
+        let monitor = GlobalHotkeyMonitor(controller: controller)
+        let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                     context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                     isARepeat: false, keyCode: 53)!
+        var clock = 0.0
+        for (display, geometry) in geometries {
+            let view = presenter.prepareOffscreen(geometry, clock: { clock }) { 0 }
+            for reduced in [false, true] {
+                view.reduceMotion = reduced
+                let prefix = "frames-\(display)-\(reduced ? "reduced" : "motion")"
+                func frame(_ label: String, at time: Double) throws -> NSBitmapImageRep {
+                    clock = time
+                    _ = view.advance(to: time)
+                    let image = recorderBitmap(view)
+                    try image.representation(using: .png, properties: [:])!.write(
+                        to: directory.appendingPathComponent("\(prefix)-\(label).png"))
+                    return image
+                }
+                func pixel(_ image: NSBitmapImageRep, x: CGFloat, y: CGFloat) -> NSColor {
+                    image.colorAt(x: Int(x * 2), y: Int(y * 2))!
+                }
+                func light(_ image: NSBitmapImageRep, x: CGFloat, y: CGFloat) -> CGFloat {
+                    let color = pixel(image, x: x, y: y)
+                    return color.redComponent * color.alphaComponent
+                }
+                let y = geometry.earHeight / 2
+                for (name, stop) in [("quick", 0.024), ("settled", 0.5)] {
+                    view.hideImmediately()
+                    view.present(.listening, at: 0)
+                    let beforeStop = try frame("\(name)-listening", at: stop)
+                    view.present(.transcribing, at: stop)
+                    let stopped = try frame("\(name)-stop", at: stop + 0.025)
+                    view.present(.silence, at: stop + 0.025)
+                    let early = try frame("\(name)-silence-035", at: stop + 0.060)
+                    let middle = try frame("\(name)-silence-105", at: stop + 0.130)
+                    let notice = try frame("\(name)-silence-rest", at: stop + 0.325)
+                    precondition(view.button.isHidden && view.spokenLabel == RecorderIssue.noSpeechDetected.statusMessage)
+                    if name == "settled" {
+                        // Six bright pixels from a newly synthesized pip used to reappear here.
+                        precondition((18..<54).allSatisfy { light(middle, x: CGFloat($0), y: y) < 0.35 })
+                        if !reduced {
+                            // No ripple or timer jump in the first frames after a warmed stop.
+                            precondition((21..<52).allSatisfy {
+                                light(beforeStop, x: CGFloat($0), y: y) == light(stopped, x: CGFloat($0), y: y)
+                            })
+                        }
+                    } else if geometry.cutoutWidth > 0 {
+                        let x = (view.bounds.width - geometry.cutoutWidth) / 2 - 4
+                        let levels = [beforeStop, stopped, early, middle, notice].map { light($0, x: x, y: y) }
+                        precondition(levels[0] > 0.7 && zip(levels, levels.dropFirst()).allSatisfy { $0 >= $1 }
+                                     && levels.last == 0)
+                    }
+                }
+
+                controller.phase = .starting
+                clock = 10
+                controller.phase = .recording
+                view.level = 0.65
+                view.elapsed = 12
+                let listening = try frame("cancel-before", at: 10.5)
+                precondition(monitor.handleEscape(escape) && controller.phase == .cancellingStart)
+                precondition(view.state == .hidden && !view.isAccessibilityElement() && panelIgnoresMouse(view))
+                let first = try frame("cancel-000", at: 10.5)
+                precondition(listening.representation(using: .png, properties: [:]) == first.representation(using: .png, properties: [:]))
+                let middle = try frame("cancel-075", at: 10.575)
+                let edge = pixel(middle, x: 12, y: y).alphaComponent
+                precondition(reduced ? (0.35...0.65).contains(edge) : edge == 0)
+                controller.finishRecorderCancellationFixture()
+                controller.phase = .starting
+                precondition(recorderBitmap(view).tiffRepresentation == middle.tiffRepresentation)
+                controller.phase = .recording
+                let reopening = try frame("cancel-reopen-000", at: 10.575)
+                precondition(view.isAccessibilityElement() && view.spokenLabel == "Listening" && panelIgnoresMouse(view))
+                precondition(light(reopening, x: 12, y: y) == 0)
+                let reopened = try frame("cancel-reopen-rest", at: 10.9)
+                precondition(view.state == .listening && light(reopened, x: 22.75, y: y) > 0.7)
+                precondition(monitor.handleEscape(escape) && controller.phase == .cancellingStart)
+                controller.finishRecorderCancellationFixture()
+                controller.phase = .ready
+                let end = try frame("cancel-finished", at: clock + 0.3)
+                precondition(pixel(end, x: view.bounds.midX, y: y).alphaComponent == 0)
+            }
+        }
+        print("Recorder frames: immediate Escape, uninterrupted exit, reopening, stable meter and no new cue on silence passed")
     }
 
     private static func checkRecorderPaste(in directory: URL) async throws {

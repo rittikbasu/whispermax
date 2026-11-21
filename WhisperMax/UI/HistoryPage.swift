@@ -17,6 +17,7 @@ struct HistoryPage: View {
     @Environment(\.locale) private var locale
     let now: Date
     let scene: HistoryScene
+    @Binding var correction: HistoryCorrection?
     var results: SearchResults?
     var awaitingSearch = false
     @State private var more = false
@@ -92,7 +93,7 @@ struct HistoryPage: View {
                                             .padding(.bottom, 6)
                                     }
                                     HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene(),
-                                               query: request?.query ?? "")
+                                               correction: $correction, query: request?.query ?? "")
                                         .id(entry.id)
                                 }
                             }
@@ -111,6 +112,9 @@ struct HistoryPage: View {
                         if missingIndex == count, let missing { missingRow(missing).id(count) }
                     }
                 }
+                .disabled(awaitingSearch)
+                .allowsHitTesting(!awaitingSearch)
+                .accessibilityHidden(awaitingSearch)
                 .frame(maxWidth: WindowStyle.width, alignment: .leading)
                 .padding(.horizontal, 24)
                 .padding(.top, 14)
