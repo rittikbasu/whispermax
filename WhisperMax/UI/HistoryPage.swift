@@ -72,6 +72,9 @@ struct HistoryPage: View {
                             .padding(.bottom, 22)
                             .id(-1)
 
+                        if results == nil, lower == 0 {
+                            RecognitionRecoveries()
+                        }
                         if lower > 0 {
                             Color.clear.frame(height: 1).accessibilityHidden(true)
                                 .id("newer-\(lower)")
@@ -303,5 +306,76 @@ struct HistoryPage: View {
 
     private func firstIndex(on date: Date) -> Int {
         controller.historyIndex(before: Calendar.current.date(byAdding: .day, value: 1, to: date)!)
+    }
+}
+
+struct RecognitionRecoveries: View {
+    @Environment(AppController.self) private var controller
+    @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
+    @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
+
+    var body: some View {
+        if !controller.recognitionRecordings.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Recordings to retry")
+                    .font(.system(size: smallSize, weight: .medium))
+                    .foregroundStyle(WindowStyle.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(controller.recognitionRecordings) { recording in
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 18) {
+                            details(recording)
+                            Spacer(minLength: 0)
+                            actions(recording)
+                        }
+                        VStack(alignment: .leading, spacing: 10) {
+                            details(recording)
+                            actions(recording)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(WindowStyle.raised, in: WindowStyle.row)
+                    .accessibilityElement(children: .contain)
+                }
+                if let message = controller.recognitionRecoveryMessage {
+                    Text(message)
+                        .font(.system(size: smallSize))
+                        .foregroundStyle(WindowStyle.secondary)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+            }
+            .padding(.bottom, 18)
+        }
+    }
+
+    private func details(_ recording: RecognitionRecording) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(controller.retryingRecording == recording.id ? "Transcribing…" : "Couldn’t transcribe")
+                .font(.system(size: bodySize, weight: .medium))
+            Text(recording.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                .font(.system(size: smallSize))
+                .foregroundStyle(WindowStyle.secondary)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func actions(_ recording: RecognitionRecording) -> some View {
+        HStack(spacing: 13) {
+            if controller.retryingRecording == recording.id {
+                Button("Cancel", action: controller.cancelRecognitionRetry)
+            } else {
+                Button("Retry") { controller.retryRecognition(recording) }
+                    .disabled(!controller.canRetryRecognition)
+                    .accessibilityLabel("Retry transcription")
+            }
+            Button("Play") { controller.playRecognitionRecording(recording) }
+                .accessibilityLabel("Play recording")
+            Button("Delete") { controller.deleteRecognitionRecording(recording) }
+                .accessibilityLabel("Delete recording")
+        }
+        .font(.system(size: smallSize, weight: .medium))
+        .buttonStyle(.borderless)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }

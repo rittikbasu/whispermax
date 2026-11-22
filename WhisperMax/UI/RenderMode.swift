@@ -43,6 +43,8 @@ enum RenderMode {
         var update = false
         var largeText = false
         var copied = false
+        var recognitionRecoveries = false
+        var onboarding = false
     }
 
     static func run(in directory: URL) {
@@ -87,6 +89,15 @@ enum RenderMode {
         if CommandLine.arguments.contains("--whispermax-warm-history") { scenes.append(scenes.removeFirst()) }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if CommandLine.arguments.contains("--whispermax-recognition-recovery-only") {
+                try render(.init(name: "recognition-recovery", days: 1, entryCount: 1, width: 560, recognitionRecoveries: true),
+                           now: now, in: directory, defaults: defaults)
+                try render(.init(name: "recognition-recovery-large", days: 0, entryCount: 0, width: 560,
+                                 largeText: true, recognitionRecoveries: true), now: now, in: directory, defaults: defaults)
+                try render(.init(name: "recognition-recovery-setup", days: 0, entryCount: 0, width: 560,
+                                 recognitionRecoveries: true, onboarding: true), now: now, in: directory, defaults: defaults)
+                return
+            }
             if CommandLine.arguments.contains("--whispermax-recorder-only") {
                 try checkRecorder(in: directory)
                 return
@@ -135,8 +146,11 @@ enum RenderMode {
     private static func render(_ scene: Scene, now: Date, in directory: URL, defaults: UserDefaults) throws {
         let scratch = directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let controller = AppController(libraryDirectory: scratch, isRender: true)
-        controller.onboarding.setCompleteForFixture(true)
+        let board = scene.onboarding && scene.recognitionRecoveries ? NSPasteboard.withUniqueName() : nil
+        defer { board?.releaseGlobally() }
+        let controller = AppController(libraryDirectory: scratch, isRender: true,
+                                       insertionService: board.map { TextInsertionService(pasteboard: $0) })
+        controller.onboarding.setCompleteForFixture(!scene.onboarding)
         controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         controller.sidebarSelection = scene.page
         controller.isSearchingHistory = scene.search != nil
@@ -169,6 +183,12 @@ enum RenderMode {
             try lines.write(contentsOf: line)
         }
         try lines.close()
+        if scene.recognitionRecoveries {
+            let library = Library(directory: scratch)
+            for index in 0..<2 {
+                precondition(library.keepRecognitionRecording([0.25], id: id(500 + index), at: now - Double(index * 3600)))
+            }
+        }
         if scene.entryCount == 50_000 {
             let start = ContinuousClock.now
             let migration = Library(directory: scratch)
@@ -237,6 +257,23 @@ enum RenderMode {
         let frame = window.contentView!.superview!
         let layoutStart = ContinuousClock.now
         frame.layoutSubtreeIfNeeded()
+        if scene.onboarding && scene.recognitionRecoveries {
+            let clipboardCount = board!.changeCount
+            window.drawAsKey = true
+            runLoop { controller.onboarding.editor != nil }
+            window.makeFirstResponder(controller.onboarding.editor)
+            precondition(controller.onboarding.focusedEditor != nil)
+            controller.retryRecognitionFixture = { _ in
+                window.drawAsKey = false
+                window.makeFirstResponder(nil)
+                return "Synthetic trial recovery."
+            }
+            controller.retryRecognition(controller.recognitionRecordings[0])
+            runLoop { controller.recognitionRecoveryMessage != nil }
+            precondition(controller.historyCount == 0 && controller.recognitionRecordings.count == 2
+                         && board!.changeCount == clipboardCount)
+            frame.layoutSubtreeIfNeeded()
+        }
         if scene.active {
             window.drawAsKey = true
             window.becomeKey()
@@ -300,7 +337,9 @@ enum RenderMode {
             precondition(controller.historyRetention == .forever && controller.historyCount == 0)
             defaults.removeObject(forKey: "HistoryRetention")
         }
-        chrome.checkGeometry(window: window, settings: scene.page == .settings, searching: scene.search != nil)
+        if !scene.onboarding {
+            chrome.checkGeometry(window: window, settings: scene.page == .settings, searching: scene.search != nil)
+        }
         if scene.name == "history-hovered", CommandLine.arguments.contains("--whispermax-deletion-timing") {
             func captureNotice(_ name: String) throws {
                 let normal = window.frame
@@ -1730,7 +1769,9 @@ enum RenderMode {
             ("unsent-history", .problem("Text wasn’t sent.", action: "History")),
             ("unsent-copy", .problem("Text wasn’t sent.", action: "Copy")),
             ("model-retry", .problem("Couldn’t prepare the model.", action: "Retry")),
-            ("model-loading", .problem("The speech model is still loading.", action: nil))
+            ("model-loading", .problem("The speech model is still loading.", action: nil)),
+            ("recognition-recovery", .problem(RecorderIssue.recognitionFailed(saved: true).statusMessage, action: "History")),
+            ("recognition-failure", .problem(RecorderIssue.recognitionFailed(saved: false).statusMessage, action: nil))
         ]
         let scratch = recorderDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: scratch) }
@@ -1854,7 +1895,12 @@ enum RenderMode {
             view.button.performClick(nil)
             precondition(opened.last == issue && view.state == .hidden)
         }
-        for issue in [RecorderIssue.noSpeechDetected, .generic("Couldn’t finish the dictation.")] {
+        controller.phase = .error(.recognitionFailed(saved: true))
+        view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
+        precondition(view.button.accessibilityLabel() == "History")
+        view.button.performClick(nil)
+        precondition(opened.last == .recognitionFailed(saved: true) && view.state == .hidden)
+        for issue in [RecorderIssue.noSpeechDetected, .generic("Couldn’t finish the dictation."), .recognitionFailed(saved: false)] {
             controller.phase = .error(issue)
             view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
             precondition(view.button.isHidden && !view.button.isAccessibilityElement()

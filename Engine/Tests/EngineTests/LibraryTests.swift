@@ -244,6 +244,179 @@ func keepsTwentyNewestRecordingsAsPCM() throws {
 }
 
 @Test
+func failedRecognitionSharesRecordingBudgetAndExpiresWithoutTranscript() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let now = Date()
+    let clock = OSAllocatedUnfairLock(initialState: now)
+    let library = Library(directory: directory, clock: { clock.withLock { $0 } })
+    let expired = now.addingTimeInterval(-60 * 24 * 3600)
+    #expect(library.keepRecognitionRecording([0.25], id: UUID(), at: expired))
+    let first = try #require(library.recognitionRecordings().first)
+    let firstURL = try #require(library.recognitionRecordingURL(first))
+    try FileManager.default.setAttributes([.modificationDate: expired], ofItemAtPath: firstURL.path)
+    for _ in 0..<19 { library.keepRecording([0.25], id: UUID()) }
+    let id = UUID()
+    #expect(library.keepRecognitionRecording([0.5], id: id, at: now))
+    #expect(library.recognitionRecordings().map(\.id) == [id])
+    #expect(!FileManager.default.fileExists(atPath: firstURL.path))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: library.recordingsDirectory.path).count == 20)
+    #expect(library.count == 0 && library.totals().isEmpty)
+
+    let later = now.addingTimeInterval(60 * 24 * 3600)
+    #expect(library.load(retention: .oneMonth).isEmpty)
+    let deadline = try #require(library.nextExpiry())
+    #expect(deadline > now && deadline < later)
+    clock.withLock { $0 = later }
+    #expect(library.recognitionRecordings().isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: library.recordingsDirectory.path).count == 20)
+    library.expireHistory(scheduledFor: deadline)
+    let reopened = Library(directory: directory, clock: { later })
+    _ = reopened.load(retention: .oneMonth)
+    #expect(reopened.recognitionRecordings().isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: library.recordingsDirectory.path).count == 19)
+}
+
+@Test(arguments: ["delete", "expire", "reopen", "committed"])
+func recoveryReconcilesAnInterruptedHardLink(action: String) throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: directory) }
+    let now = Date()
+    let initial = Library(directory: directory, clock: { now })
+    _ = initial.load()
+    let id = UUID()
+    #expect(initial.keepRecognitionRecording([0.25], id: id, at: now - 50 * 86_400))
+    let recording = try #require(initial.recognitionRecordings().first)
+    let source = try #require(initial.recognitionRecordingURL(recording))
+    let canonical = initial.recordingsDirectory.appendingPathComponent("\(id.uuidString).wav")
+    let unrelated = initial.recordingsDirectory.appendingPathComponent("unrelated.wav")
+    try Data([7]).write(to: unrelated)
+    if action == "committed" {
+        // Add the row before recreating the crash state, so the fixture cannot
+        // reconcile the alias during the append.
+        initial.append(.init(id: id, text: "Committed retry", createdAt: now, duration: 1, outcome: .notSent,
+                             insertionTargetName: nil, insertionTargetBundleIdentifier: nil, modelName: "Fixture"))
+    }
+    try files.linkItem(at: source, to: canonical)
+    let reopened = Library(directory: directory, clock: { now })
+    if action == "delete" {
+        #expect(initial.deleteRecognitionRecording(recording))
+    } else {
+        _ = reopened.load(retention: action == "expire" || action == "committed" ? .oneMonth : .forever)
+    }
+    #expect(!reopened.cleanupFailed)
+    #expect(files.fileExists(atPath: source.path) == (action == "reopen"))
+    #expect(files.fileExists(atPath: canonical.path) == (action == "committed"))
+    #expect(try Data(contentsOf: unrelated) == Data([7]))
+}
+
+@Test
+func inaccessibleRecordingsAreNotAnEmptySuccessfulScan() throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: directory) }
+    let now = Date()
+    let library = Library(directory: directory, clock: { now })
+    _ = library.load(retention: .oneMonth)
+    #expect(!library.cleanupFailed) // An absent directory is valid.
+    let path = library.recordingsDirectory.path
+    try Data([42]).write(to: library.recordingsDirectory)
+    _ = library.load(retention: .oneMonth)
+    #expect(library.cleanupFailed)
+    #expect(try Data(contentsOf: library.recordingsDirectory) == Data([42]))
+    try files.removeItem(atPath: path)
+    _ = library.load(retention: .oneMonth)
+    #expect(!library.cleanupFailed)
+}
+
+@Test(arguments: [false, true])
+func recoveryKeepsBothNamesUntilAliasCleanupSucceeds(committed: Bool) throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: directory) }
+    let now = Date()
+    let old = now - 50 * 86_400
+    let library = Library(directory: directory, clock: { now })
+    _ = library.load()
+    let id = UUID()
+    #expect(library.keepRecognitionRecording([0.25], id: id, at: old))
+    let recovery = try #require(library.recognitionRecordings().first)
+    let source = try #require(library.recognitionRecordingURL(recovery))
+    let canonical = library.recordingsDirectory.appendingPathComponent("\(id.uuidString).wav")
+    // An independent WAV at the canonical path never belongs to this failed retry.
+    try Data([42]).write(to: canonical)
+    _ = library.load()
+    #expect(try Data(contentsOf: canonical) == Data([42]))
+    try files.removeItem(at: canonical)
+    if committed {
+        library.append(.init(id: id, text: "Expired committed recovery", createdAt: old, duration: 1, outcome: .notSent,
+                             insertionTargetName: nil, insertionTargetBundleIdentifier: nil, modelName: "Fixture"))
+    }
+    try files.linkItem(at: source, to: canonical)
+    defer { try? files.setAttributes([.immutable: false], ofItemAtPath: source.path) }
+    try files.setAttributes([.immutable: true], ofItemAtPath: source.path)
+    if !committed { #expect(!library.deleteRecognitionRecording(recovery)) }
+    #expect(library.load(retention: .oneMonth).isEmpty && library.cleanupFailed)
+    #expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: canonical.path))
+    try files.setAttributes([.immutable: false], ofItemAtPath: source.path)
+    let reopened = Library(directory: directory, clock: { now })
+    #expect(reopened.load(retention: .oneMonth).isEmpty && !reopened.cleanupFailed)
+    #expect(!files.fileExists(atPath: source.path))
+    #expect(files.fileExists(atPath: canonical.path) == committed)
+}
+
+@Test(arguments: ["expiry", "never", "cap"])
+func bufferedTranscriptAudioObeysRetentionAndSharesTheRecordingCap(policy: String) throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? files.removeItem(at: directory) }
+    let now = Date()
+    let clock = OSAllocatedUnfairLock(initialState: now)
+    let library = Library(directory: directory, clock: { clock.withLock { $0 } })
+    let retention: HistoryRetention = policy == "expiry" ? .oneMonth : .forever
+    _ = library.load(retention: retention)
+    let database = directory.appendingPathComponent("history.sqlite3")
+    let saved = directory.appendingPathComponent("database-saved")
+    try files.moveItem(at: database, to: saved)
+    try files.createDirectory(at: database, withIntermediateDirectories: false)
+    let entries = (0..<(policy == "cap" ? 23 : 1)).map { makeEntry(now + Double($0)) }
+    for entry in entries {
+        clock.withLock { $0 = entry.createdAt }
+        library.append(entry, retention: retention)
+        library.keepTranscriptRecording([0.25], id: entry.id)
+    }
+    #expect(library.appendFailed)
+    #expect(!files.fileExists(atPath: library.recordingsDirectory.path))
+
+    if policy == "never" { _ = library.load(retention: .never) }
+    if policy == "expiry" {
+        clock.withLock { $0 = now + 60 * 86_400 }
+        library.expireHistory()
+    }
+    var newestRecovery: String?
+    if policy == "cap" {
+        let recoveryDate = now + 24
+        #expect(library.keepRecognitionRecording([0.25], id: UUID(), at: recoveryDate))
+        let recovery = try #require(library.recognitionRecordings().first)
+        let url = try #require(library.recognitionRecordingURL(recovery))
+        try files.setAttributes([.modificationDate: recoveryDate], ofItemAtPath: url.path)
+        newestRecovery = url.lastPathComponent
+    }
+    try files.removeItem(at: database)
+    try files.moveItem(at: saved, to: database)
+    _ = library.load(retention: policy == "never" ? .never : retention)
+    #expect(!library.appendFailed && !library.cleanupFailed)
+    if let newestRecovery {
+        let names = try files.contentsOfDirectory(atPath: library.recordingsDirectory.path)
+        #expect(Set(names) == Set(entries.suffix(19).map { "\($0.id.uuidString).wav" } + [newestRecovery]))
+        #expect(library.count == entries.count)
+    } else {
+        #expect(!files.fileExists(atPath: library.recordingsDirectory.path) && library.count == 0)
+    }
+}
+
+@Test
 func retainsInOrderAcrossClockChangesWithoutDroppingAnInRangeEntry() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }

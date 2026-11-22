@@ -153,17 +153,42 @@ func doesNotSaveWhenInsertionIsCancelledBeforePosting() async {
 }
 
 @Test @MainActor
-func propagatesTranscriptionError() async {
+func offersCompletedCaptureForRecoveryAndPropagatesRecognitionError() async {
     let error = CocoaError(.fileReadUnknown)
+    var captures: [[Float]] = []
     let dictation = Dictation<Int>(
         record: { _ in [0.25] },
         transcribe: { _ in throw error },
         polish: { $0 },
         insert: { _ in Issue.record("Unexpected insertion"); return 0 },
-        save: { _, _, _, _ in Issue.record("Unexpected save") }
+        save: { _, _, _, _ in Issue.record("Unexpected save") },
+        recognitionFailed: { captures.append($0) }
     )
 
     await #expect(throws: error) { try await dictation.run(until: StopSignal()) }
+    #expect(captures == [[0.25]])
+}
+
+@Test @MainActor
+func doesNotOfferEmptyCaptureOrCancelledRecognitionForRecovery() async {
+    for audio: [Float] in [[], [0.25]] {
+        for cancelled in [false, true] where audio.isEmpty || cancelled {
+            let dictation = Dictation<Int>(
+                record: { _ in audio },
+                transcribe: { _ in
+                    if cancelled { withUnsafeCurrentTask { $0?.cancel() } }
+                    throw CocoaError(.fileReadUnknown)
+                },
+                polish: { Issue.record("Unexpected polish"); return $0 },
+                insert: { _ in Issue.record("Unexpected insertion"); return 0 },
+                save: { _, _, _, _ in Issue.record("Unexpected save") },
+                recognitionFailed: { _ in Issue.record("Unexpected recovery") }
+            )
+            let task = Task { try await dictation.run(until: StopSignal()) }
+            if cancelled { await #expect(throws: CancellationError.self) { try await task.value } }
+            else { await #expect(throws: CocoaError(.fileReadUnknown)) { try await task.value } }
+        }
+    }
 }
 
 @Test @MainActor

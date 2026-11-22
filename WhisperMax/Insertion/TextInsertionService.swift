@@ -71,7 +71,8 @@ private struct PasteboardSnapshot {
     }
 
     @MainActor
-    func restore(to pasteboard: NSPasteboard, expected: Int, receipt: ClipboardReceipt?) -> PasteboardWrite {
+    func restore(to pasteboard: NSPasteboard, expected: Int, receipt: ClipboardReceipt?,
+                 store: (([NSPasteboardItem]) -> Bool)? = nil) -> PasteboardWrite {
         guard pasteboard.changeCount == expected else { return .skipped }
         var restoredItems: [NSPasteboardItem] = []
         for representations in items {
@@ -85,14 +86,16 @@ private struct PasteboardSnapshot {
             }
             restoredItems.append(item)
         }
-        return PasteboardWrite.replace(restoredItems, on: pasteboard, expected: expected, receipt: receipt)
+        return PasteboardWrite.replace(restoredItems, on: pasteboard, expected: expected, receipt: receipt, store: store)
     }
 }
 
 private struct PendingPasteboardRestore {
     let snapshot: PasteboardSnapshot
     /// The pasteboard changeCount right after our transient write; anything else means someone else wrote.
-    let changeCount: Int
+    var changeCount: Int
+    let deadline: ContinuousClock.Instant
+    let receipt: ClipboardReceipt?
     var task: Task<Void, Never>?
 }
 
@@ -141,12 +144,17 @@ final class TextInsertionService {
         return defaults.object(forKey: "LearnFromCorrections") == nil || defaults.bool(forKey: "LearnFromCorrections")
     }
     private var pendingPasteboardRestore: PendingPasteboardRestore?
+    private var pasteAwaitingDelivery: (changeCount: Int, deadline: ContinuousClock.Instant)?
     private var clipboardRestoreFailed = false
     private var accessibilityTreeProbedProcesses = Set<pid_t>()
     private var inserting = false
+    private var shuttingDown = false
+    private var insertionFinished: CheckedContinuation<Void, Never>?
+    private let restoreClipboardEnabled: () -> Bool
 #if DEBUG
-    private var offscreenInsert: ((String) async throws -> Result)?
+    private var offscreenInsert: (@MainActor (String, (() -> Bool)?, (() -> Void)?) async throws -> Result)?
     private var offscreenStore: (([NSPasteboardItem]) -> Bool)?
+    private var offscreenRestore: (([NSPasteboardItem]) -> Bool)?
     var trialPasteWriteFixture: ((NSPasteboard, String) -> Bool)?
 #endif
     private static let nonTextRoles: Set<String> = [
@@ -157,8 +165,12 @@ final class TextInsertionService {
     private let privatePasteboard: NSPasteboard?
     private var pasteboard: NSPasteboard { privatePasteboard ?? .general }
 
-    init(pasteboard: NSPasteboard? = nil, isOffscreen: Bool = false) {
+    init(pasteboard: NSPasteboard? = nil, isOffscreen: Bool = false, restoreClipboardEnabled: (() -> Bool)? = nil) {
         privatePasteboard = pasteboard
+        self.restoreClipboardEnabled = restoreClipboardEnabled ?? {
+            let defaults = UserDefaults.standard
+            return pasteboard != nil || defaults.object(forKey: "RestoreClipboard") == nil || defaults.bool(forKey: "RestoreClipboard")
+        }
         if pasteboard == nil, !isOffscreen { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25) }
     }
 
@@ -176,19 +188,26 @@ final class TextInsertionService {
         validateTarget: (() -> (NSRunningApplication, AXUIElement)?)? = nil, mayWriteClipboard: (() -> Bool)? = nil,
         clipboardReceipt: ((Int, Int?) -> Bool)? = nil,
         localEditor: (() -> NSTextView?)? = nil,
+        onPasteDispatched: (() -> Void)? = nil,
         onCorrection: ((Correction) -> Void)? = nil
     ) async throws -> Result {
         while inserting {
+            guard !shuttingDown else { throw CancellationError() }
             try await Task.sleep(for: .milliseconds(10))
         }
+        guard !shuttingDown else { throw CancellationError() }
         try Task.checkCancellation()
         inserting = true
-        defer { inserting = false }
+        defer {
+            inserting = false
+            insertionFinished?.resume()
+            insertionFinished = nil
+        }
         if let localEditor {
             return try await pasteInTrial(text, dictionary: dictionary, focusedEditor: localEditor)
         }
 #if DEBUG
-        if let offscreenInsert { return try await offscreenInsert(text) }
+        if let offscreenInsert { return try await offscreenInsert(text, mayWriteClipboard, onPasteDispatched) }
 #endif
         let started = ContinuousClock.now
         let target = validateTarget?()
@@ -212,7 +231,7 @@ final class TextInsertionService {
             }, focusMatches: {
                 if let app, let field { return self.isStillFocused(field, in: app) }
                 return NSWorkspace.shared.frontmostApplication?.processIdentifier == app?.processIdentifier
-            })
+            }, onPasteDispatched: onPasteDispatched)
         }
         if log, let line = Self.logLine(result, looksLikeText: looksLikeText, text: text, timing: timing,
                                         postedAt: result.postedAt) {
@@ -226,6 +245,7 @@ final class TextInsertionService {
         let start = ContinuousClock.now
         guard let editor = focusedEditor() else { throw RecorderIssue.trialDeliveryFailed }
         try await Task.sleep(for: .milliseconds(10))
+        guard !shuttingDown else { throw CancellationError() }
         guard focusedEditor() === editor else { throw RecorderIssue.trialDeliveryFailed }
         let original = editor.string
         let existing = original as NSString
@@ -284,8 +304,36 @@ final class TextInsertionService {
         validateTarget: (() -> (NSRunningApplication, AXUIElement)?)?, mayWriteClipboard: (() -> Bool)?,
         receipt clipboardReceipt: ClipboardReceipt?, onCorrection: ((Correction) -> Void)?,
         readFingerprint: (Bool) -> (count: Int, selection: CFRange?)?,
-        focusMatches: () -> Bool, onPost: (() -> Void)? = nil
+        focusMatches: () -> Bool, onPost: (() -> Void)? = nil, onPasteDispatched: (() -> Void)? = nil
     ) async throws -> Result {
+        let board = pasteboard
+        let source = board.changeCount
+        let preceding = pendingPasteboardRestore.flatMap { $0.changeCount == source ? $0 : nil }
+        let delivery = pasteAwaitingDelivery.flatMap { $0.changeCount == source ? $0 : nil }
+        guard mayWriteClipboard?() != false else { throw RecorderIssue.generic("Clipboard ownership changed.") }
+        // A paste can still be reading the board after landing verification ends.
+        // Hold an owned payload through its delivery window unless delivery was established.
+        if let preceding {
+            preceding.task?.cancel()
+            pendingPasteboardRestore?.task = nil
+        }
+        defer {
+            if let preceding, let pending = pendingPasteboardRestore, pending.task == nil, pending.changeCount == source {
+                scheduleClipboardRestore(preceding.snapshot, expectedChangeCount: source, deadline: preceding.deadline,
+                                         receipt: preceding.receipt)
+            }
+        }
+        if let delivery, delivery.deadline > .now {
+            try await Task.sleep(until: delivery.deadline, clock: .continuous)
+            guard !shuttingDown else { throw CancellationError() }
+            try Task.checkCancellation()
+            guard board.changeCount == source, mayWriteClipboard?() != false else {
+                throw RecorderIssue.generic("Clipboard ownership changed.")
+            }
+            guard (validateTarget == nil || validateTarget?() != nil), focusMatches() else {
+                throw RecorderIssue.generic("Focus changed before pasting.")
+            }
+        }
         let before = readFingerprint(true)
         var pasteText = text
         if let field, let app, let before, let selection = before.selection,
@@ -295,16 +343,9 @@ final class TextInsertionService {
                                    length: min(200, before.count - selection.location - selection.length)) {
             pasteText = adjustForInsertion(text, before: left, after: right, dictionary: dictionary)
         }
-        let defaults = UserDefaults.standard
-        let restoreClipboard = privatePasteboard != nil || defaults.object(forKey: "RestoreClipboard") == nil
-            || defaults.bool(forKey: "RestoreClipboard")
-        let board = pasteboard
-        let source = board.changeCount
-        guard mayWriteClipboard?() != false else { throw RecorderIssue.generic("Clipboard ownership changed.") }
         let snapshot: PasteboardSnapshot?
-        if restoreClipboard && looksLikeText {
-            snapshot = pendingPasteboardRestore.flatMap { $0.changeCount == source ? $0.snapshot : nil }
-                ?? PasteboardSnapshot(of: board, expected: source)
+        if restoreClipboardEnabled() && looksLikeText {
+            snapshot = preceding?.snapshot ?? PasteboardSnapshot(of: board, expected: source)
             guard snapshot != nil else { throw RecorderIssue.generic("Could not safely snapshot the clipboard.") }
         } else {
             snapshot = nil
@@ -323,22 +364,24 @@ final class TextInsertionService {
         }
         let postedAt: ContinuousClock.Instant
         do {
-            if snapshot != nil { try writeForPaste() }
+            // Leave an earlier dispatched paste's payload alone until the next post is ready.
+            if snapshot != nil, preceding == nil { try writeForPaste() }
             postedAt = try await postPaste(validateTarget: validateTarget, pid: app?.processIdentifier,
                 ownsClipboard: mayWriteClipboard, focusMatches: focusMatches, prepareClipboard: {
-                    if snapshot == nil { try writeForPaste() }
+                    if snapshot == nil || preceding != nil { try writeForPaste() }
                     guard board.changeCount == changeCount else { throw RecorderIssue.generic("Clipboard ownership changed.") }
-                }, onPost: onPost)
+                }, onPost: onPost, onPasteDispatched: onPasteDispatched)
         } catch {
-            if changeCount != source {
-                snapshot?.restore(to: board, expected: changeCount, receipt: clipboardReceipt).reportRestore()
+            if changeCount != source, let snapshot, preceding == nil {
+                scheduleClipboardRestore(snapshot, expectedChangeCount: changeCount, deadline: .now, receipt: clipboardReceipt)
             }
             throw error
         }
         let landing = if let before { await checkLanding(before: before, read: readFingerprint) }
         else { Landing.unknown }
+        let deliveryDeadline = ContinuousClock.now + .seconds(1)
         var copiedOriginalAt: Int?
-        if landing == .notLanded {
+        if landing == .notLanded && !(shuttingDown && snapshot != nil) {
             if (validateTarget == nil || validateTarget?() != nil), !Task.isCancelled,
                mayWriteClipboard?() != false, board.changeCount == changeCount {
                 if snapshot == nil && pasteText == text {
@@ -348,24 +391,28 @@ final class TextInsertionService {
                     case .cleared(let count, true):
                         if board.changeCount == count { copiedOriginalAt = count }
                     case .cleared(let count, false):
-                        clipboardRestoreFailed = snapshot?.restore(to: board, expected: count, receipt: clipboardReceipt)
-                            .reportRestore() == false
+                        if let snapshot {
+                            scheduleClipboardRestore(snapshot, expectedChangeCount: count, deadline: .now, receipt: clipboardReceipt)
+                        }
                     case .failed:
-                        clipboardRestoreFailed = snapshot?.restore(to: board, expected: changeCount, receipt: clipboardReceipt)
-                            .reportRestore() == false || clipboardReceipt != nil
+                        if let snapshot {
+                            scheduleClipboardRestore(snapshot, expectedChangeCount: changeCount, deadline: .now, receipt: clipboardReceipt)
+                        }
+                        if clipboardReceipt != nil { clipboardRestoreFailed = true }
                     case .skipped: break
                     }
                 }
             } else if let snapshot {
                 // Eligibility can change while checking the landing. Undo only our transient write.
-                clipboardRestoreFailed = !snapshot.restore(to: board, expected: changeCount, receipt: clipboardReceipt).reportRestore()
+                scheduleClipboardRestore(snapshot, expectedChangeCount: changeCount, deadline: .now, receipt: clipboardReceipt)
             }
-        } else if let snapshot {
-            pendingPasteboardRestore = PendingPasteboardRestore(snapshot: snapshot, changeCount: changeCount)
-            scheduleClipboardRestore(snapshot, expectedChangeCount: changeCount, receipt: clipboardReceipt)
+        } else if let snapshot, board.changeCount == changeCount {
+            scheduleClipboardRestore(snapshot, expectedChangeCount: changeCount,
+                                     deadline: deliveryDeadline, receipt: clipboardReceipt)
         }
+        pasteAwaitingDelivery = landing == .landed ? nil : (copiedOriginalAt ?? changeCount, deliveryDeadline)
         let insertMs = Int(started.duration(to: .now) / .milliseconds(1))
-        if !Task.isCancelled, let onCorrection, landing == .landed, learnsFromCorrections, let field, let start = before?.selection?.location,
+        if !shuttingDown, !Task.isCancelled, let onCorrection, landing == .landed, learnsFromCorrections, let field, let start = before?.selection?.location,
            let app, let after = fingerprint(field, in: app), let selection = after.selection,
            (0...after.count).contains(start), pasteText.utf16.count <= after.count - start,
            (selection.location == start + pasteText.utf16.count && selection.length == 0
@@ -680,8 +727,7 @@ final class TextInsertionService {
                                                                               transient: true, receipt: nil) else {
             preconditionFailure("Could not seed temporary clipboard")
         }
-        service.pendingPasteboardRestore = PendingPasteboardRestore(snapshot: snapshot, changeCount: transientCount)
-        service.scheduleClipboardRestore(snapshot, expectedChangeCount: transientCount, receipt: nil)
+        service.scheduleClipboardRestore(snapshot, expectedChangeCount: transientCount, deadline: .now + .seconds(1), receipt: nil)
         let role = kAXSliderRole as String
         let focus = FocusedElementSnapshot(role: role, subrole: nil,
             editable: Self.editingAttributes(for: role).contains(kAXValueAttribute), webContent: false)
@@ -722,27 +768,35 @@ final class TextInsertionService {
         case cancelBeforePost, cancelAfterPost
     }
 
-    func withOffscreenPaste(_ scenario: OffscreenPasteCase, mayWriteClipboard: (() -> Bool)? = nil,
+    func withOffscreenPaste(_ scenario: OffscreenPasteCase, mayWriteClipboard: (() -> Bool)? = nil, failFirstRestore: Bool = false,
                             onPost: @escaping () -> Void,
                             run: () async throws -> Void) async rethrows {
         precondition(privatePasteboard != nil && offscreenInsert == nil)
         let board = pasteboard
         var writes = 0, isPosted = false
+        var restoreWrites = 0
         var receiptCalls = 0, validateCalls = 0
         let secureRole = kAXSecureTextFieldSubrole.lowercased()
         offscreenStore = { items in
             writes += 1
             return !(scenario == .writeFails || (scenario == .missWriteFails && writes == 2)) && board.writeObjects(items)
         }
-        offscreenInsert = { [unowned self] text in
-            try await paste(text, dictionary: [], field: nil, focus: nil, app: nil, looksLikeText: true, started: .now,
+        if failFirstRestore {
+            offscreenRestore = { items in
+                restoreWrites += 1
+                return restoreWrites > 1 && board.writeObjects(items)
+            }
+        }
+        offscreenInsert = { [unowned self] text, callerMayWrite, onPasteDispatched in
+            isPosted = false
+            return try await paste(text, dictionary: [], field: nil, focus: nil, app: nil, looksLikeText: true, started: .now,
                 validateTarget: scenario == .boundTargetChanged ? {
                     validateCalls += 1
                     if validateCalls == 1 {
                         return (NSRunningApplication.current, AXUIElementCreateApplication(getpid()))
                     }
                     return nil
-                } : nil, mayWriteClipboard: mayWriteClipboard, receipt: { _, _ in
+                } : nil, mayWriteClipboard: { mayWriteClipboard?() != false && callerMayWrite?() != false }, receipt: { _, _ in
                     receiptCalls += 1
                     return scenario != .restoreFails || receiptCalls < 3
                 }, onCorrection: nil, readFingerprint: { _ in
@@ -767,9 +821,9 @@ final class TextInsertionService {
                         precondition(board.setString("New copy.", forType: .string))
                     }
                     if scenario == .cancelAfterPost { withUnsafeCurrentTask { $0?.cancel() } }
-                })
+                }, onPasteDispatched: onPasteDispatched)
         }
-        defer { offscreenInsert = nil; offscreenStore = nil }
+        defer { offscreenInsert = nil; offscreenStore = nil; offscreenRestore = nil }
         try await run()
     }
 
@@ -805,23 +859,67 @@ final class TextInsertionService {
         let store: (([NSPasteboardItem]) -> Bool)? = nil
 #endif
         let write = PasteboardWrite.replace([item], on: pasteboard, expected: expected, receipt: receipt, store: store)
-        if case .cleared = write {
+        if case .cleared(_, true) = write {
             pendingPasteboardRestore?.task?.cancel()
             pendingPasteboardRestore = nil
             clipboardRestoreFailed = false
+        } else if case .cleared(let count, false) = write, let pending = pendingPasteboardRestore,
+                  pending.changeCount == expected, pasteboard.changeCount == count {
+            scheduleClipboardRestore(pending.snapshot, expectedChangeCount: count, deadline: pending.deadline,
+                                     receipt: pending.receipt)
         }
         return write
     }
 
     private func scheduleClipboardRestore(_ snapshot: PasteboardSnapshot, expectedChangeCount: Int,
-                                          receipt: ClipboardReceipt?) {
-        let deadline = ContinuousClock.now + .seconds(1)
+                                          deadline: ContinuousClock.Instant, receipt: ClipboardReceipt?) {
+        pendingPasteboardRestore?.task?.cancel()
+        pendingPasteboardRestore = PendingPasteboardRestore(snapshot: snapshot, changeCount: expectedChangeCount,
+                                                           deadline: deadline, receipt: receipt)
+        if deadline <= .now { restorePendingClipboard(); return }
         pendingPasteboardRestore?.task = Task { @MainActor [weak self] in
-            try? await Task.sleep(until: deadline, clock: .continuous)
-            guard !Task.isCancelled, let self else { return }
-            self.pendingPasteboardRestore = nil
-            self.clipboardRestoreFailed = !snapshot.restore(to: self.pasteboard, expected: expectedChangeCount, receipt: receipt).reportRestore()
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.restorePendingClipboard()
         }
+    }
+
+    private func restorePendingClipboard() {
+        guard var pending = pendingPasteboardRestore else { return }
+        pendingPasteboardRestore = nil
+#if DEBUG
+        let store = offscreenRestore
+#else
+        let store: (([NSPasteboardItem]) -> Bool)? = nil
+#endif
+        let result = pending.snapshot.restore(to: pasteboard, expected: pending.changeCount, receipt: pending.receipt, store: store)
+        clipboardRestoreFailed = !result.reportRestore()
+        if clipboardRestoreFailed {
+            if case .cleared(let count, false) = result { pending.changeCount = count }
+            if pasteboard.changeCount == pending.changeCount {
+                pending.task = nil
+                pendingPasteboardRestore = pending
+            }
+        }
+    }
+
+    func beginShutdown() { shuttingDown = true }
+
+    func settleClipboardForShutdown() async {
+        if inserting {
+            await withCheckedContinuation { insertionFinished = $0 }
+        }
+        guard let pending = pendingPasteboardRestore else { return }
+        if pasteboard.changeCount != pending.changeCount {
+            pending.task?.cancel()
+            pendingPasteboardRestore = nil
+            return
+        }
+        await pending.task?.value
+        // A failed first write can be retried while we still own the board. The
+        // restore itself checks the count again, including after waiting.
+        restorePendingClipboard()
     }
 
     private func focusSnapshotLooksLikeTextInsertionTarget(_ snapshot: FocusedElementSnapshot?) -> Bool {
@@ -937,18 +1035,20 @@ final class TextInsertionService {
 
     private func postPaste(validateTarget: (() -> (NSRunningApplication, AXUIElement)?)?, pid: pid_t?,
                            ownsClipboard: (() -> Bool)?, focusMatches: () -> Bool, prepareClipboard: () throws -> Void,
-                           onPost: (() -> Void)?) async throws -> ContinuousClock.Instant {
+                           onPost: (() -> Void)?, onPasteDispatched: (() -> Void)?) async throws -> ContinuousClock.Instant {
         let events = onPost == nil && privatePasteboard == nil ? Self.pasteEvents() : nil
         try await Task.sleep(for: .milliseconds(10))
+        guard !shuttingDown else { throw CancellationError() }
         guard ownsClipboard?() != false else { throw RecorderIssue.generic("Clipboard ownership changed.") }
         guard validateTarget == nil || validateTarget?() != nil else { throw RecorderIssue.generic("The test target changed.") }
         guard focusMatches() else { throw RecorderIssue.generic("Focus changed before pasting.") }
         try Task.checkCancellation()
         guard events != nil || onPost != nil else { throw RecorderIssue.generic("Could not send the paste shortcut.") }
         try prepareClipboard()
-        if let onPost { onPost(); return .now }
+        if let onPost { onPasteDispatched?(); onPost(); return .now }
         guard let (down, up) = events else { throw RecorderIssue.generic("Could not send the paste shortcut.") }
         if validateTarget != nil, let pid { down.postToPid(pid) } else { down.post(tap: .cgSessionEventTap) }
+        onPasteDispatched?()
         let postedAt = ContinuousClock.now
         try? await Task.sleep(for: .milliseconds(5))
         if validateTarget != nil, let pid { up.postToPid(pid) } else { up.post(tap: .cgSessionEventTap) }

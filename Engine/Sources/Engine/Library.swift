@@ -72,6 +72,27 @@ public struct DailyTotal: Codable, Equatable {
     }
 }
 
+public struct RecognitionRecording: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let createdAt: Date
+
+    fileprivate var filename: String { "recovery-\(id.uuidString)-\(createdAt.timeIntervalSinceReferenceDate).wav" }
+
+    fileprivate init(id: UUID, createdAt: Date) {
+        self.id = id
+        self.createdAt = createdAt
+    }
+
+    fileprivate init?(filename: String) {
+        guard filename.hasPrefix("recovery-"), filename.hasSuffix(".wav") else { return nil }
+        let tail = filename.dropFirst("recovery-".count).dropLast(4)
+        guard let id = UUID(uuidString: String(tail.prefix(36))), tail.dropFirst(36).first == "-",
+              let time = Double(tail.dropFirst(37)), time.isFinite else { return nil }
+        self.init(id: id, createdAt: Date(timeIntervalSinceReferenceDate: time))
+        guard self.filename == filename else { return nil }
+    }
+}
+
 public enum HistoryRetention: String, CaseIterable, Sendable {
     case forever, threeMonths, oneMonth, never
 
@@ -155,6 +176,13 @@ public final class Library {
     private var privateHistoryErased = false
     public var appendFailed: Bool { !pendingText.isEmpty }
     private var pendingText: [TranscriptEntry] = []
+    private struct BufferedRecording {
+        let samples: [Float]
+        let transcriptDate: Date
+        let savedAt: Date
+    }
+    private var pendingRecordings: [UUID: BufferedRecording] = [:]
+    private static let recordingLimit = 20
     private var bufferedTotals: [String: DailyTotal] = [:]
     private var bufferedTotalsIncomplete = false
     private var bufferedIDs: Set<UUID> = []
@@ -277,7 +305,10 @@ public final class Library {
             oldest = Date(timeIntervalSinceReferenceDate: sqlite3_column_double($0, 0))
             return true
         }
-        guard let date = (deleted.map(\.entry.createdAt) + pendingText.map(\.createdAt) + [oldest].compactMap { $0 }).min() else { return nil }
+        let oldestRecording = readRecordingFiles().compactMap { $0.recovery?.createdAt }
+            .filter { $0.timeIntervalSinceReferenceDate >= appliedCutoff }.min()
+        guard let date = (deleted.map(\.entry.createdAt) + pendingText.map(\.createdAt)
+                          + [oldest, oldestRecording].compactMap { $0 }).min() else { return nil }
         let now = clock()
         if date.timeIntervalSinceReferenceDate < cutoff { return now }
         return retention.expiry(of: date)
@@ -288,15 +319,7 @@ public final class Library {
         if let deadline, deadline <= clock() { observedCutoff = max(observedCutoff, clockCutoff(deadline)) }
         let cutoff = cutoff
         guard cutoff.isFinite, cutoff > appliedCutoff else { return }
-        appliedCutoff = cutoff
-        pages.removeAll(keepingCapacity: true)
-        pendingText.removeAll { $0.createdAt.timeIntervalSinceReferenceDate < cutoff }
-        do {
-            guard try reader?.integer("SELECT EXISTS(SELECT 1 FROM history WHERE created < ?)", [cutoff]) == 1 else { return }
-            let (db, saved, clean) = try prepare()
-            cleanupFailed = !clean || !saved
-            if saved { try db.transaction { try db.trim(cutoff: cutoff, limit: self.limit) } }
-        } catch { cleanupFailed = true }
+        prune(retention: retention, limit: limit == Int.max ? nil : limit)
     }
 
     public struct SearchHit: Equatable, Sendable {
@@ -524,21 +547,27 @@ public final class Library {
         let cutoff = observedCutoff
         appliedCutoff = cutoff
         pendingText.removeAll { $0.createdAt.timeIntervalSinceReferenceDate < cutoff }
+        pendingRecordings = pendingRecordings.filter { $0.value.transcriptDate.timeIntervalSinceReferenceDate >= cutoff }
         defer { reader = try? HistoryStorage(databaseURL, readOnly: true) }
         do {
             let (db, saved, clean) = try prepare()
+            let recordingsClean = reconcileRecoveryRecordings(db: db, before: cutoff)
             let trim = try db.integer("SELECT EXISTS(SELECT 1 FROM history WHERE created < ?)", [cutoff]) != 0
                 || (limit != nil && db.integer("SELECT count(*) FROM history") + pendingText.count > self.limit)
-            cleanupFailed = !clean || (trim && !saved)
-            if (saved && trim) || (!pendingText.isEmpty && bufferedTotals.isEmpty && (saved || !trim)) {
+            cleanupFailed = !clean || !recordingsClean || (trim && !saved)
+            // The DB row distinguishes a committed retry from an orphaned hard link.
+            // Keep it until reconciliation has removed the recovery name.
+            if (recordingsClean && saved && trim) || (!trim && !pendingText.isEmpty && bufferedTotals.isEmpty) {
                 try db.transaction {
                     for row in pendingText { try db.insert(row) }
                     if saved && trim { try db.trim(cutoff: cutoff, limit: self.limit) }
                 }
                 pendingText.removeAll()
             }
+            if !flushBufferedRecordings(db: db) { cleanupFailed = true }
         } catch {
             if !totalsFailed || !bufferedTotals.isEmpty { _ = saveTotals(seeding: nil) }
+            _ = reconcileRecoveryRecordings(db: nil, before: cutoff)
             cleanupFailed = true
         }
     }
@@ -548,6 +577,7 @@ public final class Library {
         privacyErasurePending = true
         privateHistoryErased = false
         pendingText.removeAll()
+        pendingRecordings.removeAll()
         pages.removeAll(keepingCapacity: true)
         historyVersion += 1
         guard !fileManager.fileExists(atPath: privacyURL.path) else { return }
@@ -586,7 +616,9 @@ public final class Library {
                 return false
             }
             if !saved { preserveIncompleteTotalsDiagnostic() }
+            guard privateErase || reconcileRecoveryRecordings(db: db, before: cutoff) else { return false }
             pendingText.removeAll()
+            pendingRecordings.removeAll()
             // Switching out of WAL checkpoints any pages that would otherwise retain old text.
             try db.run("PRAGMA journal_mode=DELETE") {
                 guard HistoryStorage.text($0, 0) == "delete" else { throw CocoaError(.fileLocking) }
@@ -682,6 +714,12 @@ public final class Library {
         guard entry.createdAt.timeIntervalSinceReferenceDate >= cutoff else { return nil }
         var number = 0
         let changed = mutate { db in
+            if text == nil {
+                guard reconcileRecoveryRecordings(db: db, before: cutoff) else {
+                    cleanupFailed = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            }
             number = try db.integer("SELECT seq FROM history WHERE id=?", [entry.id.uuidString])
             let rows = try db.entries("WHERE id=?", [entry.id.uuidString])
             guard rows == [entry], canEdit(entry.id, number: number) else { throw CocoaError(.fileWriteUnknown) }
@@ -706,7 +744,13 @@ public final class Library {
                 else { throw CocoaError(.fileWriteUnknown) }
                 try db.insert(entry, number: deletion.number)
             }
-            if let limit { try db.trim(cutoff: -.infinity, limit: limit) }
+            if let limit {
+                guard reconcileRecoveryRecordings(db: db, before: cutoff) else {
+                    cleanupFailed = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try db.trim(cutoff: -.infinity, limit: limit)
+            }
         }
     }
 
@@ -873,8 +917,247 @@ public final class Library {
     }
 
     public func keepRecording(_ samples: [Float], id: UUID, retention: HistoryRetention = .forever) {
-        guard retention != .never, self.retention != .never, !privacyErasurePending,
-              !fileManager.fileExists(atPath: privacyURL.path) else { return }
+        guard retention != .never, self.retention != .never, !hasPrivacyErasureRequest else { return }
+        _ = writeRecording(samples, named: "\(id.uuidString).wav")
+    }
+
+    /// Preserve the audio of a buffered transcript without publishing a WAV for a row
+    /// that might still be discarded by retention or Never.
+    public func keepTranscriptRecording(_ samples: [Float], id: UUID) {
+        guard !hasPrivacyErasureRequest, retention != .never, !samples.isEmpty else { return }
+        if entry(id: id) != nil {
+            keepRecording(samples, id: id, retention: retention)
+        } else if let row = pendingText.first(where: { $0.id == id }), keepsText(createdAt: row.createdAt) {
+            pendingRecordings[id] = BufferedRecording(samples: samples, transcriptDate: row.createdAt, savedAt: clock())
+            if pendingRecordings.count > Self.recordingLimit, let oldest = pendingRecordings.min(by: {
+                ($0.value.savedAt, $0.key.uuidString) < ($1.value.savedAt, $1.key.uuidString)
+            })?.key {
+                pendingRecordings.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    private func flushBufferedRecordings(db: HistoryStorage) -> Bool {
+        var clean = true
+        let waiting = Set(pendingText.map(\.id))
+        for (id, recording) in pendingRecordings where !waiting.contains(id) {
+            do {
+                if try hasRecordingTranscript(id, in: db),
+                   !writeRecording(recording.samples, named: "\(id.uuidString).wav", savedAt: recording.savedAt) {
+                    clean = false
+                    continue
+                }
+                pendingRecordings.removeValue(forKey: id)
+            } catch { clean = false }
+        }
+        return clean
+    }
+
+    @discardableResult
+    public func keepRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
+        let recording = RecognitionRecording(id: id, createdAt: date)
+        guard !hasPrivacyErasureRequest, keepsText(createdAt: date) else { return false }
+        return writeRecording(samples, named: recording.filename)
+    }
+
+    public func recognitionRecordings() -> [RecognitionRecording] {
+        guard retention != .never, !hasPrivacyErasureRequest else { return [] }
+        return readRecordingFiles().compactMap(\.recovery)
+            .filter { keepsText(createdAt: $0.createdAt) && entry(id: $0.id) == nil }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    public func recognitionRecordingURL(_ recording: RecognitionRecording) -> URL? {
+        guard !hasPrivacyErasureRequest, keepsText(createdAt: recording.createdAt), entry(id: recording.id) == nil else { return nil }
+        let url = recordingsDirectory.appendingPathComponent(recording.filename)
+        do {
+            guard let directory = try fileInfo(recordingsDirectory) else { return nil }
+            guard directory.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadUnknown) }
+            return try recordingInfo(url) != nil ? url : nil
+        } catch {
+            cleanupFailed = true
+            return nil
+        }
+    }
+
+    public func deleteRecognitionRecording(_ recording: RecognitionRecording) -> Bool {
+        guard let url = recognitionRecordingURL(recording) else { return false }
+        do {
+            let db = try? HistoryStorage(databaseURL, readOnly: true)
+            try reconcileRecovery(recording, source: url, db: db, removeSource: true)
+            return true
+        } catch {
+            cleanupFailed = true
+            return false
+        }
+    }
+
+    /// Save one transcript for this capture. Keep the recovery playable if saving fails.
+    public func finishRecognitionRecording(_ recording: RecognitionRecording, text: String,
+                                           duration: Double, modelName: String) -> Bool {
+        guard !text.isEmpty, duration.isFinite, duration > 0,
+              let source = recognitionRecordingURL(recording) else { return false }
+        let row = TranscriptEntry(id: recording.id, text: text, createdAt: clock(),
+                                  duration: duration, outcome: .notSent, insertionTargetName: nil,
+                                  insertionTargetBundleIdentifier: nil, modelName: modelName)
+        let destination = recordingsDirectory.appendingPathComponent("\(row.id.uuidString).wav")
+        do {
+            let (db, saved, _) = try prepare()
+            guard saved, reconcileRecoveryRecordings(db: db, before: cutoff),
+                  try !hasRecordingTranscript(row.id, in: db) else { return false }
+            guard let original = try recordingInfo(source) else { return false }
+            try fileManager.linkItem(at: source, to: destination)
+            do {
+                try db.transaction {
+                    try db.insert(row)
+                    try db.trim(cutoff: cutoff, limit: limit)
+                }
+            } catch {
+                // Leave the source if rollback or removal fails. Reopen can still identify
+                // both names as belonging to the same capture.
+                if try !hasRecordingTranscript(row.id, in: db), let alias = try recordingInfo(destination),
+                   sameInode(original, alias) {
+                    try unlinkRecording(destination)
+                }
+                return false
+            }
+        } catch { return false }
+        // The row now owns the canonical name. Normal upkeep can retry a failed unlink.
+        try? unlinkRecording(source)
+        bufferedIDs.insert(row.id)
+        countDictation(words: text.split(whereSeparator: \.isWhitespace).count, seconds: duration, at: row.createdAt,
+                       retention: retention, limit: limit == Int.max ? nil : limit)
+        return true
+    }
+
+    private struct RecordingFile {
+        let url: URL
+        let info: stat
+        var recovery: RecognitionRecording? { RecognitionRecording(filename: url.lastPathComponent) }
+        var modified: (Int, Int) { (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec) }
+    }
+
+    private func fileInfo(_ url: URL) throws -> stat? {
+        var info = stat()
+        guard lstat(url.path, &info) != 0 else { return info }
+        let error = errno
+        if error == ENOENT { return nil }
+        throw POSIXError(.init(rawValue: error) ?? .EIO)
+    }
+
+    private func recordingInfo(_ url: URL) throws -> stat? {
+        guard let info = try fileInfo(url), info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return info
+    }
+
+    private func sameInode(_ first: stat, _ second: stat) -> Bool {
+        (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+    }
+
+    private func unlinkRecording(_ url: URL) throws {
+        guard unlink(url.path) != 0 else { return }
+        let error = errno
+        if error != ENOENT { throw POSIXError(.init(rawValue: error) ?? .EIO) }
+    }
+
+    private func hasRecordingTranscript(_ id: UUID, in db: HistoryStorage) throws -> Bool {
+        try db.integer("SELECT EXISTS(SELECT 1 FROM history WHERE id=?)", [id.uuidString]) == 1
+    }
+
+    private func reconcileRecovery(_ recording: RecognitionRecording, source: URL, db: HistoryStorage?,
+                                   removeSource: Bool) throws {
+        // Use the unfiltered row, including rows about to expire. Age or a hidden page
+        // cannot turn a committed recording into an uncommitted retry.
+        let committed = try db.map { try hasRecordingTranscript(recording.id, in: $0) }
+        if committed == true {
+            try unlinkRecording(source)
+            return
+        }
+        let canonical = recordingsDirectory.appendingPathComponent("\(recording.id.uuidString).wav")
+        guard let original = try recordingInfo(source) else { return }
+        if let alias = try recordingInfo(canonical), sameInode(original, alias) {
+            guard committed == false else { throw CocoaError(.fileReadUnknown) }
+            // Drop the alias first. If that fails, keep the identifying recovery name
+            // so a later retry can still find and reconcile the pair.
+            try unlinkRecording(canonical)
+        }
+        if removeSource { try unlinkRecording(source) }
+    }
+
+    private func reconcileRecoveryRecordings(db: HistoryStorage?, before cutoff: Double) -> Bool {
+        do {
+            var clean = true
+            let files = try recordingFiles()
+            for file in files {
+                guard let recording = file.recovery else { continue }
+                do {
+                    try reconcileRecovery(recording, source: file.url, db: db,
+                                          removeSource: recording.createdAt.timeIntervalSinceReferenceDate < cutoff)
+                } catch { clean = false }
+            }
+            if files.count > Self.recordingLimit, clean { try trimRecordings() }
+            return clean
+        } catch { return false }
+    }
+
+    private func readRecordingFiles() -> [RecordingFile] {
+        do { return try recordingFiles() }
+        catch { cleanupFailed = true; return [] }
+    }
+
+    private func recordingFiles() throws -> [RecordingFile] {
+        let directory = recordingsDirectory
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd == -1 {
+            let error = errno
+            if error == ENOENT { return [] }
+            throw POSIXError(.init(rawValue: error) ?? .EIO)
+        }
+        guard let entries = fdopendir(fd) else {
+            let error = errno
+            close(fd)
+            throw POSIXError(.init(rawValue: error) ?? .EIO)
+        }
+        defer { closedir(entries) }
+        var files: [RecordingFile] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(entries) else {
+                let error = errno
+                if error == 0 { return files }
+                throw POSIXError(.init(rawValue: error) ?? .EIO)
+            }
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
+                String(validatingCString: bytes.baseAddress!.assumingMemoryBound(to: CChar.self))
+            }
+            guard let name else { continue }
+            guard name.hasSuffix(".wav"),
+                  RecognitionRecording(filename: name) != nil || UUID(uuidString: String(name.dropLast(4))) != nil else { continue }
+            var info = stat()
+            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                let error = errno
+                if error == ENOENT { continue } // It was removed after reading the directory entry.
+                throw POSIXError(.init(rawValue: error) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { continue }
+            files.append(RecordingFile(url: directory.appendingPathComponent(name), info: info))
+        }
+    }
+
+    private func trimRecordings(keeping newest: URL? = nil) throws {
+        let files = try recordingFiles()
+        for file in files.sorted(by: {
+            if $0.url == newest { return $1.url != newest }
+            if $1.url == newest { return false }
+            return ($0.modified.0, $0.modified.1, $0.url.lastPathComponent) >
+                   ($1.modified.0, $1.modified.1, $1.url.lastPathComponent)
+        }).dropFirst(Self.recordingLimit) {
+            try unlinkRecording(file.url)
+        }
+    }
+
+    private func writeRecording(_ samples: [Float], named name: String, savedAt: Date? = nil) -> Bool {
+        guard !samples.isEmpty, samples.count <= Int((UInt32.max - 36) / 2) else { return false }
         let dataSize = UInt32(samples.count * 2)
         var wav = Data("RIFF".utf8)
         withUnsafeBytes(of: (36 + dataSize).littleEndian) { wav.append(contentsOf: $0) }
@@ -883,23 +1166,42 @@ public final class Library {
         format.map(\.littleEndian).withUnsafeBytes { wav.append(contentsOf: $0) }
         wav.append(contentsOf: "data".utf8)
         withUnsafeBytes(of: dataSize.littleEndian) { wav.append(contentsOf: $0) }
-        let pcm = samples.map { sample in
-            Int16(clamping: Int(min(1, max(-1, sample)) * 32_768)).littleEndian
+        let pcm = samples.map { input in
+            let sample = input.isFinite ? input : 0
+            return Int16(clamping: Int(min(1, max(-1, sample)) * 32_768)).littleEndian
         }
         pcm.withUnsafeBytes { wav.append(contentsOf: $0) }
 
-        try? fileManager.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
-        let url = recordingsDirectory.appendingPathComponent("\(id.uuidString).wav")
-        guard (try? wav.write(to: url, options: .atomic)) != nil,
-              let files = try? fileManager.contentsOfDirectory(
-                  at: recordingsDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
-              ) else { return }
-        let recordings = files.filter { $0.pathExtension == "wav" }.map {
-            ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+        let url = recordingsDirectory.appendingPathComponent(name)
+        do {
+            try fileManager.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+            let files = try recordingFiles()
+            if files.count >= Self.recordingLimit {
+                // Remove any prior aliases before considering either name for eviction.
+                let db = try? HistoryStorage(databaseURL, readOnly: true)
+                guard reconcileRecoveryRecordings(db: db, before: cutoff) else {
+                    cleanupFailed = true
+                    return false
+                }
+            }
+            try wav.write(to: url, options: .atomic)
+            if let savedAt {
+                do { try fileManager.setAttributes([.modificationDate: savedAt], ofItemAtPath: url.path) }
+                catch {
+                    try unlinkRecording(url)
+                    throw error
+                }
+            }
+            do { try trimRecordings(keeping: savedAt == nil ? url : nil) }
+            catch {
+                try unlinkRecording(url)
+                throw error
+            }
+        } catch {
+            cleanupFailed = true
+            return false
         }
-        for (url, _) in recordings.sorted(by: { $0.1 > $1.1 }).dropFirst(20) {
-            try? fileManager.removeItem(at: url)
-        }
+        return true
     }
 }
 

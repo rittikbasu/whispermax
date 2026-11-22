@@ -68,6 +68,7 @@ final class RecorderPanelController: NSObject {
             case .microphonePermissionRequired, .accessibilityPermissionRequired, .recordingStartFailed, .microphoneDisconnected: action = "Settings"
             case .modelUnavailable: action = "Retry"
             case .trialDeliveryFailed: action = "Try again"
+            case .recognitionFailed(saved: true): action = controller.onboarding.isComplete ? "History" : "Open"
             case .unsent: action = controller.recorderRecoveryText == nil ? "History" : "Copy"
             default: action = nil
             }

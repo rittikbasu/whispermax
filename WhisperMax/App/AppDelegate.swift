@@ -81,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .trialDeliveryFailed:
             openWindow?(false)
             if let editor = controller.onboarding.editor { editor.window?.makeFirstResponder(editor) }
-        case .unsent:
+        case .unsent, .recognitionFailed(saved: true):
             controller.sidebarSelection = .home
             controller.isSearchingHistory = false
             openWindow?(false)
@@ -100,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         hotkeyMonitor?.stop()
-        controller.cancelRecording()
+        controller.beginShutdown()
 
         guard terminationTask == nil else { return .terminateLater }
         let controller = controller

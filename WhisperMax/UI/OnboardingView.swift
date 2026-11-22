@@ -175,6 +175,7 @@ struct OnboardingView: View {
             if controller.recorderRecoveryText != nil {
                 firstRunButton("Copy dictation", action: controller.copyRecorderRecovery).padding(.top, 14)
             }
+            RecognitionRecoveries().padding(.top, controller.recognitionRecordings.isEmpty ? 0 : 16)
         }
         .padding(.top, 22)
     }

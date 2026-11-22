@@ -43,6 +43,7 @@ enum RecorderIssue: Equatable {
     case noSpeechDetected
     case recordingStartFailed, microphoneDisconnected
     case trialDeliveryFailed
+    case recognitionFailed(saved: Bool)
     case modelLoading, modelUnavailable, unsent(String)
     case generic(String)
 
@@ -54,6 +55,7 @@ enum RecorderIssue: Equatable {
         case .microphoneDisconnected: "Microphone disconnected."
         case .recordingStartFailed: "Couldn’t start the microphone."
         case .trialDeliveryFailed: "Text didn’t reach the trial editor."
+        case .recognitionFailed(let saved): saved ? "No transcript. Audio saved." : "Couldn’t transcribe the recording."
         case .modelLoading: "The speech model is still loading."
         case .modelUnavailable: "Couldn’t prepare the model."
         case .generic(let message), .unsent(let message): message
@@ -124,6 +126,13 @@ final class AppController {
     private(set) var storageReady: Bool
     private let isRender: Bool
     private var recordingPlayer: AVAudioPlayer?
+    private var recordingPlaybackURL: URL?
+    private(set) var retryingRecording: UUID?
+    private(set) var recognitionRecoveryMessage: String?
+    @ObservationIgnored private var recognitionRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var deliveredTrialRecoveries: [UUID: (text: String, duration: Double)] = [:]
+    @ObservationIgnored private var recordingPrivacyEpoch = UUID()
+    @ObservationIgnored private var shuttingDown = false
     private let wordDictionaryStore: WordDictionaryStore
     @ObservationIgnored private var correctionLearning = CorrectionLearning()
     @ObservationIgnored private var dictionaryLoaded = false
@@ -144,6 +153,7 @@ final class AppController {
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
     private var dictationTask: Task<Void, Never>?
+    @ObservationIgnored private var dictationPasteDispatched = false
     private var stopSignal: StopSignal?
     private weak var disconnectedStop: StopSignal?
     private var pendingDeleteResetTask: Task<Void, Never>?
@@ -427,9 +437,9 @@ final class AppController {
     }
 
     func startRecording() async {
-        guard storageReady else { return }
+        guard storageReady, !shuttingDown else { return }
         let editor = onboarding.focusedEditor
-        guard dictationTask == nil, onboarding.isComplete || editor != nil else { return }
+        guard dictationTask == nil, retryingRecording == nil, onboarding.isComplete || editor != nil else { return }
 
         if modelSetup == .missing || modelSetup == .failed {
             setRecorderIssue(.modelUnavailable)
@@ -469,6 +479,7 @@ final class AppController {
             defer {
                 onboarding.endTrial()
                 dictationTask = nil
+                dictationPasteDispatched = false
                 stopSignal = nil
                 disconnectedStop = nil
             }
@@ -489,6 +500,29 @@ final class AppController {
 
     private func finishDictation(_ dictation: Dictation<TextInsertionService.Result>, until stop: StopSignal,
                                  isTrial: Bool = false) async {
+        var dictation = dictation
+        var recognitionIssue: RecorderIssue?
+        let id = UUID(), privacyEpoch = recordingPrivacyEpoch
+        let keptAtStart = historyRetention != .never && pendingNever == 0
+        let record = dictation.record
+        dictation.record = { stop in
+            let samples = try await record(stop)
+            return Self.hasAudibleSamples(samples) ? samples : []
+        }
+        let transcribe = dictation.transcribe
+        dictation.transcribe = { samples in
+            guard !samples.isEmpty else { return "" }
+            return try await transcribe(samples)
+        }
+        dictation.recognitionFailed = { samples in
+            let canKeep = keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
+            let saved = canKeep && self.saveRecognitionRecording(samples, id: id, at: self.historyClock())
+            if !saved, canKeep {
+                recognitionIssue = .generic("Couldn’t transcribe or save the recording.")
+            } else {
+                recognitionIssue = .recognitionFailed(saved: saved)
+            }
+        }
         do {
             guard let insertion = try await dictation.run(until: stop) else {
                 try Task.checkCancellation()
@@ -510,16 +544,19 @@ final class AppController {
             phase = .inserted(insertion.outcome)
         } catch is CancellationError {
             returnToIdle()
-        } catch let issue as RecorderIssue {
-            if Task.isCancelled { returnToIdle() } else { setRecorderIssue(issue) }
         } catch {
-            setError("Couldn’t finish the dictation.")
+            if Task.isCancelled { returnToIdle() }
+            else if let recognitionIssue { setRecorderIssue(recognitionIssue) }
+            else if let issue = error as? RecorderIssue { setRecorderIssue(issue) }
+            else { setError("Couldn’t finish the dictation.") }
         }
     }
 
     private func makeDictation(using engine: FluidSpeechProEngine, stop: StopSignal? = nil,
                                trialTarget: (() -> NSTextView?)? = nil) -> Dictation<TextInsertionService.Result> {
         let id = UUID()
+        let privacyEpoch = recordingPrivacyEpoch
+        let keptAtStart = historyRetention != .never && pendingNever == 0
         let canSend: (() -> Bool)? = trialTarget == nil ? { self.permissions.isAccessibilityTrusted } : nil
         var audioSeconds = 0.0
         var transcriptionMs = 0
@@ -541,7 +578,9 @@ final class AppController {
                         log: self.libraryDirectory == ModelLocator.appSupportDirectory,
                         timing: (audioSeconds, transcriptionMs, stop?.firedAt),
                         mayWriteClipboard: canSend,
-                        localEditor: trialTarget, onCorrection: { [weak self] pair in
+                        localEditor: trialTarget, onPasteDispatched: {
+                        if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
+                    }, onCorrection: { [weak self] pair in
                         self?.observeCorrection(pair, dictation: id)
                     })
                 } catch is RecorderIssue {
@@ -552,7 +591,8 @@ final class AppController {
             },
             save: { samples, _, text, insertion in
                 if !text.isEmpty {
-                    let retained = self.historyRetention != .never && self.pendingNever == 0
+                    let retained = keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
+                        && self.historyRetention != .never && self.pendingNever == 0
                     if !retained, !Task.isCancelled,
                        insertion == nil || (insertion?.landing == .notLanded && insertion?.copiedOriginalAt == nil) {
                         self.recorderRecoveryText = text
@@ -567,7 +607,8 @@ final class AppController {
                         insertionTargetBundleIdentifier: insertion?.bundleID,
                         modelName: self.modelDisplayName
                     )
-                    self.saveDictation(entry)
+                    self.saveDictation(entry, retainingText: retained)
+                    if retained { self.saveRecording(samples, id: id) }
                     if trialTarget != nil, insertion?.landing == .landed, !Task.isCancelled {
                         self.onboarding.recordVerifiedDelivery(id: id, retained: retained)
                     }
@@ -575,9 +616,13 @@ final class AppController {
                     self.lastTranscript = ""
                     if !self.historyPreparing { self.retryHistoryCleanup() }
                 }
-                self.saveRecording(samples, id: id)
             }
         )
+    }
+
+    private static func hasAudibleSamples(_ samples: [Float]) -> Bool {
+        // Skip samples that could not produce a nonzero value in the retained PCM recording.
+        samples.contains { $0.isFinite && abs($0) >= 1.0 / 32_768 }
     }
 
     private func loadDictionary() -> Bool {
@@ -664,10 +709,15 @@ final class AppController {
 
 #if DEBUG
     func runRecorderInsertionFixture(text: String, trialTarget: (() -> NSTextView?)? = nil) async {
+        await runRecorderRecognitionFixture(samples: Array(repeating: 0.25, count: 16_000), trialTarget: trialTarget) { _ in text }
+    }
+
+    func runRecorderRecognitionFixture(samples: [Float], trialTarget: (() -> NSTextView?)? = nil,
+                                       recognize: @escaping ([Float]) async throws -> String) async {
         let engine = FluidSpeechProEngine(modelURL: libraryDirectory)
         var pipeline = makeDictation(using: engine, trialTarget: trialTarget)
-        pipeline.record = { _ in Array(repeating: 0.25, count: 16_000) }
-        pipeline.transcribe = { _ in text }
+        pipeline.record = { _ in samples }
+        pipeline.transcribe = recognize
         phase = .transcribing
         await finishDictation(pipeline, until: StopSignal(), isTrial: trialTarget != nil)
     }
@@ -851,6 +901,7 @@ final class AppController {
 
     func clearHistory(allowingIncompleteTotals: Bool = false) {
         guard storageReady else { return }
+        recognitionRetryTask?.cancel()
         switch phase {
         case .error(.unsent), .inserted(.notLanded): dismissRecorderNotice()
         default: break
@@ -938,14 +989,20 @@ final class AppController {
     }
 
     private func stopKeepingPrivateHistory() {
+        recordingPrivacyEpoch = UUID()
+        recognitionRetryTask?.cancel()
+        recognitionRecoveryMessage = nil
+        deliveredTrialRecoveries.removeAll()
+        loadedRecognitionRecordings = []
         recorderRecoveryText = nil
         switch phase {
-        case .error(.unsent), .inserted(.notLanded): dismissRecorderNotice()
+        case .error(.unsent), .inserted(.notLanded), .error(.recognitionFailed(saved: true)): dismissRecorderNotice()
         default: break
         }
         lastTranscript = ""
         recordingPlayer?.stop()
         recordingPlayer = nil
+        recordingPlaybackURL = nil
     }
 
     func retryHistoryCleanup() {
@@ -960,10 +1017,10 @@ final class AppController {
         updateHistoryStorageStatus()
     }
 
-    func saveDictation(_ entry: TranscriptEntry, now: Date? = nil) {
+    func saveDictation(_ entry: TranscriptEntry, now: Date? = nil, retainingText: Bool = true) {
         guard storageReady else { return }
         let mutation = HistoryMutation.dictation(entry, now)
-        if pendingNever > 0 || historyRetention == .never {
+        if !retainingText || pendingNever > 0 || historyRetention == .never {
             if let counts = mutation.withoutPrivateData, !queueHistoryMutation(counts) { saveHistoryTotals(counts) }
             return
         }
@@ -984,15 +1041,49 @@ final class AppController {
         guard storageReady else { return }
         guard pendingNever == 0, historyRetention != .never else { return }
         if queueHistoryMutation(.recording(samples, id)) { return }
-        library.keepRecording(samples, id: id, retention: historyRetention)
+        library.keepTranscriptRecording(samples, id: id)
+        updateHistoryStorageStatus()
+    }
+
+    private func saveRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
+        guard storageReady, pendingNever == 0, historyRetention != .never else { return false }
+        // Recovery is a standalone WAV. It does not need to wait for the transcript index.
+        let saved = library.keepRecognitionRecording(samples, id: id, at: date)
+        updateHistoryStorageStatus()
+        return saved
+    }
+
+    private var loadedRecognitionRecordings: [RecognitionRecording] = []
+
+    var recognitionRecordings: [RecognitionRecording] {
+        guard canReadHistory else { return [] }
+        guard let historyExpiry, historyExpiry <= historyClock() else { return loadedRecognitionRecordings }
+        return loadedRecognitionRecordings.filter { library.keepsText(createdAt: $0.createdAt) }
+    }
+
+    private func updateRecognitionRecordings() {
+        let recordings = canReadHistory ? library.recognitionRecordings() : []
+        if canReadHistory, !library.cleanupFailed, !deliveredTrialRecoveries.isEmpty {
+            let ids = Set(recordings.map(\.id))
+            deliveredTrialRecoveries = deliveredTrialRecoveries.filter { ids.contains($0.key) }
+        }
+        if let url = recordingPlaybackURL, url.lastPathComponent.hasPrefix("recovery-"),
+           !recordings.contains(where: { library.recognitionRecordingURL($0) == url }) {
+            recordingPlayer?.stop()
+            recordingPlayer = nil
+            recordingPlaybackURL = nil
+        }
+        if loadedRecognitionRecordings != recordings { loadedRecognitionRecordings = recordings }
     }
 
     private func updateHistoryStorageStatus() {
         if historyRetention == .never && neverPreferenceToSync == nil { library.completePrivacyErasure() }
         loadedHistoryCount = canReadHistory ? library.count : 0
         historyRevision += 1
+        updateRecognitionRecordings()
         dailyTotals = library.totals()
         historyTotalsIncomplete = library.totalsIncomplete
+        scheduleHistoryExpiry()
         let preferenceFailure = neverPreferenceFailure
         let cleanupFailure: String? = if library.privacyErasurePending && library.cleanupFailed {
             preferenceFailure == nil ? "History is hidden. Could not finish erasing history and recordings."
@@ -1007,7 +1098,6 @@ final class AppController {
             library.totalsFailed && !historyClearNeedsConfirmation ? "Could not save daily totals." : nil
         ].compactMap { $0 }.joined(separator: " ")
         if historyRetryMessage?.isEmpty == true { historyRetryMessage = nil }
-        scheduleHistoryExpiry()
     }
 
     private func scheduleHistoryExpiry() {
@@ -1124,7 +1214,133 @@ final class AppController {
         guard canReadHistory else { return }
         recordingPlayer?.stop()
         recordingPlayer = try? AVAudioPlayer(contentsOf: url)
-        recordingPlayer?.play()
+        recordingPlaybackURL = recordingPlayer?.play() == true ? url : nil
+    }
+
+    func playRecognitionRecording(_ recording: RecognitionRecording) {
+        guard canReadHistory, let url = library.recognitionRecordingURL(recording) else {
+            recognitionRecoveryMessage = "This recording is no longer available."
+            updateRecognitionRecordings()
+            return
+        }
+        playRecording(url)
+        recognitionRecoveryMessage = recordingPlaybackURL == url ? nil : "Couldn’t play the recording."
+    }
+
+    func deleteRecognitionRecording(_ recording: RecognitionRecording) {
+        guard canReadHistory else { return }
+        if retryingRecording == recording.id { recognitionRetryTask?.cancel() }
+        if library.deleteRecognitionRecording(recording) {
+            deliveredTrialRecoveries.removeValue(forKey: recording.id)
+            recognitionRecoveryMessage = nil
+        } else {
+            recognitionRecoveryMessage = "Couldn’t delete the recording."
+        }
+        updateHistoryStorageStatus()
+    }
+
+    var canRetryRecognition: Bool {
+        !shuttingDown && retryingRecording == nil && dictationTask == nil && !phase.canCancelDictation && phase != .cancellingStart
+    }
+
+    func cancelRecognitionRetry() { recognitionRetryTask?.cancel() }
+
+    func retryRecognition(_ recording: RecognitionRecording) {
+        guard canReadHistory, canRetryRecognition, library.recognitionRecordingURL(recording) != nil else { return }
+        let recognize: ([Float]) async throws -> String
+#if DEBUG
+        if let retryRecognitionFixture { recognize = retryRecognitionFixture }
+        else if let engine = transcriptionEngine { recognize = { try await engine.transcribe(samples: $0).text } }
+        else { recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."; return }
+#else
+        guard let engine = transcriptionEngine else {
+            recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."
+            return
+        }
+        recognize = { try await engine.transcribe(samples: $0).text }
+#endif
+        retryingRecording = recording.id
+        recognitionRecoveryMessage = nil
+        // Setup has no History view. Keep its recovery actionable until it reaches
+        // the trial editor. A failed disk save after delivery can retry without pasting twice.
+        let isTrial = !onboarding.isComplete
+        var trialTarget: (() -> NSTextView?)?
+        if isTrial, deliveredTrialRecoveries[recording.id] == nil {
+            if let editor = onboarding.editor {
+                editor.window?.makeFirstResponder(editor)
+                if onboarding.focusedEditor === editor { trialTarget = onboarding.beginTrial(at: editor) }
+            }
+            guard trialTarget != nil else {
+                retryingRecording = nil
+                recognitionRecoveryMessage = "The trial field isn’t focused. Try again."
+                return
+            }
+        }
+        recognitionRetryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if trialTarget != nil { self.onboarding.endTrial() }
+                self.retryingRecording = nil
+                self.recognitionRetryTask = nil
+            }
+            guard self.canReadHistory, let url = self.library.recognitionRecordingURL(recording) else { return }
+            do {
+                try Task.checkCancellation()
+                let result: (text: String, duration: Double)
+                if isTrial, let delivered = self.deliveredTrialRecoveries[recording.id] {
+                    result = delivered
+                } else {
+                    let samples = try Self.readRecognitionSamples(at: url)
+                    let raw = try await recognize(samples)
+                    try Task.checkCancellation()
+                    guard self.canReadHistory, self.library.recognitionRecordingURL(recording) != nil else { return }
+                    let text = polish(raw, dictionary: self.wordDictionary)
+                    guard !text.isEmpty else {
+                        self.recognitionRecoveryMessage = "No speech detected. The recording is still saved."
+                        return
+                    }
+                    result = (text, Double(samples.count) / AudioRecorderService.targetSampleRate)
+                    if let trialTarget {
+                        let delivery = try? await self.insertionService.insert(text, dictionary: self.wordDictionary,
+                            localEditor: { self.canReadHistory && self.library.recognitionRecordingURL(recording) != nil
+                                ? trialTarget() : nil })
+                        try Task.checkCancellation()
+                        guard self.canReadHistory, self.library.recognitionRecordingURL(recording) != nil else { return }
+                        guard delivery?.landing == .landed else {
+                            self.recognitionRecoveryMessage = "Couldn’t put the transcript in the trial field. Try again."
+                            return
+                        }
+                        self.deliveredTrialRecoveries[recording.id] = result
+                    }
+                }
+                guard self.library.finishRecognitionRecording(recording, text: result.text,
+                    duration: result.duration, modelName: self.modelDisplayName) else {
+                    self.recognitionRecoveryMessage = "Couldn’t save the transcript. The recording is still saved."
+                    return
+                }
+                self.deliveredTrialRecoveries.removeValue(forKey: recording.id)
+                self.updateHistoryStorageStatus()
+                if isTrial { self.onboarding.recordVerifiedDelivery(id: recording.id, retained: true) }
+            } catch {
+                guard !Task.isCancelled, !(error is CancellationError) else { return }
+                self.recognitionRecoveryMessage = "Couldn’t transcribe. The recording is still saved."
+            }
+        }
+    }
+
+    private static func readRecognitionSamples(at url: URL) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, let capacity = AVAudioFrameCount(exactly: file.length),
+              file.processingFormat.sampleRate == AudioRecorderService.targetSampleRate,
+              file.processingFormat.channelCount == 1,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try file.read(into: buffer)
+        guard let channel = buffer.floatChannelData?.pointee, buffer.frameLength > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
 
     func deleteWordDictionaryEntry(_ entry: WordDictionaryEntry) {
@@ -1341,6 +1557,8 @@ final class AppController {
 
 #if DEBUG
     var trialSpeechFixture: (() async throws -> String)?
+    var retryRecognitionFixture: (([Float]) async throws -> String)?
+    func waitForRecognitionRetryFixture() async { await recognitionRetryTask?.value }
     var prepareModelFixture: (@MainActor ((FluidSpeechProModelPackage.Progress) -> Void) async throws -> Bool)?
     var beforeHistoryMigrationCommit: (() async -> Void)?
 #endif
@@ -1385,14 +1603,24 @@ final class AppController {
         }
     }
 
+    func beginShutdown() {
+        shuttingDown = true
+        insertionService.beginShutdown()
+        if !dictationPasteDispatched { cancelRecording() }
+    }
+
     func shutdownTranscriptionEngineAndWait() async {
+        beginShutdown()
         modelPreparationTask?.cancel()
         await modelPreparationTask?.value
-        dictationTask?.cancel()
+        if !dictationPasteDispatched { dictationTask?.cancel() }
         await dictationTask?.value
+        recognitionRetryTask?.cancel()
+        await recognitionRetryTask?.value
         let engine = transcriptionEngine
         transcriptionEngine = nil
         await engine?.shutdown()
+        await insertionService.settleClipboardForShutdown()
     }
 
     private func receiveRecorderMeter(level: CGFloat, duration: TimeInterval, for stop: StopSignal) {
