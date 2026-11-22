@@ -84,18 +84,41 @@ public enum HistoryRetention: String, CaseIterable, Sendable {
         }
     }
 
-    public func cutoff(from now: Date) -> Date? {
+    public func cutoff(from now: Date) -> Date? { cutoff(from: now, calendar: .current) }
+
+    func cutoff(from now: Date, calendar: Calendar) -> Date? {
         switch self {
-        case .forever: nil
-        case .threeMonths: Calendar.current.date(byAdding: .month, value: -3, to: now)
-        case .oneMonth: Calendar.current.date(byAdding: .month, value: -1, to: now)
-        case .never: .distantFuture
+        case .forever: return nil
+        case .never: return .distantFuture
+        case .threeMonths, .oneMonth:
+            let start = calendar.startOfDay(for: now)
+            guard let shifted = calendar.date(byAdding: .month, value: self == .oneMonth ? -1 : -3, to: start),
+                  let day = calendar.dateInterval(of: .day, for: shifted) else { return nil }
+            // When several days clamp to the same shorter month, the cutoff must not roll
+            // back to that day's morning on the second pass, including after sleep.
+            if calendar.component(.day, from: start) > calendar.component(.day, from: day.start) {
+                return day.end
+            }
+            // Elapsed time since local midnight never runs backward during a repeated hour.
+            // Clamping at the end of a short day also avoids jumping across a missing hour.
+            return min(day.start + now.timeIntervalSince(start), day.end)
         }
+    }
+
+    func expiry(of date: Date, calendar: Calendar = .current) -> Date? {
+        guard self == .oneMonth || self == .threeMonths else { return nil }
+        let start = calendar.startOfDay(for: date)
+        guard let projected = calendar.date(byAdding: .month, value: self == .oneMonth ? 1 : 3, to: start),
+              let day = calendar.dateInterval(of: .day, for: projected) else { return nil }
+        if calendar.component(.day, from: start) > calendar.component(.day, from: day.start) { return day.end }
+        return min(day.start + date.timeIntervalSince(start) + 0.001, day.end)
     }
 }
 
 public final class Library {
     private let directory: URL
+    private let clock: @Sendable () -> Date
+    private let defersPrivacyMarkerRemoval: Bool
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private let fileManager = FileManager.default
@@ -113,8 +136,10 @@ public final class Library {
 
     public var recordingsDirectory: URL { directory.appendingPathComponent("Recordings", isDirectory: true) }
 
-    public init(directory: URL) {
+    public init(directory: URL, clock: @escaping @Sendable () -> Date = { .now }, defersPrivacyMarkerRemoval: Bool = false) {
         self.directory = directory
+        self.clock = clock
+        self.defersPrivacyMarkerRemoval = defersPrivacyMarkerRemoval
         encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -122,20 +147,40 @@ public final class Library {
 
     public private(set) var cleanupFailed = false
     public private(set) var totalsFailed = false
+    public private(set) var totalsIncomplete = false
+    public private(set) var clearNeedsTotalsConfirmation = false
+    public private(set) var privacyErasurePending = false
+    private var totalsNeedRecovery = false
+    private var needsIncompleteTotalsDiagnostic = false
+    private var privateHistoryErased = false
     public var appendFailed: Bool { !pendingText.isEmpty }
     private var pendingText: [TranscriptEntry] = []
     private var bufferedTotals: [String: DailyTotal] = [:]
+    private var bufferedTotalsIncomplete = false
     private var bufferedIDs: Set<UUID> = []
     private var lastTotals: [String: DailyTotal] = [:]
     private var legacyURL: URL { directory.appendingPathComponent("history.json") }
     private var archiveURL: URL { directory.appendingPathComponent("history-migrated.json") }
     private var retryURL: URL { directory.appendingPathComponent("daily-totals-retry.json") }
+    public static let privacyErasureFileName = "history-erasure-pending"
+    public static let incompleteTotalsFileName = "daily-totals-incomplete"
+    private static let incompleteErasureMarker = Data([1])
+    private var privacyURL: URL { directory.appendingPathComponent(Self.privacyErasureFileName) }
+    private var incompleteTotalsURL: URL { directory.appendingPathComponent(Self.incompleteTotalsFileName) }
     private var sourceIDs: Set<UUID> = []
     private var unknownSourceThrough = 0
     private var reader: HistoryStorage?
     private var pages: [Int: [TranscriptEntry]] = [:]
-    private var cutoff = -Double.infinity
+    private var retention: HistoryRetention = .forever
+    private var appliedCutoff = -Double.infinity
+    private var observedCutoff = -Double.infinity
+    private var cutoff: Double {
+        guard !privacyErasurePending else { return .infinity }
+        observedCutoff = max(observedCutoff, clockCutoff(clock()))
+        return observedCutoff
+    }
     private var limit = Int.max
+    private var historyVersion = 0
     public static let pageSize = 32
 
     private struct TotalsRetry: Codable {
@@ -144,14 +189,40 @@ public final class Library {
         var pendingIDs: Set<UUID>?
     }
 
+    private struct Readable<Value: Decodable>: Decodable {
+        let value: Value?
+
+        init(from decoder: Decoder) { value = try? Value(from: decoder) }
+    }
+
+    private typealias ReadableDays = [String: Readable<DailyTotal>]
+
+    private struct RecoveryReceipt: Decodable {
+        var pending: Readable<ReadableDays>?
+        var commit: Readable<ReadableDays>?
+        var pendingIDs: Readable<[Readable<UUID>]>?
+    }
+
     private var historySources: [URL] { [linesURL, legacyURL, archiveURL] }
+    private func erasureSources() throws -> [URL] {
+        let backups = try fileManager.contentsOfDirectory(atPath: directory.path).filter { name in
+            guard name.hasPrefix("history-corrupt-"),
+                  name.range(of: #"^history-corrupt-[0-9]{8}-[0-9]{6}(?:-(?:[2-9]|[1-9][0-9]+))?\.json\z"#,
+                             options: .regularExpression) != nil else { return false }
+            return try fileManager.attributesOfItem(atPath: directory.appendingPathComponent(name).path)[.type]
+                as? FileAttributeType == .typeRegular
+        }
+        return historySources + backups.map { directory.appendingPathComponent($0) }
+    }
     private var hasLegacyHistory: Bool { historySources.contains { fileManager.fileExists(atPath: $0.path) } }
+    public var hasDurablePrivacyErasureRequest: Bool { fileManager.fileExists(atPath: privacyURL.path) }
+    public var hasPrivacyErasureRequest: Bool { privacyErasurePending || hasDurablePrivacyErasureRequest }
 
     public var needsPreparation: Bool {
         hasLegacyHistory || (fileManager.fileExists(atPath: databaseURL.path) && !fileManager.fileExists(atPath: totalsURL.path))
     }
 
-    public func load(retention: HistoryRetention = .forever, limit: Int? = nil, now: Date = Date()) -> [TranscriptEntry] {
+    public func load(retention: HistoryRetention = .forever, limit: Int? = nil, now: Date? = nil) -> [TranscriptEntry] {
         prune(retention: retention, limit: limit, now: now)
         return page(at: 0)
     }
@@ -160,7 +231,12 @@ public final class Library {
         guard offset >= 0, offset < limit else { return [] }
         let size = Self.pageSize
         let start = offset / size * size
-        if let page = pages[start] { return page }
+        let cutoff = cutoff
+        if let page = pages[start] {
+            // Age only removes a suffix of the history, so page offsets still line up.
+            if page.last?.createdAt.timeIntervalSinceReferenceDate ?? .infinity >= cutoff { return page }
+            return Array(page.prefix { $0.createdAt.timeIntervalSinceReferenceDate >= cutoff })
+        }
         let page = (try? reader?.entries("WHERE created>=? \(HistoryStorage.order) LIMIT ? OFFSET ?",
                                          [cutoff, min(size, limit - start), start])) ?? []
         if pages.count == 8 { pages.removeAll(keepingCapacity: true) }
@@ -185,17 +261,60 @@ public final class Library {
         try? reader?.entries("WHERE id=? AND created>=?", [id.uuidString, cutoff]).first
     }
 
+    public func keepsText(createdAt date: Date) -> Bool { date.timeIntervalSinceReferenceDate >= cutoff }
+
+    private func clockCutoff(_ now: Date) -> Double {
+        if retention == .never { return .infinity }
+        return retention.cutoff(from: now)?.timeIntervalSinceReferenceDate ?? -.infinity
+    }
+
+    /// The next wall-clock deadline for retained text, including anything still held for Undo.
+    public func nextExpiry(alsoKeeping deleted: [DeletedTranscript] = []) -> Date? {
+        guard retention == .oneMonth || retention == .threeMonths else { return nil }
+        let cutoff = cutoff
+        var oldest: Date?
+        try? reader?.run("SELECT created FROM history WHERE created>=? ORDER BY created ASC, seq ASC LIMIT 1", [appliedCutoff]) {
+            oldest = Date(timeIntervalSinceReferenceDate: sqlite3_column_double($0, 0))
+            return true
+        }
+        guard let date = (deleted.map(\.entry.createdAt) + pendingText.map(\.createdAt) + [oldest].compactMap { $0 }).min() else { return nil }
+        let now = clock()
+        if date.timeIntervalSinceReferenceDate < cutoff { return now }
+        return retention.expiry(of: date)
+    }
+
+    /// Event-driven upkeep. A failed trim still hides old text; explicit Retry can try again.
+    public func expireHistory(scheduledFor deadline: Date? = nil) {
+        if let deadline, deadline <= clock() { observedCutoff = max(observedCutoff, clockCutoff(deadline)) }
+        let cutoff = cutoff
+        guard cutoff.isFinite, cutoff > appliedCutoff else { return }
+        appliedCutoff = cutoff
+        pages.removeAll(keepingCapacity: true)
+        pendingText.removeAll { $0.createdAt.timeIntervalSinceReferenceDate < cutoff }
+        do {
+            guard try reader?.integer("SELECT EXISTS(SELECT 1 FROM history WHERE created < ?)", [cutoff]) == 1 else { return }
+            let (db, saved, clean) = try prepare()
+            cleanupFailed = !clean || !saved
+            if saved { try db.transaction { try db.trim(cutoff: cutoff, limit: self.limit) } }
+        } catch { cleanupFailed = true }
+    }
+
     public struct SearchHit: Equatable, Sendable {
         public let number: Int
         public let date: Date
     }
 
     public nonisolated(nonsending) func search(_ query: String) async -> [SearchHit] {
-        let url = databaseURL, cutoff = cutoff, limit = limit
+        let url = databaseURL, cutoff = cutoff, limit = limit, version = historyVersion
+        guard cutoff != .infinity else { return [] }
         let task = Task.detached(priority: .userInitiated) { @Sendable in
             Library.matches(query, database: url, cutoff: cutoff, limit: limit)
         }
-        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        let hits = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        guard !Task.isCancelled, version == historyVersion else { return [] }
+        let latest = self.cutoff
+        if hits.last?.date.timeIntervalSinceReferenceDate ?? .infinity >= latest { return hits }
+        return Array(hits.prefix { $0.date.timeIntervalSinceReferenceDate >= latest })
     }
 
     private static func matches(_ query: String, database: URL, cutoff: Double, limit: Int) -> [SearchHit] {
@@ -224,42 +343,101 @@ public final class Library {
     }
 
     public nonisolated(nonsending) func mostUsedApp(since start: Date?) async -> String? {
-        let url = databaseURL, cutoff = max(cutoff, start?.timeIntervalSinceReferenceDate ?? -.infinity), limit = limit
-        let task = Task.detached { @Sendable () -> String? in
-            guard let reader = try? HistoryStorage(url, readOnly: true) else { return nil }
-            let counts = try? reader.scan("CASE WHEN outcome='pasted' THEN app END", cutoff: cutoff, limit: limit,
-                                          into: [String: Int](), read: { HistoryStorage.text($0, 2) }) { counts, _, app in
-                if let app { counts[app, default: 0] += 1 }
+        let url = databaseURL, limit = limit, version = historyVersion
+        while !Task.isCancelled {
+            let cutoff = max(self.cutoff, start?.timeIntervalSinceReferenceDate ?? -.infinity)
+            guard cutoff != .infinity else { return nil }
+            let task = Task.detached { @Sendable () -> (app: String?, oldest: Double)? in
+                guard let reader = try? HistoryStorage(url, readOnly: true) else { return nil }
+                let result = try? reader.scan("CASE WHEN outcome='pasted' THEN app END", cutoff: cutoff, limit: limit,
+                    into: (counts: [String: Int](), oldest: Double.infinity), read: {
+                        (HistoryStorage.text($0, 2), sqlite3_column_double($0, 1))
+                    }) { result, _, row in
+                        if let app = row.0 {
+                            result.counts[app, default: 0] += 1
+                            result.oldest = row.1
+                        }
+                    }
+                guard let result else { return nil }
+                let app = result.counts.filter { $0.value > 1 }.min {
+                    $0.value == $1.value ? $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) : $0.value > $1.value
+                }?.key
+                return (app, result.oldest)
             }
-            return counts?.filter { $0.value > 1 }.min {
-                $0.value == $1.value ? $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) : $0.value > $1.value
-            }?.key
+            let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            guard !Task.isCancelled, version == historyVersion, let result else { return nil }
+            if result.oldest >= self.cutoff { return result.app }
         }
-        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        return nil
     }
 
-    private func prepare(clearing: Bool) throws -> (db: HistoryStorage, saved: Bool, clean: Bool) {
-        let db = try HistoryStorage(databaseURL)
-        let fresh = try db.integer("PRAGMA user_version") == 0
-        typealias Source = (data: Data, rows: [TranscriptEntry], complete: Bool)
+    private typealias Source = (data: Data, rows: [TranscriptEntry], complete: Bool)
+    private typealias Estimate = (totals: [String: DailyTotal], complete: Bool)
+
+    private func readSources(_ urls: [URL]) -> [URL: Result<Source, Error>] {
         var sources: [URL: Result<Source, Error>] = [:]
-        func readSources() {
-            for url in historySources where sources[url] == nil {
-                do {
-                    guard let data = try dataIfPresent(url, options: .mappedIfSafe) else { continue }
-                    if url == linesURL {
-                        let lines = data.split(separator: 0x0A)
-                        let rows = lines.compactMap { try? decoder.decode(TranscriptEntry.self, from: $0) }
-                        sources[url] = .success((data, rows, rows.count == lines.count))
-                    } else {
-                        let rows = try? decoder.decode([TranscriptEntry].self, from: data)
-                        sources[url] = .success((data, rows ?? [], rows != nil))
-                    }
-                } catch { sources[url] = .failure(error) }
+        for url in urls {
+            do {
+                guard let data = try dataIfPresent(url, options: .mappedIfSafe) else { continue }
+                if url.lastPathComponent == linesURL.lastPathComponent {
+                    let lines = data.split(separator: 0x0A)
+                    let rows = lines.compactMap { try? decoder.decode(TranscriptEntry.self, from: $0) }
+                    sources[url] = .success((data, rows, rows.count == lines.count))
+                } else {
+                    let entries = try? decoder.decode([Readable<TranscriptEntry>].self, from: data)
+                    let rows = entries?.compactMap(\.value) ?? []
+                    sources[url] = .success((data, rows, rows.count == entries?.count))
+                }
+            } catch { sources[url] = .failure(error) }
+        }
+        return sources
+    }
+
+    private func estimateTotals(db: HistoryStorage?, databaseReadable: Bool, urls: [URL],
+                                sources: [URL: Result<Source, Error>], excluding pendingIDs: Set<UUID>) -> Estimate {
+        var complete = databaseReadable
+        var seen: [UUID: TranscriptEntry] = [:], authoritative: Set<UUID> = [], ambiguous: Set<UUID> = []
+        func count(_ entry: TranscriptEntry, fromDatabase: Bool = false) {
+            guard !pendingIDs.contains(entry.id) else { return }
+            guard entry.createdAt.timeIntervalSinceReferenceDate.isFinite, entry.duration.isFinite, entry.duration >= 0 else {
+                complete = false
+                return
+            }
+            if let previous = seen[entry.id], previous != entry {
+                complete = false
+                if fromDatabase || !authoritative.contains(entry.id) { ambiguous.insert(entry.id) }
+            } else {
+                seen[entry.id] = entry
+                if fromDatabase { authoritative.insert(entry.id) }
             }
         }
+        do {
+            try db?.run("SELECT \(HistoryStorage.columns) FROM history") {
+                if let entry = try? HistoryStorage.entry($0) { count(entry, fromDatabase: true) }
+                else { complete = false }
+                return true
+            }
+        } catch { complete = false }
+        for url in urls {
+            guard let result = sources[url] else { continue }
+            guard let source = try? result.get() else { complete = false; continue }
+            complete = complete && source.complete
+            for entry in source.rows { count(entry) }
+        }
+        var totals: [String: DailyTotal] = [:]
+        for entry in seen.values where !ambiguous.contains(entry.id) {
+            if !add(entry, to: &totals) { complete = false }
+        }
+        return (totals, complete)
+    }
 
-        if !clearing && hasLegacyHistory { readSources() }
+    private func prepare(clearing sourcesToErase: [URL]? = nil, allowingIncompleteTotals: Bool = false)
+        throws -> (db: HistoryStorage, saved: Bool, clean: Bool) {
+        let clearing = sourcesToErase != nil
+        let db = try HistoryStorage(databaseURL)
+        let fresh = try db.integer("PRAGMA user_version") == 0
+        let urls = sourcesToErase ?? historySources
+        var sources = !clearing && hasLegacyHistory ? readSources(urls) : [:]
         let primary = sources[linesURL] != nil ? linesURL : legacyURL
         func create(_ rows: [TranscriptEntry]) throws {
             try db.transaction {
@@ -274,34 +452,16 @@ public final class Library {
             let rows = source?.rows ?? []
             try create(primary == legacyURL ? rows.reversed() : rows)
         }
-        let saved = saveTotals { pendingIDs in
-            readSources()
-            var seen: [UUID: TranscriptEntry] = [:], totals: [String: DailyTotal] = [:]
-            func count(_ entry: TranscriptEntry) throws {
-                if let previous = seen[entry.id] {
-                    guard previous == entry else { throw CocoaError(.fileReadCorruptFile) }
-                } else {
-                    seen[entry.id] = entry
-                    self.add(entry, to: &totals)
-                }
-            }
-            if !fresh || !clearing {
-                try db.run("SELECT \(HistoryStorage.columns) FROM history") {
-                    let entry = try HistoryStorage.entry($0)
-                    if !pendingIDs.contains(entry.id) { try count(entry) }
-                    return true
-                }
-            }
-            for source in sources.values {
-                let source = try source.get()
-                guard source.complete else { throw CocoaError(.fileReadCorruptFile) }
-                for row in source.rows { try count(row) }
-            }
-            return totals
+        let baseline: (Set<UUID>) -> Estimate = { pendingIDs in
+            if clearing { sources = self.readSources(urls) }
+            return self.estimateTotals(db: fresh && clearing ? nil : db, databaseReadable: true,
+                                       urls: urls, sources: sources, excluding: pendingIDs)
         }
+        var saved = saveTotals(seeding: baseline)
         if clearing {
-            if fresh && saved { try create([]) }
-            return (db, saved, saved && historySources.map(remove).allSatisfy { $0 })
+            if !saved && totalsNeedRecovery && allowingIncompleteTotals { saved = recoverTotals(seeding: baseline) }
+            if fresh && (saved || allowingIncompleteTotals) { try create([]) }
+            return (db, saved, true)
         }
 
         sourceIDs.removeAll(keepingCapacity: true)
@@ -310,6 +470,7 @@ public final class Library {
         if !sources.isEmpty {
             try db.run("CREATE TABLE IF NOT EXISTS history_source (name TEXT PRIMARY KEY, digest TEXT, through INTEGER)")
         }
+        let cutoff = appliedCutoff
         let oldestKept = try sources.isEmpty || limit == Int.max || limit < 1 ? nil
             : db.entries("WHERE created>=? \(HistoryStorage.order) LIMIT 1 OFFSET ?", [cutoff, limit - 1]).first
         for (url, result) in sources {
@@ -341,18 +502,31 @@ public final class Library {
         return (db, saved, clean)
     }
 
-    public func prune(retention: HistoryRetention, limit: Int? = nil, now: Date = Date()) {
-        cutoff = retention == .never ? .infinity : retention.cutoff(from: now)?.timeIntervalSinceReferenceDate ?? -.infinity
+    public func prune(retention: HistoryRetention, limit: Int? = nil, now: Date? = nil) {
+        let privacyRequested = hasPrivacyErasureRequest
+        if self.retention != retention { observedCutoff = -.infinity }
+        self.retention = retention
+        observedCutoff = max(observedCutoff, clockCutoff(now ?? clock()))
+        totalsIncomplete = fileManager.fileExists(atPath: incompleteTotalsURL.path)
         self.limit = limit ?? Int.max
-        pendingText.removeAll { $0.createdAt.timeIntervalSinceReferenceDate < cutoff }
+        historyVersion += 1
         pages.removeAll(keepingCapacity: true)
-        if retention == .never {
-            clearHistory(includingRecordings: true)
+        if privacyRequested || retention == .never {
+            if privacyRequested || !privateHistoryErased { clearHistory(includingRecordings: true) }
+            else if !bufferedTotals.isEmpty || bufferedTotalsIncomplete || totalsFailed {
+                let erased: (Set<UUID>) -> Estimate = { _ in ([:], true) }
+                if !saveTotals(seeding: erased) && totalsNeedRecovery { _ = recoverTotals(seeding: erased) }
+            }
+            // A reopen with a pending request first erases the old history, even if the preference is now looser.
             return
         }
+        privateHistoryErased = false
+        let cutoff = observedCutoff
+        appliedCutoff = cutoff
+        pendingText.removeAll { $0.createdAt.timeIntervalSinceReferenceDate < cutoff }
         defer { reader = try? HistoryStorage(databaseURL, readOnly: true) }
         do {
-            let (db, saved, clean) = try prepare(clearing: false)
+            let (db, saved, clean) = try prepare()
             let trim = try db.integer("SELECT EXISTS(SELECT 1 FROM history WHERE created < ?)", [cutoff]) != 0
                 || (limit != nil && db.integer("SELECT count(*) FROM history") + pendingText.count > self.limit)
             cleanupFailed = !clean || (trim && !saved)
@@ -369,20 +543,99 @@ public final class Library {
         }
     }
 
-    @discardableResult
-    public func clearHistory(includingRecordings: Bool = false) -> Bool {
+    /// Record the request before starting or waiting for any disk cleanup.
+    public func requestPrivacyErasure() {
+        privacyErasurePending = true
+        privateHistoryErased = false
         pendingText.removeAll()
+        pages.removeAll(keepingCapacity: true)
+        historyVersion += 1
+        guard !fileManager.fileExists(atPath: privacyURL.path) else { return }
+        do { try Data().write(to: privacyURL, options: .atomic) }
+        catch { cleanupFailed = true }
+    }
+
+    /// The app calls this only after the Never preference has been durably saved.
+    public func completePrivacyErasure() {
+        guard privateHistoryErased, privacyErasurePending else { return }
+        privacyErasurePending = !(unlink(privacyURL.path) == 0 || errno == ENOENT)
+        cleanupFailed = privacyErasurePending
+    }
+
+    @discardableResult
+    public func clearHistory(includingRecordings: Bool = false, allowingIncompleteTotals: Bool = false) -> Bool {
+        let privateErase = includingRecordings || privacyErasurePending || fileManager.fileExists(atPath: privacyURL.path)
+        clearNeedsTotalsConfirmation = false
+        if privateErase {
+            requestPrivacyErasure()
+            if needsIncompleteTotalsDiagnostic || (try? dataIfPresent(privacyURL)) == Self.incompleteErasureMarker {
+                preserveIncompleteTotalsDiagnostic()
+            }
+        }
+        reader = nil
         defer { reader = try? HistoryStorage(databaseURL, readOnly: true) }
+        let sources = try? erasureSources()
+        let urls = sources ?? historySources
+        var attemptedTotals = false
         let textRemoved = (try? { () throws -> Bool in
-            let (db, _, clean) = try prepare(clearing: true)
-            guard clean else { return false }
-            try db.transaction { try db.run("DELETE FROM history") }
+            let (db, saved, _) = try prepare(clearing: urls,
+                                            allowingIncompleteTotals: privateErase || allowingIncompleteTotals)
+            attemptedTotals = true
+            guard saved || privateErase else {
+                clearNeedsTotalsConfirmation = totalsNeedRecovery && !allowingIncompleteTotals
+                return false
+            }
+            if !saved { preserveIncompleteTotalsDiagnostic() }
+            pendingText.removeAll()
+            // Switching out of WAL checkpoints any pages that would otherwise retain old text.
+            try db.run("PRAGMA journal_mode=DELETE") {
+                guard HistoryStorage.text($0, 0) == "delete" else { throw CocoaError(.fileLocking) }
+                return true
+            }
+            try db.transaction {
+                try db.run("DELETE FROM history")
+                try db.run("CREATE TABLE IF NOT EXISTS history_erasure (through INTEGER NOT NULL)")
+                try db.run("DELETE FROM history_erasure")
+                try db.run("INSERT INTO history_erasure SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='history'),0)")
+            }
             pages.removeAll(keepingCapacity: true)
+            historyVersion += 1
             return true
         }()) ?? false
-        let audioRemoved = !includingRecordings || remove(recordingsDirectory)
-        cleanupFailed = !textRemoved || !audioRemoved
+        // A failed SQLite write must not hold up independent parts of a Never request.
+        if privateErase && !attemptedTotals {
+            let baseline: (Set<UUID>) -> Estimate = { pendingIDs in
+                let input = try? HistoryStorage(self.databaseURL, readOnly: true)
+                let version = try? input?.integer("PRAGMA user_version")
+                return self.estimateTotals(db: version == 1 ? input : nil, databaseReadable: version == 0 || version == 1,
+                                           urls: urls, sources: self.readSources(urls), excluding: pendingIDs)
+            }
+            if !saveTotals(seeding: baseline) && !(totalsNeedRecovery && recoverTotals(seeding: baseline)) {
+                preserveIncompleteTotalsDiagnostic()
+            }
+        }
+        let sourcesRemoved = (privateErase || textRemoved)
+            && urls.map { unlink($0.path) == 0 || errno == ENOENT }.allSatisfy { $0 } && sources != nil
+        let audioRemoved = !privateErase || [recordingsDirectory, directory.appendingPathComponent("DebugRecordings")].map(remove).allSatisfy { $0 }
+        let removed = textRemoved && sourcesRemoved && audioRemoved
+        cleanupFailed = !removed
+        if privateErase {
+            privateHistoryErased = removed && !needsIncompleteTotalsDiagnostic
+            cleanupFailed = !privateHistoryErased
+            if !defersPrivacyMarkerRemoval { completePrivacyErasure() }
+        }
         return !cleanupFailed
+    }
+
+    private func preserveIncompleteTotalsDiagnostic() {
+        do {
+            try markTotalsIncomplete()
+            needsIncompleteTotalsDiagnostic = false
+        } catch {
+            needsIncompleteTotalsDiagnostic = true
+            // Keep evidence of the loss in the pending request if its own file is blocked.
+            try? Self.incompleteErasureMarker.write(to: privacyURL, options: .atomic)
+        }
     }
 
     private func remove(_ url: URL) -> Bool {
@@ -391,8 +644,8 @@ public final class Library {
         catch { return false }
     }
 
-    public func append(_ entry: TranscriptEntry, retention: HistoryRetention = .forever, limit: Int? = nil, now: Date = Date()) {
-        if retention != .never {
+    public func append(_ entry: TranscriptEntry, retention: HistoryRetention = .forever, limit: Int? = nil, now: Date? = nil) {
+        if retention != .never && !privacyErasurePending && !fileManager.fileExists(atPath: privacyURL.path) {
             pendingText.append(entry)
             bufferedIDs.insert(entry.id)
         }
@@ -401,19 +654,22 @@ public final class Library {
     }
 
     public func countDictation(words: Int, seconds: Double, at date: Date, retention: HistoryRetention,
-                               limit: Int?, now: Date) {
-        bufferedTotals.merge([dayFormatter.string(from: date): DailyTotal(words: words, seconds: seconds, dictations: 1)],
-                             uniquingKeysWith: sum)
+                               limit: Int?, now: Date? = nil) {
+        let day = date.timeIntervalSinceReferenceDate.isFinite ? dayFormatter.string(from: date) : ""
+        if !merge(DailyTotal(words: words, seconds: seconds, dictations: 1), day: day, into: &bufferedTotals) {
+            bufferedTotalsIncomplete = true
+        }
         prune(retention: retention, limit: limit, now: now)
     }
 
     public func contains(_ entry: TranscriptEntry) -> Bool {
-        (try? reader?.contains(entry)) ?? false
+        keepsText(createdAt: entry.createdAt) && ((try? reader?.contains(entry)) ?? false)
     }
 
     public struct DeletedTranscript: Equatable {
         let entry: TranscriptEntry
         let number: Int
+        public var createdAt: Date { entry.createdAt }
     }
 
     public func change(_ entry: TranscriptEntry, text: String? = nil) -> Bool { modify(entry, text: text) != nil }
@@ -435,12 +691,17 @@ public final class Library {
         return changed ? number : nil
     }
 
-    public func restore(_ deletions: [DeletedTranscript], retention: HistoryRetention, limit: Int?, now: Date = Date()) -> Bool {
-        let cutoff = retention.cutoff(from: now)?.timeIntervalSinceReferenceDate ?? -.infinity
+    public func restore(_ deletions: [DeletedTranscript], retention: HistoryRetention, limit: Int?, now: Date? = nil) -> Bool {
+        let requested = retention.cutoff(from: now ?? clock())?.timeIntervalSinceReferenceDate ?? -.infinity
+        let cutoff = max(self.cutoff, requested)
+        let kept = deletions.filter { retention != .never && $0.entry.createdAt.timeIntervalSinceReferenceDate >= cutoff }
+        if kept.isEmpty { return true }
         return mutate { db in
-            for deletion in deletions where retention != .never && deletion.entry.createdAt.timeIntervalSinceReferenceDate >= cutoff {
+            let hasErasure = try db.integer("SELECT count(*) FROM sqlite_master WHERE name='history_erasure'") != 0
+            let clearedThrough = try hasErasure ? db.integer("SELECT through FROM history_erasure") : 0
+            for deletion in kept {
                 let entry = deletion.entry
-                guard canEdit(entry.id, number: deletion.number),
+                guard deletion.number > clearedThrough, canEdit(entry.id, number: deletion.number),
                       try db.integer("SELECT count(*) FROM history WHERE id=?", [entry.id.uuidString]) == 0
                 else { throw CocoaError(.fileWriteUnknown) }
                 try db.insert(entry, number: deletion.number)
@@ -454,9 +715,10 @@ public final class Library {
     }
 
     private func mutate(_ work: (HistoryStorage) throws -> Void) -> Bool {
+        guard !privacyErasurePending && retention != .never else { return false }
         do {
             let db: HistoryStorage
-            if hasLegacyHistory { db = try prepare(clearing: false).db }
+            if hasLegacyHistory { db = try prepare().db }
             else {
                 sourceIDs.removeAll()
                 unknownSourceThrough = 0
@@ -464,6 +726,7 @@ public final class Library {
             }
             try db.transaction { try work(db) }
             pages.removeAll(keepingCapacity: true)
+            historyVersion += 1
             return true
         } catch { return false }
     }
@@ -473,48 +736,135 @@ public final class Library {
         return lastTotals
     }
 
-    private func add(_ entry: TranscriptEntry, to totals: inout [String: DailyTotal]) {
+    @discardableResult
+    private func add(_ entry: TranscriptEntry, to totals: inout [String: DailyTotal]) -> Bool {
         let total = DailyTotal(words: entry.text.split(whereSeparator: \.isWhitespace).count,
                                seconds: entry.duration, dictations: 1)
-        totals.merge([dayFormatter.string(from: entry.createdAt): total], uniquingKeysWith: sum)
+        return merge(total, day: dayFormatter.string(from: entry.createdAt), into: &totals)
     }
 
-    private func sum(_ a: DailyTotal, _ b: DailyTotal) -> DailyTotal {
-        DailyTotal(words: a.words + b.words, seconds: a.seconds + b.seconds, dictations: a.dictations + b.dictations)
+    private func valid(_ total: DailyTotal, day: String) -> Bool {
+        day.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#, options: .regularExpression) != nil
+            && total.words >= 0 && total.dictations >= 0 && total.seconds.isFinite && total.seconds >= 0
+    }
+
+    private func checked(_ totals: [String: DailyTotal]) throws -> [String: DailyTotal] {
+        guard totals.allSatisfy({ valid($0.value, day: $0.key) }) else { throw CocoaError(.fileReadCorruptFile) }
+        return totals
+    }
+
+    private func merge(_ total: DailyTotal, day: String, into totals: inout [String: DailyTotal]) -> Bool {
+        guard valid(total, day: day) else { return false }
+        if let previous = totals[day] {
+            let (words, wordsOverflow) = previous.words.addingReportingOverflow(total.words)
+            let (dictations, dictationsOverflow) = previous.dictations.addingReportingOverflow(total.dictations)
+            let seconds = previous.seconds + total.seconds
+            guard !wordsOverflow, !dictationsOverflow, seconds.isFinite else { return false }
+            totals[day] = DailyTotal(words: words, seconds: seconds, dictations: dictations)
+        } else { totals[day] = total }
+        return true
+    }
+
+    private func merge(_ additions: [String: DailyTotal], into totals: inout [String: DailyTotal]) -> Bool {
+        var complete = true
+        for (day, total) in additions where !merge(total, day: day, into: &totals) { complete = false }
+        return complete
     }
 
     private func saveTotals(writeOptions: Data.WritingOptions = .atomic,
-                            seeding baseline: ((Set<UUID>) throws -> [String: DailyTotal])?) -> Bool {
+                            seeding baseline: ((Set<UUID>) -> Estimate)?) -> Bool {
         totalsFailed = true
+        totalsNeedRecovery = false
         do {
             var retry = try dataIfPresent(retryURL).map { try decoder.decode(TotalsRetry.self, from: $0) } ?? TotalsRetry()
+            _ = try checked(retry.pending)
+            let commit = try retry.commit.map(checked)
+            if bufferedTotalsIncomplete {
+                try markTotalsIncomplete(writeOptions: writeOptions)
+                bufferedTotalsIncomplete = false
+            }
             if !bufferedTotals.isEmpty {
-                retry.pending.merge(bufferedTotals, uniquingKeysWith: sum)
+                guard merge(bufferedTotals, into: &retry.pending) else { throw CocoaError(.fileReadCorruptFile) }
                 retry.pendingIDs = (retry.pendingIDs ?? []).union(bufferedIDs)
                 try encoder.encode(retry).write(to: retryURL, options: writeOptions)
                 bufferedTotals.removeAll()
                 bufferedIDs.removeAll()
             }
-            let existing = try readTotals()
-            let stored = retry.commit ?? existing
-            guard let seed = try (stored == nil ? baseline?(retry.pendingIDs ?? []) : [:]) else { return false }
-            var result = stored ?? seed
+            let stored = try commit ?? readTotals()
+            var result: [String: DailyTotal]
+            if let stored { result = stored }
+            else {
+                guard let seed = baseline?(retry.pendingIDs ?? []) else { return false }
+                guard seed.complete else { throw CocoaError(.fileReadCorruptFile) }
+                result = seed.totals
+            }
             if !retry.pending.isEmpty {
-                result.merge(retry.pending, uniquingKeysWith: sum)
+                guard merge(retry.pending, into: &result) else { throw CocoaError(.fileReadCorruptFile) }
                 // Replay an absolute total after interruption.
                 try encoder.encode(TotalsRetry(commit: result)).write(to: retryURL, options: writeOptions)
             }
             if stored == nil || retry.commit != nil || !retry.pending.isEmpty {
                 try encoder.encode(result).write(to: totalsURL, options: writeOptions)
             }
-            if stored != nil || !result.isEmpty { lastTotals = result }
+            lastTotals = result
             totalsFailed = !remove(retryURL)
             return !totalsFailed
+        } catch {
+            totalsNeedRecovery = error is DecodingError || (error as? CocoaError)?.code == .fileReadCorruptFile
+            return false
+        }
+    }
+
+    private func recoverTotals(writeOptions: Data.WritingOptions = .atomic,
+                               seeding baseline: (Set<UUID>) -> Estimate) -> Bool {
+        do {
+            let receiptData = try dataIfPresent(retryURL)
+            let receipt = receiptData.flatMap { try? decoder.decode(RecoveryReceipt.self, from: $0) }
+            let data = try dataIfPresent(totalsURL)
+            let disk = data.flatMap { try? decoder.decode(ReadableDays.self, from: $0) }
+            let absolute = receipt?.commit?.value
+            let stored = readableDays(disk), commit = readableDays(absolute)
+            let pending = readableDays(receipt?.pending?.value)
+            var result: [String: DailyTotal]
+            if let absolute, commit.count == absolute.count { result = commit }
+            else if let disk, stored.count == disk.count { result = stored.merging(commit) { _, absolute in absolute } }
+            else {
+                result = stored.merging(commit) { _, absolute in absolute }
+                let ids = receipt?.pendingIDs?.value
+                let known = Set(ids?.compactMap(\.value) ?? [])
+                let unknownOverlap = receipt?.pendingIDs != nil && (ids == nil || ids?.contains { $0.value == nil } == true)
+                // A damaged identity list cannot establish that pending counts and surviving rows are disjoint.
+                let seed = baseline(known.union(bufferedIDs)).totals
+                let estimates = lastTotals.merging(seed.filter { !unknownOverlap || pending[$0.key] == nil }) { cached, rows in
+                    // Both estimates may include the same dictations. Keep the stronger lower bounds without adding them.
+                    DailyTotal(words: max(cached.words, rows.words), seconds: max(cached.seconds, rows.seconds),
+                               dictations: max(cached.dictations, rows.dictations))
+                }
+                result.merge(estimates) { known, _ in known }
+            }
+            _ = merge(pending, into: &result)
+            _ = merge(bufferedTotals, into: &result)
+            // Leave a numeric-only recovery receipt and a durable diagnostic, never a copy of damaged bytes.
+            try markTotalsIncomplete(writeOptions: writeOptions)
+            try encoder.encode(TotalsRetry(commit: result)).write(to: retryURL, options: writeOptions)
+            bufferedTotals.removeAll()
+            bufferedIDs.removeAll()
+            bufferedTotalsIncomplete = false
+            return saveTotals(writeOptions: writeOptions, seeding: nil)
         } catch { return false }
     }
 
+    private func readableDays(_ entries: ReadableDays?) -> [String: DailyTotal] {
+        (entries ?? [:]).compactMapValues(\.value).filter { valid($0.value, day: $0.key) }
+    }
+
+    private func markTotalsIncomplete(writeOptions: Data.WritingOptions = .atomic) throws {
+        totalsIncomplete = true
+        try Data().write(to: incompleteTotalsURL, options: writeOptions)
+    }
+
     private func readTotals() throws -> [String: DailyTotal]? {
-        try dataIfPresent(totalsURL).map { try decoder.decode([String: DailyTotal].self, from: $0) }
+        try dataIfPresent(totalsURL).map { try checked(decoder.decode([String: DailyTotal].self, from: $0)) }
     }
 
     private func dataIfPresent(_ url: URL, options: Data.ReadingOptions = []) throws -> Data? {
@@ -523,7 +873,8 @@ public final class Library {
     }
 
     public func keepRecording(_ samples: [Float], id: UUID, retention: HistoryRetention = .forever) {
-        guard retention != .never else { return }
+        guard retention != .never, self.retention != .never, !privacyErasurePending,
+              !fileManager.fileExists(atPath: privacyURL.path) else { return }
         let dataSize = UInt32(samples.count * 2)
         var wav = Data("RIFF".utf8)
         withUnsafeBytes(of: (36 + dataSize).littleEndian) { wav.append(contentsOf: $0) }
@@ -570,6 +921,7 @@ extension Library {
         }
 
         let rows: [TranscriptEntry]
+        var sourceComplete = true
         switch histories.first {
         case database:
             let input = try HistoryStorage(database, readOnly: true)
@@ -582,12 +934,11 @@ extension Library {
                 return true
             }
             rows = try input.entries(HistoryStorage.order)
-        case json:
-            rows = try library.decoder.decode([TranscriptEntry].self, from: Data(contentsOf: json))
-        case lines:
-            rows = try Data(contentsOf: lines).split(separator: 0x0A).reversed().map {
-                try library.decoder.decode(TranscriptEntry.self, from: $0)
-            }
+        case json, lines:
+            guard let url = histories.first, let input = try library.readSources([url])[url]?.get(),
+                  input.complete || retention == .never else { throw CocoaError(.fileReadCorruptFile) }
+            sourceComplete = input.complete
+            rows = url == lines ? input.rows.reversed() : input.rows
         default:
             rows = []
         }
@@ -602,11 +953,19 @@ extension Library {
                 try data.write(to: target)
             }
         }
-        guard library.saveTotals(writeOptions: [], seeding: { pendingIDs in
+        let baseline: (Set<UUID>) -> Estimate = { pendingIDs in
             var totals: [String: DailyTotal] = [:]
-            for row in rows where !pendingIDs.contains(row.id) { library.add(row, to: &totals) }
-            return totals
-        }) else { throw CocoaError(.fileWriteUnknown) }
+            var complete = sourceComplete
+            for row in rows where !pendingIDs.contains(row.id) && !library.add(row, to: &totals) { complete = false }
+            return (totals, complete)
+        }
+        if !library.saveTotals(writeOptions: [], seeding: baseline) {
+            guard retention == .never, library.totalsNeedRecovery, library.recoverTotals(writeOptions: [], seeding: baseline)
+            else { throw CocoaError(.fileWriteUnknown) }
+        }
+        if retention == .never, try library.dataIfPresent(source.appendingPathComponent(Self.privacyErasureFileName)) == Self.incompleteErasureMarker {
+            try library.markTotalsIncomplete(writeOptions: [])
+        }
 
         let cutoff = retention.cutoff(from: now) ?? .distantPast
         let kept = retention == .never ? [] : Array(rows.filter { $0.createdAt >= cutoff }

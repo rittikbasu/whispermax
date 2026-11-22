@@ -274,6 +274,33 @@ enum ReleaseStorageChecks {
             print("PASS Never, legacy JSON trial and preserved opt-out")
         }
 
+        for malformedLines in [false, true] {
+            let f = try Fixture(root, malformedLines ? "pending-never-partial-lines" : "pending-never")
+            if malformedLines {
+                let lines = v016History.split(separator: "\n").dropFirst().dropLast().map {
+                    $0.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ",")))
+                }.joined(separator: "\n")
+                try put(lines + "\nmalformed synthetic line", "history.jsonl", in: f.trial)
+            } else {
+                try legacy(in: f.trial)
+                try put("invalid synthetic receipt", "daily-totals-retry.json", in: f.trial)
+            }
+            try put("RIFF fixture", "Recordings/\(uid(1)).wav", in: f.trial)
+            try put("", Library.privacyErasureFileName, in: f.trial)
+            f.preferences(trial: true, ["HistoryRetention": "forever"])
+            let source = try files(in: f.trial)
+            try require(!f.prepare(), "a pending Never request is migrated")
+            let migrated = try files(in: f.release)
+            let reopened = Library(directory: f.release)
+            try require(f.releasePrefs["HistoryRetention"] as? String == "never", "pending Never superseded older defaults")
+            try require(reopened.load().isEmpty && reopened.totalsIncomplete && reopened.totals().values.reduce(0) { $0 + $1.dictations } == 3,
+                        "Never migrated recoverable numbers and the incomplete totals diagnostic")
+            try require(!migrated.keys.contains { $0.hasPrefix("Recordings/") || $0.hasPrefix("history.json") } &&
+                        !migrated.values.contains { $0.range(of: Data("legacy direct insert".utf8)) != nil }, "pending Never copied no private content")
+            try require(files(in: f.trial) == source, "the original trial stayed intact")
+            print("PASS pending Never wins over stale trial preferences and keeps recoverable numbers only (malformed JSONL: \(malformedLines))")
+        }
+
         do {
             let f = try Fixture(root, "json-lines-trial")
             let lines = v016History.split(separator: "\n").dropFirst().dropLast().reversed().map {

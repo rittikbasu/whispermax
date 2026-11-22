@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkeyMonitor: GlobalHotkeyMonitor?
     private var recorderPanelController: RecorderPanelController?
     private var terminationTask: Task<Void, Never>?
+    private var historyObservers: [(NotificationCenter, NSObjectProtocol)] = []
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -59,6 +60,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.launchStorageDidLoad = { [weak self] in self?.updates.start() }
 #endif
         controller.launch()
+        let workspace = NSWorkspace.shared.notificationCenter
+        let system = NotificationCenter.default
+        for (center, event, clockChanged) in [(workspace, NSWorkspace.didWakeNotification, false),
+            (system, .NSSystemClockDidChange, true), (system, .NSSystemTimeZoneDidChange, true)] {
+            let observer = center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.controller.refreshHistoryExpiry(clockChanged: clockChanged) }
+            }
+            historyObservers.append((center, observer))
+        }
         hotkeyMonitor?.start()
     }
 
@@ -80,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        controller.refreshHistoryExpiry()
         controller.permissions.refresh()
     }
 
@@ -103,6 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         hotkeyMonitor?.stop()
+        for (center, observer) in historyObservers { center.removeObserver(observer) }
+        historyObservers.removeAll()
     }
 }
 

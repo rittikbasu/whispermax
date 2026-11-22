@@ -69,7 +69,7 @@ public struct HistorySummary {
         let currentMonday = calendar.dateInterval(of: .weekOfYear, for: today)!.start
         let start = trailing ? calendar.date(byAdding: .weekOfYear, value: -52, to: currentMonday)!
             : calendar.dateInterval(of: .weekOfYear, for: firstDay)!.start
-        let counts = Dictionary(uniqueKeysWithValues: active.map { ($0.0, $0.1.words) })
+        let counts = Dictionary(active.map { ($0.0, $0.1.words) }, uniquingKeysWith: max)
         let distribution = active.map { $0.1.words }.sorted()
         let thresholds = distribution.isEmpty ? [] : [0.25, 0.6, 0.85].map {
             distribution[Int((Double(distribution.count - 1) * $0).rounded())]
@@ -84,11 +84,14 @@ public struct HistorySummary {
 
         historyStart = trailing ? calendar.date(byAdding: .day, value: 1, to: yearAgo) : nil
         let periodDays = trailing ? active.filter { $0.0 > yearAgo } : active
-        let wordCount = periodDays.reduce(0) { $0 + $1.1.words }
+        let wordCount = periodDays.reduce(0) { count, day in
+            count + min(Int.max - count, day.1.words)
+        }
         let seconds = periodDays.reduce(0) { $0 + $1.1.seconds }
         words = wordCount
         savedMinutes = max(0, Double(wordCount) / 45 - seconds / 60)
-        speakingPace = useDays > 7 && seconds >= 1 ? Int((Double(wordCount) * 60 / seconds).rounded()) : nil
+        speakingPace = useDays > 7 && seconds >= 1 && seconds.isFinite
+            ? Int(exactly: (Double(wordCount) * 60 / seconds).rounded()) : nil
         busiestDay = useDays > 7 ? periodDays.max { $0.1.words < $1.1.words }?.0 : nil
         var longest = 0
         var run = 0

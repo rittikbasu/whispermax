@@ -2,6 +2,7 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreAudio
+import os
 import ServiceManagement
 import SwiftUI
 
@@ -100,6 +101,16 @@ enum RenderMode {
                 try checkLoginItem(in: directory)
                 return
             }
+            if CommandLine.arguments.contains("--whispermax-retention-only") {
+                try checkColdRetention(in: directory, defaults: defaults)
+                try checkMigrationOrdering(in: directory, defaults: defaults)
+                try checkRetention(in: directory, now: now, defaults: defaults)
+                try checkLiveRetention(in: directory, now: now, defaults: defaults)
+                for name in ["clear-totals-recovery", "never-purge-retry", "never-totals-incomplete"] {
+                    try render(.init(name: name, page: .settings), now: now, in: directory, defaults: defaults)
+                }
+                return
+            }
             for scene in scenes {
                 try autoreleasepool {
                     try render(scene, now: now, in: directory, defaults: defaults)
@@ -168,6 +179,30 @@ enum RenderMode {
         let start = ContinuousClock.now
         controller.loadHistory(defaults: defaults)
         precondition(controller.historyEntry(at: 0) == fixture.first)
+        if ["clear-totals-recovery", "never-purge-retry", "never-totals-incomplete"].contains(scene.name) {
+            let files = FileManager.default
+            let backup = scratch.appendingPathComponent("history-corrupt-20261122-120000.json")
+            try Data("Synthetic old transcript".utf8).write(to: backup)
+            let original = controller.dailyTotals
+            try Data("Malformed totals receipt".utf8).write(to: scratch.appendingPathComponent("daily-totals-retry.json"))
+            switch scene.name {
+            case "clear-totals-recovery":
+                controller.clearHistory()
+                precondition(controller.historyClearNeedsConfirmation && controller.historyCount == fixture.count)
+            case "never-purge-retry":
+                try files.setAttributes([.immutable: true], ofItemAtPath: backup.path)
+                controller.setHistoryRetention(.never, defaults: defaults)
+                precondition(controller.historyCount == 0 && controller.historyRetryMessage?.contains("History is hidden") == true)
+            default:
+                controller.setHistoryRetention(.never, defaults: defaults)
+                precondition(controller.historyCount == 0 && controller.historyTotalsIncomplete && controller.historyRetryMessage == nil)
+            }
+            precondition(controller.dailyTotals == original)
+            if scene.name == "never-purge-retry" {
+                try files.setAttributes([.immutable: false], ofItemAtPath: backup.path)
+            }
+            defaults.removeObject(forKey: "HistoryRetention")
+        }
         let storageReady = ContinuousClock.now
         if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
         let deleted = scene.name == "search-deletion" ? controller.historyEntry(at: 0) : nil
@@ -254,6 +289,17 @@ enum RenderMode {
         }
         let png = bitmap.representation(using: .png, properties: [:])!
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
+        if scene.name == "clear-totals-recovery" {
+            controller.clearHistory(allowingIncompleteTotals: true)
+            precondition(controller.historyCount == 0 && controller.historyTotalsIncomplete && controller.historyRetryMessage == nil)
+        }
+        if scene.name == "never-purge-retry" {
+            controller.retryHistoryCleanup()
+            precondition(controller.historyCount == 0 && controller.historyRetryMessage == nil)
+            controller.setHistoryRetention(.forever, defaults: defaults)
+            precondition(controller.historyRetention == .forever && controller.historyCount == 0)
+            defaults.removeObject(forKey: "HistoryRetention")
+        }
         chrome.checkGeometry(window: window, settings: scene.page == .settings, searching: scene.search != nil)
         if scene.name == "history-hovered", CommandLine.arguments.contains("--whispermax-deletion-timing") {
             func captureNotice(_ name: String) throws {
@@ -1277,6 +1323,81 @@ enum RenderMode {
         let names = try files.contentsOfDirectory(atPath: scratch.path).sorted()
         precondition(afterRepair.range(of: Data(sentinel.utf8)) == nil && names == ["daily-totals.json", "history.sqlite3"])
         print("Cold retention: corrupt totals stayed intact, Forever was refused until the expired text was erased on disk")
+    }
+
+    private static func checkLiveRetention(in output: URL, now: Date, defaults: UserDefaults) throws {
+        let files = FileManager.default
+        for wake in [false, true] {
+            let scratch = output.appendingPathComponent(UUID().uuidString)
+            defer {
+                defaults.removeObject(forKey: "HistoryRetention")
+                try? files.removeItem(at: scratch)
+            }
+            let clock = OSAllocatedUnfairLock(initialState: now)
+            let cutoff = HistoryRetention.oneMonth.cutoff(from: now)!
+            let live = storageFixture("Synthetic expiry match", date: cutoff + 0.35)
+            let deleted = storageFixture("Synthetic expiry undo", date: cutoff + 0.35)
+            let initial = Library(directory: scratch)
+            initial.append(live)
+            initial.append(deleted)
+            initial.keepRecording([0.5], id: live.id)
+            let totals = initial.totals()
+            defaults.set("oneMonth", forKey: "HistoryRetention")
+            let controller = AppController(libraryDirectory: scratch, isRender: true, historyClock: { clock.withLock { $0 } })
+            controller.onboarding.setCompleteForFixture(true)
+            controller.permissions.setFixture(microphone: .authorized, accessibility: true)
+            controller.phase = .ready
+            controller.loadHistory(defaults: defaults)
+            controller.deleteEntry(deleted)
+            controller.holdDeletionNotice(true)
+            let revision = controller.historyRevision
+            precondition(controller.historyEntry(at: 0) == live && controller.canPasteLastTranscript)
+            precondition(controller.pendingTranscriptDeletion?.count == 1)
+
+            controller.isSearchingHistory = true
+            var completed: SearchResults?
+            var scene = HistoryScene()
+            scene.searchCompleted = { completed = $0 }
+            let window = OffscreenWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 680, height: 530),
+                                         styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            let root = NSHostingView(rootView: MainWindow(fixedDate: now, scene: scene, query: "expiry match")
+                .environment(controller).defaultAppStorage(defaults))
+            root.sizingOptions = []
+            window.contentView = root
+            let frame = root.superview!
+            frame.layoutSubtreeIfNeeded()
+            runLoop { completed?.hits.count == 1 }
+
+            let started = ContinuousClock.now
+            clock.withLock { $0 = now + (wake ? 86_400 : 1) }
+            precondition(controller.historyCount == 0 && controller.historyEntry(at: 0) == nil && !controller.canPasteLastTranscript)
+            if wake { controller.refreshHistoryExpiry() }
+            runLoop {
+                frame.layoutSubtreeIfNeeded()
+                return completed?.request.revision == controller.historyRevision && completed?.hits.isEmpty == true
+                    && controller.historyRevision > revision
+            }
+            precondition(controller.historyCount == 0 && controller.pendingTranscriptDeletion == nil)
+            precondition(controller.historyStorageMessage?.contains("expired") == true)
+            controller.undoPendingDeletion()
+            controller.pasteLastTranscript()
+            let reopened = Library(directory: scratch)
+            precondition(reopened.load().isEmpty && reopened.totals() == totals)
+            let database = try Data(contentsOf: scratch.appendingPathComponent("history.sqlite3"))
+            precondition(database.range(of: Data(live.text.utf8)) == nil && database.range(of: Data(deleted.text.utf8)) == nil)
+            precondition(files.fileExists(atPath: initial.recordingsDirectory.path))
+            if !wake {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+                frame.layoutSubtreeIfNeeded()
+                let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)!
+                frame.cacheDisplay(in: frame.bounds, to: bitmap)
+                try bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("search-after-expiry.png"))
+            }
+            window.close()
+            print(String(format: "Live %@: %.1f ms through search refresh, with cached list, Paste Last, held Undo and disk checked",
+                         wake ? "wake" : "deadline", (ContinuousClock.now - started) / .milliseconds(1)))
+        }
     }
 
     private static func checkMigrationOrdering(in output: URL, defaults: UserDefaults) throws {

@@ -356,6 +356,9 @@ final class TextInsertionService {
                     case .skipped: break
                     }
                 }
+            } else if let snapshot {
+                // Eligibility can change while checking the landing. Undo only our transient write.
+                clipboardRestoreFailed = !snapshot.restore(to: board, expected: changeCount, receipt: clipboardReceipt).reportRestore()
             }
         } else if let snapshot {
             pendingPasteboardRestore = PendingPasteboardRestore(snapshot: snapshot, changeCount: changeCount)
@@ -719,7 +722,8 @@ final class TextInsertionService {
         case cancelBeforePost, cancelAfterPost
     }
 
-    func withOffscreenPaste(_ scenario: OffscreenPasteCase, onPost: @escaping () -> Void,
+    func withOffscreenPaste(_ scenario: OffscreenPasteCase, mayWriteClipboard: (() -> Bool)? = nil,
+                            onPost: @escaping () -> Void,
                             run: () async throws -> Void) async rethrows {
         precondition(privatePasteboard != nil && offscreenInsert == nil)
         let board = pasteboard
@@ -738,7 +742,7 @@ final class TextInsertionService {
                         return (NSRunningApplication.current, AXUIElementCreateApplication(getpid()))
                     }
                     return nil
-                } : nil, mayWriteClipboard: nil, receipt: { _, _ in
+                } : nil, mayWriteClipboard: mayWriteClipboard, receipt: { _, _ in
                     receiptCalls += 1
                     return scenario != .restoreFails || receiptCalls < 3
                 }, onCorrection: nil, readFingerprint: { _ in

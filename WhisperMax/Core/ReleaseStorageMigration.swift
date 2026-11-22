@@ -25,7 +25,8 @@ enum ReleaseStorageMigration {
     private static let copyFiles = ["word-dictionary.json", "learning.json", "insertion-policy.json",
                                     "audio-input-preference.json", "onboarding-complete"]
     private static let historyFiles = ["history.sqlite3", "history.json", "history.jsonl", "history-migrated.json",
-                                      "daily-totals.json", "daily-totals-retry.json"]
+                                      "daily-totals.json", "daily-totals-retry.json", Library.incompleteTotalsFileName,
+                                      Library.privacyErasureFileName]
     private static let sidecars = ["history.sqlite3-wal", "history.sqlite3-shm", "history.sqlite3-journal"]
 
     enum Failure: LocalizedError {
@@ -95,13 +96,20 @@ enum ReleaseStorageMigration {
 
         var pending = preferences
         if !fresh {
-            if preferences["HistoryRetention"] == nil, preferences["HistoryRetentionLimit"] == nil,
+            if before[Library.privacyErasureFileName] != nil {
+                pending["HistoryRetention"] = HistoryRetention.never.rawValue
+                pending.removeValue(forKey: "HistoryRetentionLimit")
+            }
+            if pending["HistoryRetention"] == nil, pending["HistoryRetentionLimit"] == nil,
                before["history-migrated.json"] != nil {
                 pending["HistoryRetentionLimit"] = 1000
             }
-            let retention = (preferences["HistoryRetention"] as? String).flatMap(HistoryRetention.init(rawValue:)) ?? .forever
+            let retention = (pending["HistoryRetention"] as? String).flatMap(HistoryRetention.init(rawValue:)) ?? .forever
             let ids = try Library.importTrialHistory(from: trial, into: staging, retention: retention,
                                                      limit: pending["HistoryRetentionLimit"] as? Int, now: now)
+            if before[Library.incompleteTotalsFileName] != nil {
+                try Data().write(to: staging.appendingPathComponent(Library.incompleteTotalsFileName))
+            }
             for name in copyFiles where before[name] != nil {
                 try manager.copyItem(at: trial.appendingPathComponent(name), to: staging.appendingPathComponent(name))
             }

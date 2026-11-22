@@ -44,7 +44,9 @@ struct SettingsPage: View {
                 row("Restore my clipboard after pasting") {
                     settingsToggle("Restore my clipboard after pasting", $restoreClipboard)
                 }
-                row("Keep what I said", "Your daily totals are kept either way. They hold numbers, not words.") {
+                row("Keep what I said", controller.historyTotalsIncomplete
+                    ? "Some earlier daily totals may be incomplete."
+                    : "Your daily totals are kept either way. They hold numbers, not words.") {
                     Picker("Keep what I said", selection: Binding(
                         get: { controller.legacyHistoryLimit == nil ? controller.historyRetention : nil },
                         set: { if let retention = $0 { controller.setHistoryRetention(retention) } }
@@ -106,7 +108,7 @@ struct SettingsPage: View {
         .windowScrollFade()
         .alert("Clear history?", isPresented: $confirmClear) {
             Button("Cancel", role: .cancel) {}
-            Button("Clear history", role: .destructive, action: controller.clearHistory)
+            Button("Clear history", role: .destructive) { controller.clearHistory() }
         } message: {
             Text("This deletes the text of everything you have dictated. Your totals stay.")
         }

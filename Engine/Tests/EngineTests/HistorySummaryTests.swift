@@ -16,6 +16,14 @@ private func total(_ words: Int, _ seconds: Double = 0) -> DailyTotal {
     DailyTotal(words: words, seconds: seconds, dictations: 1)
 }
 
+@Test func showsRepresentableStatisticsWhenRecoveredCountsAreVeryLarge() {
+    let summary = HistorySummary(
+        totals: ["2026-03-01": total(.max, 1), "2026-03-10": total(1, 1)],
+        now: date(2026, 3, 10), calendar: calendar
+    )
+    #expect(summary.words == .max && summary.speakingPace == nil)
+}
+
 @Test
 func firstUseStartsWithMondayAndOutlinesFutureDays() {
     let now = date(2026, 3, 10)

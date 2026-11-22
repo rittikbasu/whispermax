@@ -16,6 +16,7 @@ struct MainWindow: View {
     @State private var dictionaryDraft: DictionaryPage.Draft?
     @State private var historyCorrection: HistoryCorrection?
     @State private var completedSearch: SearchResults?
+    @State private var confirmIncompleteClear = false
     @State private var titlebarHeight: CGFloat = 0
 
     var body: some View {
@@ -47,12 +48,20 @@ struct MainWindow: View {
         }
         .overlay(alignment: .bottomTrailing) {
             VStack(alignment: .trailing, spacing: 6) {
+                if controller.historyClearNeedsConfirmation {
+                    HStack {
+                        Text("Daily totals couldn’t be fully recovered. History hasn’t been cleared.")
+                            .frame(maxWidth: 300, alignment: .leading)
+                        Button("Review…") { confirmIncompleteClear = true }
+                    }
+                    .padding(10).background(WindowStyle.raised, in: WindowStyle.row)
+                }
                 if let message = controller.historyStorageMessage {
                     Text(message).padding(10).background(WindowStyle.raised, in: WindowStyle.row)
                 }
                 if let message = controller.historyRetryMessage, !controller.onboarding.trialNeedsSave {
                     HStack {
-                        Text(message)
+                        Text(message).frame(maxWidth: 300, alignment: .leading)
                         Button("Retry", action: controller.retryHistoryCleanup)
                     }
                     .padding(10).background(WindowStyle.raised, in: WindowStyle.row)
@@ -69,6 +78,12 @@ struct MainWindow: View {
             .font(WindowStyle.small)
             .padding(16)
         }
+        .alert("Clear text anyway?", isPresented: $confirmIncompleteClear) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear text", role: .destructive) { controller.clearHistory(allowingIncompleteTotals: true) }
+        } message: {
+            Text("This deletes your saved transcript text and keeps your recordings. We’ll keep the daily totals we can recover, but some totals may be missing or incomplete.")
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 if let deletion = controller.pendingTranscriptDeletion {
@@ -77,7 +92,8 @@ struct MainWindow: View {
                         .transition(reduceMotion ? .opacity : .offset(y: 5).combined(with: .opacity))
                 }
             }
-            .animation(.easeOut(duration: reduceMotion ? 0.12 : 0.18), value: controller.pendingTranscriptDeletion != nil)
+            .animation(controller.historyStorageMessage == nil ? .easeOut(duration: reduceMotion ? 0.12 : 0.18) : nil,
+                       value: controller.pendingTranscriptDeletion != nil)
         }
         .frame(minWidth: MainWindowChrome.minimumSize.width, maxWidth: .infinity,
                minHeight: MainWindowChrome.minimumSize.height - titlebarHeight,
