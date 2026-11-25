@@ -77,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch issue {
         case .microphonePermissionRequired: controller.permissions.beginMicrophonePermissionFlow()
         case .accessibilityPermissionRequired: controller.permissions.beginAccessibilityPermissionFlow()
-        case .microphoneDisconnected:
+        case .microphoneDisconnected, .noSound where !controller.onboarding.isComplete:
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension?input")!)
         case .trialDeliveryFailed:
             openWindow?(false)

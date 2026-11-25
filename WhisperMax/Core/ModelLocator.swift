@@ -51,10 +51,10 @@ enum ModelLocator {
             }
         }
 
-        let legacy = models.appendingPathComponent(legacyName, isDirectory: true)
-        if let model = try await attempt("Legacy model", find: { isLegacy(legacy) ? legacy : nil }) { return model }
         let delivery = models.appendingPathComponent(deliveryName, isDirectory: true)
         if let model = try await attempt("Verified model", find: { try await verify(delivery) }) { return model }
+        let legacy = models.appendingPathComponent(legacyName, isDirectory: true)
+        if let model = try await attempt("Legacy model", find: { isLegacy(legacy) ? legacy : nil }) { return model }
 
         try Task.checkCancellation()
         do {

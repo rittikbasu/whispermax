@@ -101,7 +101,7 @@ struct YearStrip<Headline: View>: View {
         .onKeyPress(.upArrow) { move(-1) }
         .onKeyPress(.downArrow) { move(1) }
         .onKeyPress(.return) {
-            guard enabled, let day = day(on: keyboard) else { return .ignored }
+            guard enabled, let day = day(on: hovered ?? keyboard) else { return .ignored }
             choose(day)
             return .handled
         }
@@ -138,6 +138,7 @@ struct YearStrip<Headline: View>: View {
 
     private func spokenValue(for day: HistorySummary.Day) -> String {
         let date = day.date.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(locale))
+        if let matchingDays { return "\(matchingDays[day.date] == nil ? "No matches" : "Matches"), \(date)" }
         return "\(day.words.formatted(.number.locale(locale))) \(day.words == 1 ? "word" : "words"), \(date)"
     }
 }
