@@ -1,9 +1,7 @@
-import AppKit
 import SwiftUI
 
 enum WindowStyle {
     static let background = gray(0x0A)
-    static let backgroundNS = NSColor(srgbRed: 10 / 255.0, green: 10 / 255.0, blue: 10 / 255.0, alpha: 1)
     static let raised = gray(0x14)
     static let primary = gray(0xED)
     static let secondary = gray(0xA1)
@@ -19,7 +17,7 @@ enum WindowStyle {
     static let bodySize: CGFloat = 14
     static let body = Font.system(size: bodySize)
     static let small = Font.system(size: 12)
-    @MainActor static let tab = NSFont.systemFont(ofSize: 13, weight: .medium)
+    static let searchFill = gray(0x16)
     static let row = RoundedRectangle(cornerRadius: 10)
 
     private static func gray(_ byte: Int) -> Color {

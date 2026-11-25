@@ -26,18 +26,11 @@ struct WhisperMaxApp: App {
         Window("whispermax", id: "main") {
             MainWindow(updates: appDelegate.updates)
                 .environment(appDelegate.controller)
-                .onAppear {
-                    let controller = appDelegate.controller
-                    appDelegate.openWindow = { settings in
-                        if settings { controller.sidebarSelection = .settings }
-                        openWindow(id: "main")
-                        NSApp.activate()
-                    }
-                }
         }
-        .defaultSize(width: MainWindowChrome.initialSize.width, height: MainWindowChrome.initialSize.height)
-        .windowResizability(.contentMinSize)
+        .defaultSize(width: 580, height: 720)
+        .windowResizability(.contentSize)
         .commands {
+            let _ = configureOpenWindow()
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
                     appDelegate.controller.sidebarSelection = .settings
@@ -70,6 +63,14 @@ struct WhisperMaxApp: App {
                 .disabled(!appDelegate.controller.onboarding.isComplete)
             }
         }
+    }
 
+    private func configureOpenWindow() {
+        let openWindow = openWindow
+        appDelegate.openWindow = { [weak appDelegate] settings in
+            if settings { appDelegate?.controller.sidebarSelection = .settings }
+            openWindow(id: "main")
+            NSApp.activate()
+        }
     }
 }

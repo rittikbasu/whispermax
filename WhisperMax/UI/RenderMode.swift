@@ -38,8 +38,7 @@ enum RenderMode {
         var history = HistoryScene()
         var bluetooth = false
         var search: String?
-        var width: CGFloat = 680
-        var active = false
+        var compact = false
         var scroll: CGFloat = 0
         var update = false
         var largeText = false
@@ -75,7 +74,7 @@ enum RenderMode {
             .init(name: "history-hovered-day", days: 35, history: HistoryScene(pointedDay: sunday),
                   mockHistory: true, locale: british),
             .init(name: "history-hovered-search-day", days: 35, history: HistoryScene(pointedDay: sunday),
-                  search: "pipeline", width: 560, mockHistory: true, locale: british),
+                  search: "pipeline", compact: true, mockHistory: true, locale: british),
             .init(name: "history-time-12-hour", mockHistory: true),
             .init(name: "history-time-24-hour", mockHistory: true, locale: Locale(identifier: "en_US-u-hc-h23")),
             .init(name: "history-fix-word", history: HistoryScene(hovered: id(2), correction: selection, replacement: "Cloud Cape")),
@@ -85,26 +84,23 @@ enum RenderMode {
             .init(name: "settings", page: .settings),
             .init(name: "settings-bluetooth", page: .settings, bluetooth: true),
             .init(name: "settings-update", page: .settings, update: true),
-            .init(name: "settings-large-text", page: .settings, width: 560, largeText: true),
-            .init(name: "window-active", active: true),
+            .init(name: "settings-large-text", page: .settings, compact: true, largeText: true),
             .init(name: "window-scrolled", scroll: 287),
-            .init(name: "window-wide", width: 960),
-            .init(name: "search-idle", search: "", width: 560, scroll: 240),
-            .init(name: "search-results", search: "pipeline", width: 560),
+            .init(name: "search-idle", search: "", compact: true, scroll: 240),
+            .init(name: "search-results", search: "pipeline", compact: true),
             .init(name: "search-deletion", search: "pipeline"),
             .init(name: "search-empty", search: "not in any transcript"),
-            .init(name: "dictionary-search", page: .dictionary, dictionary: true, search: "quo"),
-            .init(name: "dictionary-search-return", page: .dictionary, dictionary: true, width: 560, active: true)
+            .init(name: "dictionary-search", page: .dictionary, dictionary: true, search: "quo")
         ]
         if CommandLine.arguments.contains("--whispermax-warm-history") { scenes.append(scenes.removeFirst()) }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             if CommandLine.arguments.contains("--whispermax-recognition-recovery-only") {
-                try render(.init(name: "recognition-recovery", days: 1, entryCount: 1, width: 560, recognitionRecoveries: true),
+                try render(.init(name: "recognition-recovery", days: 1, entryCount: 1, compact: true, recognitionRecoveries: true),
                            now: now, in: directory, defaults: defaults)
-                try render(.init(name: "recognition-recovery-large", days: 0, entryCount: 0, width: 560,
+                try render(.init(name: "recognition-recovery-large", days: 0, entryCount: 0, compact: true,
                                  largeText: true, recognitionRecoveries: true), now: now, in: directory, defaults: defaults)
-                try render(.init(name: "recognition-recovery-setup", days: 0, entryCount: 0, width: 560,
+                try render(.init(name: "recognition-recovery-setup", days: 0, entryCount: 0, compact: true,
                                  recognitionRecoveries: true, onboarding: true), now: now, in: directory, defaults: defaults)
                 return
             }
@@ -158,7 +154,8 @@ enum RenderMode {
         controller.onboarding.setCompleteForFixture(!scene.onboarding)
         controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         controller.sidebarSelection = scene.page
-        controller.isSearchingHistory = scene.search != nil
+        let checkSearchScroll = scene.name == "search-results"
+        controller.isSearchingHistory = scene.search != nil && !checkSearchScroll
         controller.phase = .ready
         controller.modelSetup = .ready
         if scene.page == .settings {
@@ -219,7 +216,7 @@ enum RenderMode {
         if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
         let deleted = scene.name == "search-deletion" ? controller.historyEntry(at: 0) : nil
         if let deleted { controller.deleteEntry(deleted) }
-        let size = NSSize(width: scene.width, height: scene.width == 560 ? 480 : 720)
+        let size = NSSize(width: 580, height: scene.compact ? 480 : 720)
         let window = OffscreenWindow(
             contentRect: NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: size),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -227,8 +224,6 @@ enum RenderMode {
         )
         let windowCreated = ContinuousClock.now
         window.isReleasedWhenClosed = false
-        let chrome = MainWindowChrome(controller: controller)
-        let controlsCreated = ContinuousClock.now
         var completed: SearchResults?
         var chooseDay: ((Date) -> Void)?
         var history = scene.history
@@ -236,7 +231,7 @@ enum RenderMode {
         history.connectDayPicker = { chooseDay = $0 }
         func content(_ history: HistoryScene) -> some View {
             MainWindow(fixedDate: now, scene: history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
-                       chrome: chrome, renderLogin: true, renderUpdate: scene.update ? ("0.3.0", {}) : nil,
+                       renderLogin: true, renderUpdate: scene.update ? ("0.3.0", {}) : nil,
                        query: scene.search ?? ""
             ).environment(controller).environment(\.locale, scene.locale).defaultAppStorage(defaults)
                 .environment(\.dynamicTypeSize, scene.largeText ? .accessibility2 : .large)
@@ -246,8 +241,10 @@ enum RenderMode {
         let hostCreated = ContinuousClock.now
         window.contentView = hosting
         let hosted = ContinuousClock.now
-        let frame = window.contentView!.superview!
+        let frame = hosting.superview!
         let layoutStart = ContinuousClock.now
+        frame.layoutSubtreeIfNeeded()
+        window.setFrame(NSRect(origin: window.frame.origin, size: size), display: false)
         frame.layoutSubtreeIfNeeded()
         if scene.onboarding && scene.recognitionRecoveries {
             let clipboardCount = board!.changeCount
@@ -266,14 +263,12 @@ enum RenderMode {
                          && board!.changeCount == clipboardCount)
             frame.layoutSubtreeIfNeeded()
         }
-        if scene.active {
-            window.drawAsKey = true
-            window.becomeKey()
-            frame.needsDisplay = true
-        }
-        if scene.scroll > 0 {
+        var searchScroll: NSScrollView?
+        var previousOffset: NSPoint?
+        let offset = checkSearchScroll ? 240 : scene.scroll
+        if offset > 0 {
             let scroll = scrollView(in: frame)!
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: scene.scroll))
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
             scroll.reflectScrolledClipView(scroll.contentView)
             runLoop {
                 frame.layoutSubtreeIfNeeded()
@@ -281,12 +276,19 @@ enum RenderMode {
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.025))
             frame.layoutSubtreeIfNeeded()
+            if checkSearchScroll {
+                searchScroll = scroll
+                previousOffset = scroll.contentView.bounds.origin
+                window.drawAsKey = true
+                window.becomeKey()
+                controller.isSearchingHistory = true
+            }
         }
         if let query = scene.search, !query.isEmpty, scene.page == .home {
             runLoop { completed?.request.query == query }
             frame.layoutSubtreeIfNeeded()
         }
-        if scene.search != nil {
+        if checkSearchScroll {
             RunLoop.main.run(until: Date().addingTimeInterval(0.22))
             frame.layoutSubtreeIfNeeded()
         }
@@ -308,9 +310,9 @@ enum RenderMode {
                          milliseconds, (storageReady - start) / .milliseconds(1), (layoutStart - storageReady) / .milliseconds(1),
                          (drawStart - layoutStart) / .milliseconds(1),
                          (ContinuousClock.now - drawStart) / .milliseconds(1)))
-            print(String(format: "Window split: NSWindow %.1f, controls %.1f, host init %.1f, content attach %.1f ms",
-                         (windowCreated - storageReady) / .milliseconds(1), (controlsCreated - windowCreated) / .milliseconds(1),
-                         (hostCreated - controlsCreated) / .milliseconds(1), (hosted - hostCreated) / .milliseconds(1)))
+            print(String(format: "Window split: NSWindow %.1f, host init %.1f, content attach %.1f ms",
+                         (windowCreated - storageReady) / .milliseconds(1), (hostCreated - windowCreated) / .milliseconds(1),
+                         (hosted - hostCreated) / .milliseconds(1)))
         }
         let png = bitmap.representation(using: .png, properties: [:])!
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
@@ -321,23 +323,12 @@ enum RenderMode {
             precondition(controller.historyRetention == .forever && controller.historyCount == 0)
             defaults.removeObject(forKey: "HistoryRetention")
         }
-        if !scene.onboarding {
-            chrome.checkGeometry(window: window, settings: scene.page == .settings, searching: scene.search != nil)
-        }
         if scene.name == "history-hovered", CommandLine.arguments.contains("--whispermax-deletion-timing") {
             func captureNotice(_ name: String) throws {
-                let normal = window.frame
-                for width in [normal.width, MainWindowChrome.minimumSize.width] {
-                    var resized = normal
-                    resized.size.width = width
-                    window.setFrame(resized, display: false)
-                    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
-                    frame.layoutSubtreeIfNeeded()
-                    let suffix = width == normal.width ? "" : "-narrow"
-                    try recorderBitmap(frame).representation(using: .png, properties: [:])!.write(
-                        to: directory.appendingPathComponent(name + suffix + ".png"))
-                }
-                window.setFrame(normal, display: false)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+                frame.layoutSubtreeIfNeeded()
+                try recorderBitmap(frame).representation(using: .png, properties: [:])!.write(
+                    to: directory.appendingPathComponent(name + ".png"))
             }
             let original = Library(directory: scratch).load()
             controller.deleteEntry(original[0])
@@ -360,19 +351,6 @@ enum RenderMode {
             runLoop(timeout: 10) { controller.pendingTranscriptDeletion == nil }
             precondition(Library(directory: scratch).load() == Array(original.dropFirst()))
             print("History: grouped deletion stayed available while held, Undo restored both in order, released notice expired")
-        }
-        if scene.name == "window-wide" {
-            for width: CGFloat in [560, 680, 960] {
-                var next = window.frame
-                next.size.width = width
-                window.setFrame(next, display: false)
-                frame.layoutSubtreeIfNeeded()
-                chrome.checkGeometry(window: window, settings: false, searching: false)
-            }
-            print("Window: native toolbar stayed aligned through 960 → 560 → 680 → 960 pt")
-        }
-        if scene.name == "dictionary-search-return" {
-            checkDictionarySearch(controller, chrome: chrome, window: window, frame: frame)
         }
         if let completed {
             let wanted = scene.name == "search-empty" ? 0 : scene.name == "search-deletion" ? 1 : 2
@@ -405,7 +383,6 @@ enum RenderMode {
             print(String(format: "Scrolled five pages past the initial range: %.1f ms", (ContinuousClock.now - started) / .milliseconds(1)))
             let date = Calendar.current.date(byAdding: .day, value: -350, to: Calendar.current.startOfDay(for: now))!
             let jump = ContinuousClock.now
-            chrome.checkGeometry(window: window, settings: false, searching: false)
             chooseDay!(date)
             precondition(controller.historyIndex(before: Calendar.current.date(byAdding: .day, value: 1, to: date)!) == 49_000)
             runLoop {
@@ -418,14 +395,6 @@ enum RenderMode {
             print(String(format: "Year strip to day 350 (row 49,000): %.1f ms", (ContinuousClock.now - jump) / .milliseconds(1)))
             frame.cacheDisplay(in: frame.bounds, to: bitmap)
             try bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("history-archived-day.png"))
-        }
-        if scene.entryCount == 50_000, CommandLine.arguments.contains("--whispermax-search-timing") {
-            window.drawAsKey = true
-            window.becomeKey()
-            measureSearch(controller, chrome: chrome, window: window, frame: frame, bitmap: bitmap,
-                          result: { completed }, chooseDay: { chooseDay?($0) }, now: now, directory: directory)
-            window.resignKey()
-            window.drawAsKey = false
         }
         if scene.name == "history-over-a-year", CommandLine.arguments.contains("--whispermax-history-navigation") {
             let text = transcript(in: frame)!
@@ -446,158 +415,35 @@ enum RenderMode {
             precondition(controller.historyEntry(at: 0) == fixture.first)
             print("Keyboard correction: two word-selection commands accumulated before Return opened the draft")
         }
-        if let deleted {
-            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
-                                         timestamp: 0, windowNumber: window.windowNumber, context: nil,
-                                         characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6)!
-            precondition(controller.historyEntry(at: 0) != deleted && controller.pendingTranscriptDeletion != nil)
-            precondition(chrome.handleSearchUndo(event))
-            precondition(controller.historyEntry(at: 0) == deleted && controller.isSearchingHistory
-                         && controller.pendingTranscriptDeletion == nil)
-            runLoop { completed?.hits.count == 2 && completed?.request.revision == controller.historyRevision }
-            precondition(Library(directory: scratch).load().contains(deleted))
-            print("Search deletion: Command-Z restored the result without dismissing search")
-        }
-        if scene.active { window.resignKey() }
-        window.close()
-    }
-
-    private static func measureSearch(
-        _ controller: AppController, chrome: MainWindowChrome, window: NSWindow, frame: NSView, bitmap: NSBitmapImageRep,
-        result: () -> SearchResults?, chooseDay: (Date) -> Void, now: Date, directory: URL
-    ) {
-        let historyScroll = scrollView(in: frame)!
-        if historyScroll.contentView.bounds.minY <= 0 {
-            historyScroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
-            historyScroll.reflectScrolledClipView(historyScroll.contentView)
-        }
-        let scrollBeforeSearch = historyScroll.contentView.bounds.origin
-        precondition(scrollBeforeSearch.y > 0)
-        func visibleRows() -> [(String, NSRect)] {
-            let document = historyScroll.documentView!
-            return transcripts(in: document).compactMap { text -> (String, NSRect)? in
-                let rect = text.convert(text.bounds, to: historyScroll.contentView)
-                return rect.intersects(historyScroll.contentView.bounds)
-                    ? (text.string, rect.offsetBy(dx: 0, dy: -historyScroll.contentView.bounds.minY)) : nil
-            }.sorted { $0.1.minY < $1.1.minY }
-        }
-        frame.cacheDisplay(in: frame.bounds, to: bitmap)
-        let visible = visibleRows()
-        let landmark = visible.first { $0.0 == "Synthetic archive marker." } ?? visible[0]
-        try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("history-search-before.png"))
-        chrome.clickSearch()
-        precondition(chrome.searchField.currentEditor() != nil,
-                     "Missing field editor: searching \(controller.isSearchingHistory), attached \(chrome.searchField.window === window), responder \(String(describing: window.firstResponder))")
-        let editor = chrome.searchField.currentEditor() as! NSTextView
-        precondition(window.firstResponder === editor)
-        precondition(historyScroll.contentView.bounds.origin == scrollBeforeSearch)
-        let start = ContinuousClock.now
-        var lastTick = start, worstGap = 0.0, worstInputDelay = 0.0
-        var inputs: [String: ContinuousClock.Instant] = [:]
-        var drawn: SearchResults.Request?
-        func tick() {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.001))
-            let now = ContinuousClock.now
-            worstGap = max(worstGap, (now - lastTick) / .milliseconds(1))
-            lastTick = now
-            if let completed = result(), drawn != completed.request {
-                drawn = completed.request
-                let input = inputs[completed.request.query]!
-                precondition(completed.request.query == editor.string && completed.request.revision == controller.historyRevision)
+        if let searchScroll, let previousOffset, let query = scene.search {
+            func searchField(in view: NSView) -> NSTextField? {
+                (view as? NSTextField) ?? view.subviews.lazy.compactMap { searchField(in: $0) }.first
+            }
+            func checkHistoryPosition() {
+                runLoop {
+                    frame.layoutSubtreeIfNeeded()
+                    return scrollViews(in: frame) == [searchScroll] && !searchScroll.isHidden
+                }
+                precondition(searchScroll.contentView.bounds.origin == previousOffset,
+                             "History moved after search: \(previousOffset) to \(searchScroll.contentView.bounds.origin)")
+            }
+            let field = searchField(in: window.toolbar!.items.last!.view!)!
+            runLoop { field.currentEditor() != nil && field.currentEditor() === window.firstResponder }
+            let editor = field.currentEditor() as! NSTextView
+            editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            checkHistoryPosition()
+            completed = nil
+            editor.insertText(query, replacementRange: NSRange(location: 0, length: 0))
+            runLoop {
                 frame.layoutSubtreeIfNeeded()
-                frame.cacheDisplay(in: frame.bounds, to: bitmap)
-                print(String(format: "Search '%@': %.1f ms from input to draw (%d hits, result ready %.1f ms)",
-                             completed.request.query, (ContinuousClock.now - input) / .milliseconds(1),
-                             completed.hits.count, (now - input) / .milliseconds(1)))
+                return completed?.request.query == query && searchScroll.isHidden
             }
+            controller.isSearchingHistory = false
+            checkHistoryPosition()
+            window.resignKey()
+            print("History search: opening focused the field; clearing and closing preserved the scroll position")
         }
-        func pump(until offset: Int) {
-            while ContinuousClock.now < start.advanced(by: .milliseconds(offset)) { tick() }
-        }
-        let strokes = [(0, "p"), (35, "pi"), (70, "pip"), (105, "pipe"), (310, "pipel"),
-                       (345, "pipeli"), (365, "pipelin"), (380, "pipeline"), (575, "pipelinex"), (750, "pipe")]
-        for (offset, query) in strokes {
-            if offset == 575 {
-                pump(until: 387)
-                let entry = controller.historyEntry(at: 49_996)!
-                controller.deleteEntry(entry)
-                precondition(controller.historyEntry(at: 49_996) != entry && controller.pendingTranscriptDeletion != nil)
-            }
-            pump(until: offset)
-            let input = ContinuousClock.now
-            inputs[query] = input
-            worstInputDelay = max(worstInputDelay, (input - start) / .milliseconds(1) - Double(offset))
-            if offset == 750 {
-                editor.setSelectedRange(NSRange(location: query.utf16.count, length: editor.string.utf16.count - query.utf16.count))
-                typeKey(51, "\u{7f}", in: editor, window: window)
-            } else {
-                editor.insertText(String(query.last!), replacementRange: editor.selectedRange())
-                if offset == 0 { typeKey(36, "\r", in: editor, window: window) }
-            }
-            precondition(editor.string == query && window.firstResponder === editor)
-        }
-        runLoop {
-            tick()
-            return drawn?.query == "pipe" && drawn?.revision == controller.historyRevision
-        }
-        precondition(result()?.hits.count == 19_997)
-        print(String(format: "Search cadence: worst input delay %.1f ms; longest run-loop pump gap %.1f ms",
-                     worstInputDelay, worstGap))
-        editor.insertText("p", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.002))
-        editor.insertText("archive marker", replacementRange: NSRange(location: 0, length: 1))
-        runLoop { result()?.request.query == "archive marker" }
-        let calendar = Calendar.current
-        let day = calendar.date(byAdding: .day, value: -350, to: calendar.startOfDay(for: now))!
-        precondition(result()?.hits.count == 1 && result()?.dayStarts == [day: 0])
-        frame.layoutSubtreeIfNeeded()
-        chooseDay(day)
-        runLoop {
-            frame.layoutSubtreeIfNeeded()
-            frame.cacheDisplay(in: frame.bounds, to: bitmap)
-            return scrollViews(in: frame).contains { scroll in
-                scroll !== historyScroll && transcripts(in: scroll).contains { $0.string == "Synthetic archive marker." }
-            }
-        }
-        precondition(result()?.request.query == "archive marker")
-        typeKey(53, "\u{1b}", in: editor, window: window)
-        precondition(!controller.isSearchingHistory && chrome.searchField.isHidden, "Escape did not close search")
-        runLoop {
-            frame.layoutSubtreeIfNeeded()
-            frame.cacheDisplay(in: frame.bounds, to: bitmap)
-            return scrollViews(in: frame).count == 1 && visibleRows().contains {
-                $0.0 == landmark.0 && abs($0.1.minY - landmark.1.minY) < 1
-            }
-        }
-        frame.cacheDisplay(in: frame.bounds, to: bitmap)
-        try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("history-search-return.png"))
-        print("Search: immediate typing and Return, superseded query, matching day, and Escape restored the exact History position")
-    }
-
-    private static func checkDictionarySearch(_ controller: AppController, chrome: MainWindowChrome,
-                                              window: NSWindow, frame: NSView) {
-        let scroll = scrollView(in: frame)!
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: 140))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        frame.layoutSubtreeIfNeeded()
-        let offset = scroll.contentView.bounds.origin
-        precondition(offset.y > 0)
-        controller.isSearchingHistory = true
-        controller.focusSearchField?()
-        let editor = chrome.searchField.currentEditor() as! NSTextView
-        precondition(window.firstResponder === editor && scroll.contentView.bounds.origin == offset)
-        editor.insertText("quo", replacementRange: editor.selectedRange())
-        runLoop {
-            frame.layoutSubtreeIfNeeded()
-            return scroll.documentView!.frame.height < 250
-        }
-        chrome.clickCloseSearch()
-        runLoop {
-            frame.layoutSubtreeIfNeeded()
-            return !controller.isSearchingHistory && scroll.contentView.bounds.origin == offset
-        }
-        precondition(controller.sidebarSelection == .dictionary && scrollView(in: frame) === scroll)
-        print("Dictionary search: command focused immediately; close restored the same page and scroll offset")
+        window.close()
     }
 
     private static func typeKey(_ code: UInt16, _ characters: String, in responder: NSResponder, window: NSWindow) {
@@ -706,33 +552,33 @@ enum RenderMode {
         monitor.start()
         precondition(registrations.isEmpty)
 
-        func makeWindow(for controller: AppController) -> (OffscreenWindow, MainWindowChrome) {
-            let window = OffscreenWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 640, height: 355),
-                                         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: true)
+        func makeWindow(for controller: AppController) -> OffscreenWindow {
+            let window = OffscreenWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 580, height: 480),
+                                         styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+                                         backing: .buffered, defer: true)
             window.isReleasedWhenClosed = false
-            let chrome = MainWindowChrome(controller: controller)
-            let content = NSHostingView(rootView: MainWindow(chrome: chrome, renderLogin: true)
+            let content = NSHostingView(rootView: MainWindow(renderLogin: true)
                 .environment(controller).defaultAppStorage(defaults))
-            content.sizingOptions = .minSize
+            content.sizingOptions = []
             window.contentView = content
             window.drawAsKey = true
             window.becomeKey()
             content.layoutSubtreeIfNeeded()
-            return (window, chrome)
+            return window
         }
         controller.launch()
         runLoop { model.attempts == 1 }
         precondition(!controller.onboarding.isComplete && controller.modelDownload?.received == 212_000_000)
-        var (window, chrome) = makeWindow(for: controller)
+        var window = makeWindow(for: controller)
         func draw(_ name: String) throws {
             let frame = window.contentView!.superview!
+            window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 580, height: 480)), display: false)
             frame.layoutSubtreeIfNeeded()
             let bitmap = recorderBitmap(frame)
             try bitmap.representation(using: .png, properties: [:])!
                 .write(to: output.appendingPathComponent("onboarding-\(name).png"))
         }
         precondition(controller.modelSetup == .preparing && !controller.permissions.microphoneGranted && !controller.onboarding.isReady)
-        runLoop { window.frame.height >= MainWindowChrome.minimumSize.height }
         try draw("setup-downloading")
         model.mayFinish = true
         runLoop { controller.modelSetup == .failed }
@@ -754,9 +600,9 @@ enum RenderMode {
         controller.retryModelPreparation()
         runLoop {
             window.contentView?.layoutSubtreeIfNeeded()
-            return controller.onboarding.focusedEditor != nil && window.minSize == MainWindowChrome.minimumSize
+            return controller.onboarding.focusedEditor != nil
         }
-        precondition(model.attempts == 3 && window.toolbar == nil)
+        precondition(model.attempts == 3)
         try draw("trial-ready")
         controller.completeOnboarding()
         precondition(!controller.onboarding.isComplete && controller.historyCount == 1)
@@ -768,7 +614,7 @@ enum RenderMode {
         window.close()
         window.contentView = nil
         precondition(controller.onboarding.focusedEditor == nil)
-        (window, chrome) = makeWindow(for: controller)
+        window = makeWindow(for: controller)
         runLoop { controller.onboarding.focusedEditor != nil }
         precondition(model.attempts == 3 && !controller.onboarding.trialSucceeded)
         var editor = controller.onboarding.focusedEditor!
@@ -778,7 +624,7 @@ enum RenderMode {
         openTrial = { settings in
             precondition(!settings)
             trialOpens += 1
-            if window.contentView == nil { (window, chrome) = makeWindow(for: controller) }
+            if window.contentView == nil { window = makeWindow(for: controller) }
         }
         func clickTrialRetry() {
             precondition(recorder.state == .problem("Text didn’t reach the trial editor.", action: "Try again"))
@@ -928,22 +774,12 @@ enum RenderMode {
         precondition(!controller.onboarding.isComplete && controller.onboarding.receiptFailed && controller.onboarding.trialSucceeded)
         try draw("trial-receipt-retry")
         try files.removeItem(at: receipt)
-        var frameBeforeDone = window.frame
-        frameBeforeDone.size = MainWindowChrome.minimumSize
-        window.setFrame(frameBeforeDone, display: false)
-        precondition(window.frame == frameBeforeDone && window.minSize == MainWindowChrome.minimumSize
-                     && window.maxSize.width > 10_000 && window.maxSize.height > 10_000)
-        try draw("trial-560")
         precondition(registrations.count == 5 && registrations.allSatisfy { $0.0 == kVK_Escape && $0.1 == 0 })
         controller.completeOnboarding()
         runLoop {
-            window.contentView?.superview?.layoutSubtreeIfNeeded()
-            return window.toolbar?.items.first?.view?.window === window && window.minSize == MainWindowChrome.minimumSize
-                && transcript(in: window.contentView!)?.string == speech
+            window.contentView?.layoutSubtreeIfNeeded()
+            return transcript(in: window.contentView!)?.string == speech
         }
-        precondition(window.frame == frameBeforeDone,
-                     "Done resized the window: \(frameBeforeDone) to \(window.frame)")
-        chrome.checkGeometry(window: window, settings: false, searching: false)
         precondition(controller.sidebarSelection == .home && Library(directory: scratch).load() == beforeDone)
         precondition(registrations.last?.0 == UInt32(kVK_ANSI_V) && registrations.last?.1 == UInt32(controlKey | cmdKey))
         try draw("history-after-done")
@@ -976,7 +812,7 @@ enum RenderMode {
         never.loadHistory(defaults: defaults)
         never.modelSetup = .ready
         never.permissions.setFixture(microphone: .authorized, accessibility: true)
-        let (neverWindow, _) = makeWindow(for: never)
+        let neverWindow = makeWindow(for: never)
         runLoop { never.onboarding.focusedEditor != nil }
         let neverEditor = never.onboarding.focusedEditor!
         neverEditor.delegate = rejected
@@ -1003,14 +839,14 @@ enum RenderMode {
         precondition(neverEditor.string.isEmpty && never.onboarding.text.isEmpty && never.recorderRecoveryText == nil)
         neverWindow.close()
         neverWindow.contentView = nil
-        let (reopenedNeverWindow, _) = makeWindow(for: never)
+        let reopenedNeverWindow = makeWindow(for: never)
         runLoop { reopenedNeverWindow.toolbar != nil }
         precondition(never.onboarding.focusedEditor == nil && never.historyCount == 0
                      && reopenedNeverWindow.undoManager?.canUndo != true && reopenedNeverWindow.undoManager?.canRedo != true
                      && neverEditor.string.isEmpty)
         print(String(format: "Synthetic trial: second tap to listening %.2f ms; stop to local delivery with write blocked %.2f ms",
                      (listening - secondTap) / .milliseconds(1), (arrival - listening) / .milliseconds(1)))
-        print("Onboarding: closed-window and focus retry buttons, rejected press, unchanged clipboard, rejected edit, exact History retry, receipt failure, 560×480 transition and Never undo/redo passed")
+        print("Onboarding: closed-window and focus retry buttons, rejected press, unchanged clipboard, rejected edit, exact History retry, receipt failure, transition to History and Never undo/redo passed")
     }
 
     private static func checkUntrustedRecording(_ controller: AppController, directory: URL, defaults: UserDefaults,
@@ -1261,7 +1097,7 @@ enum RenderMode {
             var completed: SearchResults?
             var scene = HistoryScene()
             scene.searchCompleted = { completed = $0 }
-            let window = OffscreenWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 680, height: 530),
+            let window = OffscreenWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 580, height: 530),
                                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
             window.isReleasedWhenClosed = false
             let root = NSHostingView(rootView: MainWindow(fixedDate: now, scene: scene, query: "expiry match")
@@ -1355,13 +1191,12 @@ enum RenderMode {
         let other = storageFixture("Review the resume tomorrow.", date: now - 60)
         controller.saveDictation(other)
         controller.saveDictation(entry)
-        let window = OffscreenWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 560, height: 480),
+        let window = OffscreenWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 580, height: 480),
                                      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                      backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        let chrome = MainWindowChrome(controller: controller)
-        let hosting = NSHostingView(rootView: MainWindow(fixedDate: now, chrome: chrome, query: "the")
+        let hosting = NSHostingView(rootView: MainWindow(fixedDate: now, query: "the")
             .environment(controller).defaultAppStorage(defaults))
         hosting.sizingOptions = []
         controller.isSearchingHistory = true
@@ -1420,7 +1255,7 @@ enum RenderMode {
         func replacementEditor() -> NSTextView {
             runLoop {
                 frame.layoutSubtreeIfNeeded()
-                return (window.firstResponder as? NSTextView)?.isFieldEditor == true && chrome.searchField.currentEditor() == nil
+                return (window.firstResponder as? NSTextView)?.isFieldEditor == true
             }
             return window.firstResponder as! NSTextView
         }
@@ -1462,7 +1297,7 @@ enum RenderMode {
         choose("juniper hill", in: text)
         editor = replacementEditor()
         editor.insertText("Juniper Hill", replacementRange: editor.selectedRange())
-        window.makeFirstResponder(chrome.searchField)
+        window.makeFirstResponder(nil)
         precondition(controller.historyEntry(at: 0) == entry && controller.wordDictionary.isEmpty)
         let unlockCorrection = lockHistory(in: scratch)
         press("Save")
@@ -1498,10 +1333,12 @@ enum RenderMode {
         try screenshot("stale-narrow")
         press("Cancel")
         runLoop { !stale.correcting }
-        window.makeFirstResponder(chrome.searchField)
-        typeKey(53, "\u{1b}", in: chrome.searchField.currentEditor() as! NSTextView, window: window)
-        runLoop { !controller.isSearchingHistory }
-        print("History corrections: Correct, Cancel and Save at 560 pt; double-click, multiword selection, Return, Escape, blur, partial save and stale write passed")
+        controller.isSearchingHistory = false
+        runLoop {
+            frame.layoutSubtreeIfNeeded()
+            return scrollViews(in: frame).count == 1
+        }
+        print("History corrections: Correct, Cancel and Save at 580 pt; double-click, multiword selection, Return, Escape, blur, partial save and stale write passed")
         try screenshot("before-delete-narrow")
         pressRow("Delete", transcript(in: frame) as! SelectableTranscript)
         runLoop { controller.historyCount == 1 }

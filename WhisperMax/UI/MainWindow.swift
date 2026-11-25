@@ -8,7 +8,6 @@ struct MainWindow: View {
     @State private var today = Date()
     var scene = HistoryScene()
     var openDictionaryEntry: UUID?
-    var chrome: MainWindowChrome?
     var renderLogin: Bool?
     var renderUpdate: (version: String, restart: () -> Void)?
     var updates: AppUpdateController?
@@ -16,7 +15,6 @@ struct MainWindow: View {
     @State private var dictionaryDraft: DictionaryPage.Draft?
     @State private var historyCorrection: HistoryCorrection?
     @State private var completedSearch: SearchResults?
-    @State private var titlebarHeight: CGFloat = 0
 
     var body: some View {
         Group {
@@ -36,15 +34,8 @@ struct MainWindow: View {
                 OnboardingView()
             }
         }
-        .windowFullScreenBehavior(.disabled)
-        .background(WindowStyle.background.ignoresSafeArea())
         .foregroundStyle(WindowStyle.primary)
         .tint(WindowStyle.filled)
-        .background {
-            ConnectWindow(controller: controller, chrome: chrome, onboarded: controller.onboarding.isComplete,
-                          selection: controller.sidebarSelection, searching: controller.isSearchingHistory,
-                          query: $query, titlebarHeight: $titlebarHeight)
-        }
         .overlay(alignment: .bottomTrailing) {
             VStack(alignment: .trailing, spacing: 6) {
                 if let message = controller.historyStorageMessage {
@@ -80,9 +71,41 @@ struct MainWindow: View {
             .animation(controller.historyStorageMessage == nil ? .easeOut(duration: reduceMotion ? 0.12 : 0.18) : nil,
                        value: controller.pendingTranscriptDeletion != nil)
         }
-        .frame(minWidth: MainWindowChrome.minimumSize.width, maxWidth: .infinity,
-               minHeight: MainWindowChrome.minimumSize.height - titlebarHeight,
-               maxHeight: .infinity)
+        .frame(width: 580)
+        .frame(minHeight: 480 - (controller.onboarding.isComplete ? 52 : 32), maxHeight: .infinity)
+        .background(WindowStyle.background.ignoresSafeArea())
+        .toolbar {
+            if controller.onboarding.isComplete {
+                ToolbarItem(placement: .navigation) {
+                    HStack(spacing: 18) {
+                        tab("History", page: .home, shortcut: "⌘1")
+                        tab("Dictionary", page: .dictionary, shortcut: "⌘2")
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+                ToolbarSpacer(.flexible)
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: 14) {
+                        if controller.sidebarSelection != .settings { search }
+                        ToolbarButton(label: "Settings", hint: "Settings (⌘,)",
+                                      selected: controller.sidebarSelection == .settings, hoverColor: WindowStyle.primary) {
+                            controller.sidebarSelection = controller.sidebarSelection == .settings ? controller.previousPage : .settings
+                        } content: {
+                            Image(systemName: "gearshape")
+                        }
+                    }
+                    .font(.system(size: 13))
+                    .fixedSize()
+                    .padding(.trailing, 31)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
+        .toolbar(removing: .title)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .windowFullScreenBehavior(.disabled)
         .onChange(of: controller.pendingTranscriptDeletion?.title) { _, _ in
             if let deletion = controller.pendingTranscriptDeletion, let window = NSApp.keyWindow {
                 NSAccessibility.post(element: window, notification: .announcementRequested,
@@ -93,23 +116,66 @@ struct MainWindow: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
             .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))) { _ in today = Date() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
-            if (notification.object as? NSWindow)?.toolbar?.identifier == "MainWindow" {
+            if (notification.object as? NSWindow)?.identifier?.rawValue == "main" {
                 controller.holdDeletionNotice(false)
                 controller.isSearchingHistory = false
                 historyCorrection = nil
             }
         }
-        .onExitCommand {
-            if historyCorrection != nil { historyCorrection = nil }
-            else if controller.isSearchingHistory { controller.isSearchingHistory = false }
-            else if controller.sidebarSelection == .settings { controller.sidebarSelection = controller.previousPage }
-        }
+        .onExitCommand(perform: handleExitCommand)
         .onChange(of: controller.isSearchingHistory) { _, searching in
             if !searching {
                 query = ""
                 historyCorrection = nil
             }
         }
+    }
+
+    private func handleExitCommand() {
+        if historyCorrection != nil { historyCorrection = nil }
+        else if controller.isSearchingHistory { controller.isSearchingHistory = false }
+        else if controller.sidebarSelection == .settings { controller.sidebarSelection = controller.previousPage }
+    }
+
+    private func tab(_ label: String, page: SidebarSelection, shortcut: String) -> some View {
+        ToolbarButton(label: label, hint: "\(label) (\(shortcut))",
+                      selected: controller.sidebarSelection == page, hoverColor: WindowStyle.secondary) {
+            controller.sidebarSelection = page
+        } content: {
+            Text(label)
+        }
+    }
+
+    private var search: some View {
+        let expanded = controller.isSearchingHistory
+        let label = controller.previousPage == .dictionary ? "Search Dictionary" : "Search History"
+        return HStack(spacing: 8) {
+            if expanded {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(WindowStyle.tertiary)
+                    .accessibilityHidden(true)
+                SearchInput(label: label, query: $query, controller: controller, onExit: handleExitCommand)
+                ToolbarButton(label: "Close search", hint: "Close search (Esc)", hoverColor: WindowStyle.primary) {
+                    controller.isSearchingHistory = false
+                } content: {
+                    Image(systemName: "xmark").font(.system(size: 10))
+                }
+            } else {
+                ToolbarButton(label: label, hint: "\(label) (⌘F)", hoverColor: WindowStyle.primary) {
+                    controller.isSearchingHistory = true
+                } content: {
+                    Image(systemName: "magnifyingglass")
+                }
+            }
+        }
+        .padding(.horizontal, expanded ? 9 : 0)
+        .frame(width: expanded ? 214 : 16, height: 28)
+        .background(WindowStyle.searchFill.opacity(expanded ? 1 : 0), in: RoundedRectangle(cornerRadius: 8))
+        .clipped()
+        // Keep the toolbar item's width stable while the field grows toward the tabs.
+        .frame(width: 214, alignment: .trailing)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: expanded)
     }
 
     private var pages: some View {
@@ -166,6 +232,52 @@ struct MainWindow: View {
     }
 }
 
+private struct SearchInput: View {
+    let label: String
+    @Binding var query: String
+    let controller: AppController
+    let onExit: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField(label, text: $query, prompt: Text(label).foregroundStyle(WindowStyle.tertiary))
+            .labelsHidden()
+            .textFieldStyle(.plain)
+            .foregroundStyle(WindowStyle.primary)
+            .autocorrectionDisabled()
+            .focused($focused)
+            .task {
+                let focus = $focused
+                controller.focusSearchField = { focus.wrappedValue = true }
+                focus.wrappedValue = true
+            }
+            .onDisappear { controller.focusSearchField = nil }
+            .onExitCommand(perform: onExit)
+    }
+}
+
+private struct ToolbarButton<Content: View>: View {
+    let label: String
+    let hint: String
+    var selected = false
+    let hoverColor: Color
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            content()
+                .foregroundStyle(selected ? WindowStyle.primary : hovered ? hoverColor : WindowStyle.tertiary)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(hint)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 private struct DeletionNotice: View {
     let deletion: PendingTranscriptDeletion
     let editing: Bool
@@ -219,386 +331,6 @@ private struct DeletionNotice: View {
         .background(WindowStyle.background)
         .onChange(of: hovered || focused || reading != nil) { _, active in interaction(active) }
         .onDisappear { interaction(false) }
-    }
-}
-
-@MainActor
-final class MainWindowChrome: NSObject, NSToolbarDelegate, NSTextFieldDelegate {
-    static let initialSize = NSSize(width: 680, height: 720)
-    static let minimumSize = NSSize(width: 560, height: 480)
-
-    private static let toolbarLeading: CGFloat = 92
-    private let controller: AppController
-    private let toolbar = NSToolbar(identifier: "MainWindow")
-    private let history = NSButton(title: "History", target: nil, action: nil)
-    private let dictionary = NSButton(title: "Dictionary", target: nil, action: nil)
-    private let gear = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")!,
-                                target: nil, action: nil)
-    private let magnifier = NSButton(image: NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search")!,
-                                     target: nil, action: nil)
-    private let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close search")!,
-                                 target: nil, action: nil)
-    private let searchSlot = NSView(frame: NSRect(x: 0, y: 0, width: 214, height: 28))
-    private let searchBox = NSView(frame: NSRect(x: 196, y: 0, width: 18, height: 28))
-    private(set) lazy var searchField: NSTextField = {
-        let field = NSTextField(frame: NSRect(x: 30, y: 5, width: 157, height: 18))
-        field.cell = SearchFieldCell(textCell: "")
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.delegate = self
-        field.font = .systemFont(ofSize: 13)
-        field.textColor = NSColor(WindowStyle.primary)
-        field.lineBreakMode = .byClipping
-        field.isEditable = true
-        field.allowsWritingTools = false
-        return field
-    }()
-
-    private final class SearchFieldCell: NSTextFieldCell {
-        private lazy var editor: NSTextView = {
-            let editor = NSTextView()
-            editor.isFieldEditor = true
-            editor.enabledTextCheckingTypes = 0
-            return editor
-        }()
-
-        override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
-    }
-    private var query: Binding<String>?
-    private var searching = false
-    private var searchKeyMonitor: Any?
-    private var restoreScroll: (() -> Void)?
-    private weak var window: NSWindow?
-    private var configuredOnboarding: Bool?
-    private var displayedSelection: SidebarSelection?
-    private let bar = NSView()
-    private let tabs = NSStackView()
-    private let tools = NSStackView()
-    private lazy var barWidth = bar.widthAnchor.constraint(equalToConstant: 0)
-
-    init(controller: AppController) {
-        self.controller = controller
-        super.init()
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.allowsDisplayModeCustomization = false
-        toolbar.allowsUserCustomization = false
-        for (button, action) in [(history, #selector(showHistory)), (dictionary, #selector(showDictionary)),
-                                 (magnifier, #selector(toggleSearch)), (gear, #selector(toggleSettings)), (close, #selector(toggleSearch))] {
-            button.isBordered = false
-            button.target = self
-            button.action = action
-        }
-        gear.setAccessibilityLabel("Settings")
-        gear.toolTip = "Settings (⌘,)"
-        close.setAccessibilityLabel("Close search")
-        close.toolTip = "Close search (Esc)"
-        for (button, size) in [(gear, 13.0), (magnifier, 13.0), (close, 10.0)] {
-            button.image = button.image?.withSymbolConfiguration(.init(pointSize: size, weight: .regular))
-        }
-        gear.widthAnchor.constraint(equalToConstant: 18).isActive = true
-        gear.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        searchSlot.widthAnchor.constraint(equalToConstant: 214).isActive = true
-        searchSlot.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        magnifier.frame = NSRect(x: 0, y: 0, width: 18, height: 28)
-        searchBox.addSubview(magnifier)
-        searchSlot.addSubview(searchBox)
-        tools.detachesHiddenViews = false
-        for (stack, views, gap) in [(tabs, [history, dictionary], 18.0), (tools, [searchSlot, gear], 14.0)] {
-            stack.orientation = .horizontal
-            stack.alignment = .centerY
-            stack.spacing = gap
-            for view in views { stack.addArrangedSubview(view) }
-            bar.addSubview(stack)
-        }
-        bar.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        barWidth.isActive = true
-    }
-
-    func attach(to window: NSWindow, onboarded: Bool, updateTitlebarHeight: @escaping (CGFloat) -> Void) {
-        if self.window !== window {
-            self.window = window
-            configuredOnboarding = nil
-            NotificationCenter.default.addObserver(self, selector: #selector(alignToolbar),
-                                                   name: NSWindow.didResizeNotification, object: window)
-        }
-        if configuredOnboarding == onboarded {
-            if onboarded { updateButtons() }
-            return
-        }
-        configuredOnboarding = onboarded
-        window.backgroundColor = WindowStyle.backgroundNS
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
-        window.toolbarStyle = .unified
-        window.tabbingMode = .disallowed
-        window.collectionBehavior.subtract([.fullScreenPrimary, .fullScreenAuxiliary])
-        window.collectionBehavior.insert(.fullScreenNone)
-        window.styleMask.insert(.fullSizeContentView)
-        if onboarded {
-            updateButtons()
-            alignToolbar()
-            window.toolbar = toolbar
-            controller.focusSearchField = { [weak self] in
-                guard let self else { return }
-                if self.searching { self.window?.makeFirstResponder(self.searchField) }
-                else { self.updateSearch() }
-            }
-        } else {
-            window.toolbar = nil
-        }
-
-        // The host finishes attaching its content size after viewDidMoveToWindow.
-        Task { @MainActor [weak self, weak window] in
-            guard let self, let window, self.window === window, configuredOnboarding == onboarded else { return }
-            let minimum = Self.minimumSize
-            var frame = window.frame
-            updateTitlebarHeight(frame.height - window.contentLayoutRect.height)
-            let width = max(frame.width, minimum.width)
-            let height = max(frame.height, minimum.height)
-            if width != frame.width || height != frame.height {
-                frame.origin.y -= height - frame.height
-                frame.size = NSSize(width: width, height: height)
-                window.setFrame(frame, display: false)
-            }
-        }
-    }
-
-    func connectQuery(_ query: Binding<String>) {
-        self.query = query
-        updateSearch()
-    }
-
-    private func updateSearch() {
-        let open = controller.isSearchingHistory && controller.sidebarSelection != .settings
-        guard open != searching else { return }
-        searching = open
-        if open {
-            restoreScroll = bookmarkScroll()
-            if searchField.superview == nil {
-                searchBox.wantsLayer = true
-                searchBox.layer?.cornerRadius = 8
-                searchBox.layer?.masksToBounds = true
-                searchBox.addSubview(searchField)
-                close.frame = NSRect(x: 190, y: 0, width: 24, height: 28)
-                searchBox.addSubview(close)
-            }
-            let label = controller.previousPage == .dictionary ? "Search Dictionary" : "Search History"
-            searchField.setAccessibilityLabel(label)
-            searchField.placeholderAttributedString = NSAttributedString(string: label, attributes: [
-                .foregroundColor: NSColor(WindowStyle.tertiary)
-            ])
-            searchField.stringValue = query?.wrappedValue ?? ""
-            searchField.isHidden = false
-            close.isHidden = false
-        } else {
-            window?.makeFirstResponder(nil)
-            searchField.isHidden = true
-            close.isHidden = true
-            if let searchKeyMonitor { NSEvent.removeMonitor(searchKeyMonitor) }
-            searchKeyMonitor = nil
-            restoreAfterLayout()
-            restoreScroll = nil
-        }
-        magnifier.frame.origin.x = open ? 6 : 0
-        searchBox.layer?.backgroundColor = open ? NSColor(WindowStyle.raised).cgColor : nil
-        searchBox.layer?.borderColor = NSColor(WindowStyle.future).cgColor
-        searchBox.layer?.borderWidth = open ? 0.5 : 0
-        let target = NSRect(x: open ? 0 : 196, y: 0, width: open ? 214 : 18, height: 28)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
-            searchBox.animator().frame = target
-        }
-        if open {
-            window?.makeFirstResponder(searchField)
-            searchKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, event.window === self.window else { return event }
-                return self.handleSearchUndo(event) ? nil : event
-            }
-        }
-    }
-
-    func handleSearchUndo(_ event: NSEvent) -> Bool {
-        guard controller.pendingTranscriptDeletion != nil, event.charactersIgnoringModifiers == "z",
-              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return false }
-        if let editor = window?.firstResponder as? NSTextView, editor.isEditable,
-           editor !== searchField.currentEditor() { return false }
-        controller.undoPendingDeletion()
-        return true
-    }
-
-    @objc private func alignToolbar() {
-        guard let window else { return }
-        let margin = (window.frame.width - WindowStyle.width) / 2
-        barWidth.constant = margin + WindowStyle.width - Self.toolbarLeading
-        tabs.frame = NSRect(x: max(0, margin - Self.toolbarLeading), y: 0, width: tabs.fittingSize.width, height: 28)
-        tools.frame = NSRect(x: barWidth.constant - 246, y: 0, width: 246, height: 28)
-    }
-
-    func controlTextDidChange(_ notification: Notification) { submitSearchTerm() }
-
-    func submitSearchTerm() {
-        guard query?.wrappedValue != searchField.stringValue else { return }
-        if query?.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-           searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            restoreAfterLayout()
-        }
-        query?.wrappedValue = searchField.stringValue
-    }
-
-    private func bookmarkScroll() -> (() -> Void)? {
-        func findScroll(_ view: NSView) -> NSScrollView? {
-            (view as? NSScrollView) ?? view.subviews.lazy.compactMap { findScroll($0) }.first
-        }
-        guard let root = window?.contentView, let scroll = findScroll(root), let document = scroll.documentView else { return nil }
-        let origin = scroll.contentView.bounds.origin
-        let visible = scroll.documentVisibleRect
-        func findTranscript(_ view: NSView) -> NSTextView? {
-            if let text = view as? SelectableTranscript,
-               visible.contains(text.convert(text.bounds, to: document).origin) { return text }
-            return view.subviews.lazy.compactMap { findTranscript($0) }.first
-        }
-        let anchor = findTranscript(document)
-        let y = anchor?.convert(.zero, to: document).y ?? 0
-        return { [weak scroll, weak anchor] in
-            guard let scroll, let document = scroll.documentView else { return }
-            var point = origin
-            if let anchor, anchor.isDescendant(of: document) {
-                point.y += anchor.convert(.zero, to: document).y - y
-            }
-            scroll.contentView.scroll(to: point)
-            scroll.reflectScrolledClipView(scroll.contentView)
-        }
-    }
-
-    private func restoreAfterLayout() {
-        let restore = restoreScroll
-        Task { @MainActor [weak self] in
-            guard let self, !self.searching || self.query?.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true else { return }
-            self.window?.contentView?.layoutSubtreeIfNeeded()
-            restore?()
-        }
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) { return true }
-        guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
-        toggleSearch()
-        return true
-    }
-
-    func updateButtons() {
-        let selection = controller.sidebarSelection
-        guard selection != displayedSelection else { return }
-        displayedSelection = selection
-        for (button, page) in [(history, SidebarSelection.home), (dictionary, .dictionary)] {
-            let color = selection == page ? WindowStyle.primary : WindowStyle.tertiary
-            button.attributedTitle = NSAttributedString(string: button.title, attributes: [
-                .font: WindowStyle.tab, .foregroundColor: NSColor(color)
-            ])
-            button.setAccessibilitySelected(selection == page)
-        }
-        gear.contentTintColor = NSColor(selection == .settings ? WindowStyle.primary : WindowStyle.tertiary)
-        gear.state = selection == .settings ? .on : .off
-        magnifier.contentTintColor = NSColor(WindowStyle.tertiary)
-        close.contentTintColor = NSColor(WindowStyle.tertiary)
-        searchSlot.isHidden = selection == .settings
-        let label = controller.previousPage == .dictionary ? "Search Dictionary" : "Search History"
-        magnifier.setAccessibilityLabel(label)
-        magnifier.toolTip = "\(label) (⌘F)"
-        if searching { searchField.setAccessibilityLabel(label) }
-    }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("pages")]
-    }
-
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        item.label = "Pages and search"
-        item.view = bar
-        item.isBordered = false
-        return item
-    }
-
-    @objc private func toggleSearch() {
-        controller.isSearchingHistory.toggle()
-        if !controller.isSearchingHistory { query?.wrappedValue = "" }
-        updateSearch()
-    }
-
-#if DEBUG
-    func clickSearch() { magnifier.performClick(nil) }
-    func clickCloseSearch() { close.performClick(nil) }
-
-    func checkGeometry(window: NSWindow, settings: Bool, searching: Bool) {
-        let column = (window.frame.width - WindowStyle.width) / 2
-        let gearFrame = gear.convert(gear.bounds, to: nil)
-        let tabFrame = history.convert(history.bounds, to: nil)
-        let lightFrame = window.standardWindowButton(.zoomButton)!.convert(
-            window.standardWindowButton(.zoomButton)!.bounds, to: nil
-        )
-        precondition(abs(gearFrame.maxX - (column + WindowStyle.width)) < 1.5,
-                     "Gear does not align: \(gearFrame) / \(tools.frame)")
-        precondition(abs(tabFrame.minX - max(column, Self.toolbarLeading)) < 1.5, "Tabs do not align: \(tabFrame)")
-        precondition(abs(lightFrame.midY - tabFrame.midY) < 1.5)
-        precondition(window.collectionBehavior.contains(.fullScreenNone) && window.styleMask.contains(.resizable))
-        precondition(window.maxSize.width > 10_000 && window.maxSize.height > 10_000)
-        precondition(searchSlot.isHidden == settings)
-        if !settings {
-            let searchFrame = searchBox.convert(searchBox.bounds, to: nil)
-            precondition(abs(gearFrame.minX - searchFrame.maxX - 14) < 1.5)
-            precondition(searchFrame.width == (searching ? 214 : 18))
-        }
-    }
-#endif
-
-    @objc private func showHistory() { controller.sidebarSelection = .home }
-    @objc private func showDictionary() { controller.sidebarSelection = .dictionary }
-    @objc private func toggleSettings() {
-        controller.sidebarSelection = controller.sidebarSelection == .settings ? controller.previousPage : .settings
-    }
-}
-
-private struct ConnectWindow: NSViewRepresentable {
-    let controller: AppController
-    let chrome: MainWindowChrome?
-    let onboarded: Bool
-    let selection: SidebarSelection
-    let searching: Bool
-    @Binding var query: String
-    @Binding var titlebarHeight: CGFloat
-
-    func makeCoordinator() -> MainWindowChrome { chrome ?? MainWindowChrome(controller: controller) }
-
-    func makeNSView(context: Context) -> Connection { Connection() }
-
-    func updateNSView(_ view: Connection, context: Context) {
-        let chrome = context.coordinator
-        let configure: (NSWindow) -> Void = { window in
-            chrome.attach(to: window, onboarded: onboarded) { height in
-                if titlebarHeight != height { titlebarHeight = height }
-            }
-            chrome.connectQuery($query)
-        }
-        view.connect = configure
-        if let window = view.window { configure(window) }
-    }
-
-    final class Connection: NSView {
-        var connect: ((NSWindow) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window { connect?(window) }
-        }
     }
 }
 
