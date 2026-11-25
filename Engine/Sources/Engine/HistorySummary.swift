@@ -1,33 +1,19 @@
 import Foundation
 
 public struct HistorySummary {
-    public struct Day: Identifiable {
+    public struct Day {
         public let date: Date
         public let words: Int
         public let level: Int?
         public let isToday: Bool
-
-        public var id: Date { date }
-    }
-
-    public enum Period: Equatable {
-        case empty
-        case today
-        case firstWeek(Int)
-        case since(Date)
-        case pastYear
     }
 
     public let days: [Day]
-    public let period: Period
     public let words: Int
     public let savedMinutes: Double
     public let speakingPace: Int?
-    public let busiestDay: Date?
     public let longestRun: Int?
-    public let today: Date
     private let locale: Locale
-    public let historyStart: Date?
 
     public init(
         totals: [String: DailyTotal], now: Date, calendar localCalendar: Calendar = .current,
@@ -39,7 +25,6 @@ public struct HistorySummary {
         calendar.firstWeekday = 2
         calendar.minimumDaysInFirstWeek = 4
         let today = calendar.startOfDay(for: now)
-        self.today = today
         let keyFormat = Date.VerbatimFormatStyle(
             format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits)",
             locale: Locale(identifier: "en_US_POSIX"), timeZone: calendar.timeZone, calendar: calendar
@@ -54,18 +39,6 @@ public struct HistorySummary {
         let firstDay = active.first?.0 ?? today
         let useDays = calendar.dateComponents([.day], from: firstDay, to: today).day! + 1
         let trailing = firstDay <= yearAgo
-        if active.isEmpty {
-            period = .empty
-        } else if trailing {
-            period = .pastYear
-        } else if useDays == 1 {
-            period = .today
-        } else if useDays <= 7 {
-            period = .firstWeek(useDays)
-        } else {
-            period = .since(firstDay)
-        }
-
         let currentMonday = calendar.dateInterval(of: .weekOfYear, for: today)!.start
         let start = trailing ? calendar.date(byAdding: .weekOfYear, value: -52, to: currentMonday)!
             : calendar.dateInterval(of: .weekOfYear, for: firstDay)!.start
@@ -82,7 +55,6 @@ public struct HistorySummary {
             return Day(date: date, words: words, level: date > today ? nil : level, isToday: date == today)
         }
 
-        historyStart = trailing ? calendar.date(byAdding: .day, value: 1, to: yearAgo) : nil
         let periodDays = trailing ? active.filter { $0.0 > yearAgo } : active
         let wordCount = periodDays.reduce(0) { count, day in
             count + min(Int.max - count, day.1.words)
@@ -92,7 +64,6 @@ public struct HistorySummary {
         savedMinutes = max(0, Double(wordCount) / 45 - seconds / 60)
         speakingPace = useDays > 7 && seconds >= 1 && seconds.isFinite
             ? Int(exactly: (Double(wordCount) * 60 / seconds).rounded()) : nil
-        busiestDay = useDays > 7 ? periodDays.max { $0.1.words < $1.1.words }?.0 : nil
         var longest = 0
         var run = 0
         var previous: Date?
@@ -104,53 +75,9 @@ public struct HistorySummary {
         longestRun = useDays > 7 && longest > 1 ? longest : nil
     }
 
-    public var sentence: (emphasis: String, continuation: String)? {
-        let count = words.formatted(.number.locale(locale)) + (words == 1 ? " word" : " words")
-        switch period {
-        case .empty:
-            return nil
-        case .today:
-            return (count, " so far today.")
-        case .firstWeek(let days):
-            return (count, " in your first \(Self.spelledOut(days)) days.")
-        case .since(let firstDay):
-            return (count, " since \(firstDay.formatted(.dateTime.month(.wide).locale(Locale(identifier: "en_US"))))." + savedSentence)
-        case .pastYear:
-            return (count, " in the past year." + savedSentence)
-        }
-    }
-
     public var savedTime: String? {
         guard savedMinutes >= 10 else { return nil }
         let hours = Int((savedMinutes / 60).rounded())
         return savedMinutes < 60 ? "\(Int(savedMinutes.rounded(.down))) minutes" : "\(hours.formatted(.number.locale(locale))) \(hours == 1 ? "hour" : "hours")"
-    }
-
-    private var savedSentence: String {
-        savedTime.map { " About \($0) of typing saved." } ?? ""
-    }
-
-    public var wordCaption: String {
-        switch period {
-        case .pastYear: "words in the past year"
-        case .today: "words so far today"
-        default: "words dictated"
-        }
-    }
-
-    public func facts(mostUsedApp: String?) -> [String] {
-        guard let busiestDay else { return [] }
-        let date = busiestDay.formatted(.dateTime.day().month(.wide).locale(Locale(identifier: "en_GB")))
-        var facts = ["Busiest day \(date)"]
-        if let longestRun { facts.append("Longest run \(longestRun) days") }
-        if let mostUsedApp { facts.append("Mostly in \(mostUsedApp)") }
-        return facts
-    }
-
-    private static func spelledOut(_ value: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US")
-        formatter.numberStyle = .spellOut
-        return formatter.string(from: value as NSNumber)!
     }
 }

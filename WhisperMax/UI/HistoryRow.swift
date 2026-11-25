@@ -15,7 +15,10 @@ struct HistoryCorrection {
 }
 
 struct HistoryRow: View {
+    private enum Control: Hashable { case copy, correct, delete, expand }
+
     @Environment(AppController.self) private var controller
+    @Environment(\.locale) private var locale
     let entry: TranscriptEntry
     let scene: HistoryScene
     @Binding var correction: HistoryCorrection?
@@ -24,32 +27,42 @@ struct HistoryRow: View {
     @State private var hovered = false
     @State private var hasMore = false
     @State private var expanded = false
+    @State private var transcriptFocused = false
+    @State private var hoveredControl: Control?
+    @State private var copiedAt: ContinuousClock.Instant?
+    @FocusState private var focusedControl: Control?
     @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .caption) private var timeSize: CGFloat = 11.5
     @FocusState private var editing: Bool
 
     private var draft: HistoryCorrection? { correction?.entry.id == entry.id ? correction : nil }
     private var choosingWords: Bool { draft != nil && draft?.selection == nil }
+    private var showsActions: Bool { hovered || scene.hovered != nil || focusedControl != nil || transcriptFocused }
     private var raised: Bool { hovered || scene.hovered != nil || draft != nil }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            Text(entry.createdAt.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute(.twoDigits)))
-                .font(.system(size: timeSize, design: .monospaced))
+        // TextKit puts the baseline at the fixed line height minus the descent.
+        let baseline = bodySize * 1.5 + floor(NSFont.systemFont(ofSize: bodySize).descender)
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(entry.createdAt, format: .dateTime.hour().minute().locale(locale))
+                .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(WindowStyle.tertiary)
-                .frame(width: max(46, timeSize * 4), height: bodySize * 1.5, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: 66, alignment: .leading)
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 3) {
                 TranscriptText(text: entry.text, query: query, bodySize: bodySize, expanded: expanded || draft != nil,
                                choosingWords: choosingWords, correcting: draft != nil,
                                selection: draft?.entry.text == entry.text ? draft?.selection : nil, hasMore: $hasMore,
-                               onSelection: select, onCancel: cancel, actions: menuActions)
+                               onSelection: select, onCancel: cancel, actions: menuActions,
+                               onFocus: { transcriptFocused = $0 })
+                    .alignmentGuide(.firstTextBaseline) { _ in baseline }
                 if hasMore && draft == nil {
                     Button(expanded ? "Show less" : "Show all") { expanded.toggle() }
                         .buttonStyle(.plain)
                         .foregroundStyle(WindowStyle.secondary)
                         .font(.system(size: smallSize))
+                        .focused($focusedControl, equals: .expand)
                 }
                 if let draft, let original = draft.original {
                     editor(original, draft: draft)
@@ -78,16 +91,16 @@ struct HistoryRow: View {
                     }
                     Spacer(minLength: 8)
                     if draft == nil {
-                        HStack(spacing: 5) {
-                            HistoryAction(title: "Correct", size: smallSize, action: beginChoosing)
-                            HistoryAction(title: "Copy", size: smallSize) { controller.copy(entry) }
-                            HistoryAction(title: "Delete", size: smallSize, color: WindowStyle.tertiary) { controller.deleteEntry(entry) }
+                        HStack(spacing: 2) {
+                            rowAction(.copy, symbol: copiedAt != nil || scene.copied ? "checkmark" : "doc.on.doc",
+                                      label: "Copy", action: copy)
+                            rowAction(.correct, symbol: "pencil", label: "Correct", action: beginChoosing)
+                            rowAction(.delete, symbol: "trash", label: "Delete") { controller.deleteEntry(entry) }
                         }
-                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .font(.system(size: smallSize))
-                .frame(minHeight: 14)
+                .frame(height: 24)
                 .lineLimit(1)
             }
         }
@@ -102,7 +115,7 @@ struct HistoryRow: View {
                 Button(action.title, action: action.run)
             }
         }
-        .accessibilityAction(named: Text("Copy")) { controller.copy(entry) }
+        .accessibilityAction(named: Text("Copy"), copy)
         .accessibilityAction(named: Text("Correct")) { beginChoosing() }
         .accessibilityAction(named: Text("Delete")) { controller.deleteEntry(entry) }
         .onAppear {
@@ -112,12 +125,42 @@ struct HistoryRow: View {
         }
         .onChange(of: draft != nil) { _, active in
             if !active { editing = false }
+            else { hoveredControl = nil }
+        }
+        .task(id: copiedAt) {
+            guard let copiedAt else { return }
+            try? await ContinuousClock().sleep(until: copiedAt + .seconds(1))
+            if !Task.isCancelled { self.copiedAt = nil }
         }
     }
 
+    private func rowAction(_ control: Control, symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        let highlighted = hoveredControl == control || (scene.hovered != nil && control == .copy)
+        return Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13))
+                .foregroundStyle((highlighted ? WindowStyle.primary : WindowStyle.secondary).opacity(showsActions ? 1 : 0))
+                .frame(width: 26, height: 24)
+                .background(WindowStyle.actionHover.opacity(showsActions && highlighted ? 1 : 0),
+                            in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focusedControl, equals: control)
+        .onHover { inside in
+            if inside { hoveredControl = control }
+            else if hoveredControl == control { hoveredControl = nil }
+        }
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
+    private func copy() {
+        if controller.copy(entry) { copiedAt = .now }
+    }
+
     private func menuActions() -> [TranscriptMenuAction] {
-        var actions = [TranscriptMenuAction(title: "Correct", run: beginChoosing)]
-        if !query.isEmpty { actions.insert(.init(title: "Copy", run: { controller.copy(entry) }), at: 0) }
+        var actions = [TranscriptMenuAction(title: "Copy", run: copy), .init(title: "Correct", run: beginChoosing)]
         if let url = controller.recordingURL(for: entry) {
             actions.append(.init(title: "Play Recording", run: { controller.playRecording(url) }))
         }
@@ -284,6 +327,7 @@ private struct TranscriptText: NSViewRepresentable {
     let onSelection: (NSRange) -> Void
     let onCancel: () -> Void
     let actions: () -> [TranscriptMenuAction]
+    let onFocus: (Bool) -> Void
 
     func makeNSView(context: Context) -> SelectableTranscript {
         let storage = NSTextStorage()
@@ -309,6 +353,7 @@ private struct TranscriptText: NSViewRepresentable {
     func updateNSView(_ view: SelectableTranscript, context: Context) {
         view.onSelection = onSelection
         view.onCancel = onCancel
+        view.onFocus = onFocus
         view.correcting = correcting
         view.isSelectable = enabled
         view.actions = enabled ? actions : nil
@@ -365,6 +410,7 @@ final class SelectableTranscript: NSTextView {
     var bodySize: CGFloat = 0
     fileprivate var actions: (() -> [TranscriptMenuAction])?
     var onOverflow: ((Bool) -> Void)?
+    var onFocus: ((Bool) -> Void)?
     var query = ""
     var highlight: NSRange?
     var expanded = false {
@@ -377,7 +423,7 @@ final class SelectableTranscript: NSTextView {
         if let measurement, measurement.width == width { return measurement.height }
         let container = textContainer!
         container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-        container.maximumNumberOfLines = expanded ? 0 : 8
+        container.maximumNumberOfLines = expanded ? 0 : 4
         container.lineBreakMode = expanded ? .byWordWrapping : .byTruncatingTail
         let layout = layoutManager!
         layout.ensureLayout(for: container)
@@ -394,6 +440,25 @@ final class SelectableTranscript: NSTextView {
         let height = ceil(layout.usedRect(for: container).height)
         measurement = (width, height)
         return height
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        reportFocus()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        reportFocus()
+        return true
+    }
+
+    private func reportFocus() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            onFocus?(window?.firstResponder === self)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {

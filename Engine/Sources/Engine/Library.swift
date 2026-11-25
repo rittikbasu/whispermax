@@ -365,35 +365,6 @@ public final class Library {
         }
     }
 
-    public nonisolated(nonsending) func mostUsedApp(since start: Date?) async -> String? {
-        let url = databaseURL, limit = limit, version = historyVersion
-        while !Task.isCancelled {
-            let cutoff = max(self.cutoff, start?.timeIntervalSinceReferenceDate ?? -.infinity)
-            guard cutoff != .infinity else { return nil }
-            let task = Task.detached { @Sendable () -> (app: String?, oldest: Double)? in
-                guard let reader = try? HistoryStorage(url, readOnly: true) else { return nil }
-                let result = try? reader.scan("CASE WHEN outcome='pasted' THEN app END", cutoff: cutoff, limit: limit,
-                    into: (counts: [String: Int](), oldest: Double.infinity), read: {
-                        (HistoryStorage.text($0, 2), sqlite3_column_double($0, 1))
-                    }) { result, _, row in
-                        if let app = row.0 {
-                            result.counts[app, default: 0] += 1
-                            result.oldest = row.1
-                        }
-                    }
-                guard let result else { return nil }
-                let app = result.counts.filter { $0.value > 1 }.min {
-                    $0.value == $1.value ? $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) : $0.value > $1.value
-                }?.key
-                return (app, result.oldest)
-            }
-            let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-            guard !Task.isCancelled, version == historyVersion, let result else { return nil }
-            if result.oldest >= self.cutoff { return result.app }
-        }
-        return nil
-    }
-
     private typealias Source = (data: Data, rows: [TranscriptEntry], complete: Bool)
     private typealias Estimate = (totals: [String: DailyTotal], complete: Bool)
 

@@ -248,7 +248,6 @@ final class AppController {
         refreshHistoryExpiry()
         return canReadHistory ? hits : []
     }
-    func mostUsedApp(since start: Date?) async -> String? { canReadHistory ? await library.mostUsedApp(since: start) : nil }
 
     var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
@@ -1292,10 +1291,10 @@ final class AppController {
         updateHistoryStorageStatus()
     }
 
-    func copy(_ entry: TranscriptEntry) {
-        guard canReadHistory, library.keepsText(createdAt: entry.createdAt) else { return }
+    func copy(_ entry: TranscriptEntry) -> Bool {
+        guard !isRender, canReadHistory, library.keepsText(createdAt: entry.createdAt) else { return false }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(entry.text, forType: .string)
+        return NSPasteboard.general.setString(entry.text, forType: .string)
     }
 
     /// Pastes the last transcript into the focused app again (Control + Command + V).

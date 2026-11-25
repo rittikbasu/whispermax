@@ -900,7 +900,7 @@ func undoPreservesImportedTimestampTiesAndRollsBackConflictingBatch() async thro
 }
 
 @Test @MainActor
-func repeatedOverlappingSearchAndMoreDoNotLoseAppendedRows() async throws {
+func repeatedOverlappingSearchDoesNotLoseAppendedRows() async throws {
     let files = FileManager.default
     let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let writer = Library(directory: directory)
@@ -919,7 +919,6 @@ func repeatedOverlappingSearchAndMoreDoNotLoseAppendedRows() async throws {
     var appended: [TranscriptEntry] = []
     for index in 0..<6 {
         let search = Task { await reader.search("CAFE MARKER") }
-        let more = Task { await reader.mostUsedApp(since: date) }
         try await Task.sleep(for: .milliseconds(8))
         let newest = row(50_000 + index)
         writer.append(newest)
@@ -929,7 +928,6 @@ func repeatedOverlappingSearchAndMoreDoNotLoseAppendedRows() async throws {
         let complete = Array((1...(50_001 + index)).reversed())
         let numbers = matches.map(\.number)
         #expect(numbers == complete || numbers.elementsEqual(complete.dropFirst()))
-        #expect(await more.value == "Fixture")
     }
     let cancelled = Task { await reader.search("CAFE MARKER") }
     try await Task.sleep(for: .milliseconds(8))

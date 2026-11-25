@@ -1,9 +1,11 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 struct HistoryScene {
-    var more = false
     var hovered: UUID?
+    var pointedDay: Date?
+    var copied = false
     var correction: NSRange?
     var replacement = ""
 #if DEBUG
@@ -20,19 +22,16 @@ struct HistoryPage: View {
     @Binding var correction: HistoryCorrection?
     var results: SearchResults?
     var awaitingSearch = false
-    @State private var more = false
-    @State private var mostUsedApp: String?
     @State private var missing: HistorySummary.Day?
     @State private var rows = 0..<Library.pageSize
     @State private var pagedRequest: SearchResults.Request?
     @State private var anchor: (Int, UnitPoint) = (0, .top)
     @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .title3) private var figureSize: CGFloat = 21
+    @ScaledMetric(relativeTo: .title3) private var figureSize: CGFloat = 20
 
     var body: some View {
         let summary = HistorySummary(totals: controller.dailyTotals, now: now, locale: locale)
-        let revision = controller.historyRevision
         let request = results?.request
         let count = results?.hits.count ?? controller.historyCount
         let missingIndex = missing.map { firstIndex(on: $0.date) }
@@ -68,7 +67,6 @@ struct HistoryPage: View {
                         Text("Preparing history…").font(.system(size: bodySize))
                     } else {
                         headline(summary, results: results, choose: choose)
-                            .zIndex(1)
                             .padding(.bottom, 22)
                             .id(-1)
 
@@ -150,50 +148,30 @@ struct HistoryPage: View {
                 }
             }
         }
-        .task(id: results == nil && (more || scene.more) ? revision : nil) {
-            mostUsedApp = nil
-            guard results == nil, (more || scene.more), summary.busiestDay != nil else { return }
-            let app = await controller.mostUsedApp(since: summary.historyStart)
-            if !Task.isCancelled { mostUsedApp = app }
-        }
     }
 
     private func headline(_ summary: HistorySummary, results: SearchResults?, choose: @escaping (HistorySummary.Day) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            YearStrip(summary: summary, matchingDays: results?.dayStarts, choose: choose)
+        YearStrip(summary: summary, matchingDays: results?.dayStarts, pointedDay: scene.pointedDay, choose: choose) { day in
             if let results {
+                let mentioned = day.flatMap { results.dayStarts[$0.date] == nil ? nil : $0.date }
                 searchSentence(results)
+                    .opacity(mentioned == nil ? 1 : 0)
+                    .accessibilityHidden(mentioned != nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .topLeading) {
+                        if let mentioned {
+                            Text("Mentioned on \(mentioned.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(locale))).")
+                        }
+                    }
                     .font(.system(size: bodySize))
                     .lineSpacing(4)
                     .foregroundStyle(WindowStyle.secondary)
                     .padding(.top, 13)
-            } else if more || scene.more {
-                let facts = summary.facts(mostUsedApp: mostUsedApp)
-                figures(summary)
-                    .overlay(alignment: .topTrailing) {
-                        Button("Less") { more = false }
-                            .font(.system(size: smallSize))
-                            .foregroundStyle(WindowStyle.tertiary)
-                            .buttonStyle(.plain)
-                    }
-                .padding(.top, 16)
-                HStack(alignment: .firstTextBaseline) {
-                    Text(facts.joined(separator: " · "))
-                        .foregroundStyle(WindowStyle.tertiary)
-                    Spacer(minLength: 12)
-                    Button("Copy as image") { copySummary(summary, facts: facts) }
-                        .foregroundStyle(WindowStyle.secondary)
-                        .buttonStyle(.plain)
-                        .fixedSize()
-                }
-                .font(.system(size: smallSize))
-                .padding(.top, 18)
+            } else if summary.words > 0 {
+                figures(summary, day: day).padding(.top, 14)
             } else {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    if let sentence = summary.sentence {
-                        let lead = Text(sentence.emphasis).foregroundStyle(WindowStyle.primary).fontWeight(.medium)
-                        Text("\(lead)\(sentence.continuation)")
-                    } else if controller.usesOptionTapShortcut {
+                Group {
+                    if controller.usesOptionTapShortcut {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             Text("Your year starts here. Tap").fixedSize()
                             ShortcutKeycaps(modifier: controller.shortcutModifier)
@@ -205,18 +183,6 @@ struct HistoryPage: View {
                         Text("Choose Start Dictating in the menu bar. Allow Accessibility to paste into apps.")
                     } else {
                         Text("Press \(controller.hotkeyDisplay) to dictate. Allow Accessibility to paste into apps.")
-                    }
-                    Spacer(minLength: 0)
-                    if summary.busiestDay != nil {
-                        Button("More ›") { more = true }
-                            .accessibilityLabel("More history statistics")
-                            .buttonStyle(.plain)
-                            .font(.system(size: smallSize))
-                            .foregroundStyle(WindowStyle.tertiary)
-                            .fixedSize()
-                            .opacity(awaitingSearch ? 0 : 1)
-                            .disabled(awaitingSearch)
-                            .accessibilityHidden(awaitingSearch)
                     }
                 }
                 .font(.system(size: bodySize))
@@ -240,40 +206,37 @@ struct HistoryPage: View {
         return Text("\(lead) mention “\(query)”. The first was on \(date).")
     }
 
-    private func figures(_ summary: HistorySummary) -> some View {
-        HStack(alignment: .top, spacing: 16) {
-            figure(summary.words.formatted(.number.locale(locale)), summary.wordCaption)
-            if let saved = summary.savedTime { figure(saved, "of typing saved") }
-            if let pace = summary.speakingPace { figure(pace.formatted(.number.locale(locale)), "words a minute, spoken") }
-        }
-    }
-
-    private func figure(_ value: String, _ detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(value).font(.system(size: figureSize, weight: .medium).monospacedDigit())
-            Text(detail).font(.system(size: smallSize)).foregroundStyle(WindowStyle.tertiary)
+    private func figures(_ summary: HistorySummary, day: HistorySummary.Day?) -> some View {
+        let number = IntegerFormatStyle<Int>.number.locale(locale)
+        let caption = day.map { "words, " + $0.date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).locale(locale)) }
+        return HStack(alignment: .top, spacing: 0) {
+            figure((day?.words ?? summary.words).formatted(number), caption ?? "words")
+            if let saved = summary.savedTime { figure(saved, "of typing saved", dimmed: day != nil) }
+            if let pace = summary.speakingPace { figure(pace.formatted(number), "words a minute", dimmed: day != nil) }
+            if let run = summary.longestRun { figure("\(run.formatted(number)) days", "longest run", dimmed: day != nil, share: 0.8) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func copySummary(_ summary: HistorySummary, facts: [String]) {
-        let content = VStack(alignment: .leading, spacing: 16) {
-            YearStrip(summary: summary)
-            figures(summary)
-            if !facts.isEmpty {
-                Text(facts.joined(separator: " · ")).font(.system(size: smallSize)).foregroundStyle(WindowStyle.tertiary)
-            }
+    private func figure(_ value: String, _ caption: String, dimmed: Bool = false, share: CGFloat = 1.12) -> some View {
+        // SwiftUI aligns text boxes. Correct the bearing so the visible glyphs align.
+        func inkStart(_ text: String, font: NSFont) -> CGFloat {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+            return CTLineGetBoundsWithOptions(line, .useGlyphPathBounds).minX
         }
-        .frame(width: WindowStyle.width)
-        .padding(24)
-        .background(WindowStyle.background)
-        .foregroundStyle(WindowStyle.primary)
-        let renderer = ImageRenderer(content: content)
-        renderer.scale = 2
-        if let image = renderer.nsImage {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([image])
+        let bearing = inkStart(caption, font: .systemFont(ofSize: smallSize))
+            - inkStart(value, font: .monospacedDigitSystemFont(ofSize: figureSize, weight: .medium))
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.system(size: figureSize, weight: .medium).monospacedDigit())
+                .offset(x: bearing)
+                .animation(.easeOut(duration: 0.12)) {
+                    $0.foregroundStyle(dimmed ? WindowStyle.placeholder : WindowStyle.primary)
+                }
+            Text(caption).font(.system(size: smallSize)).foregroundStyle(WindowStyle.tertiary)
         }
+        .lineLimit(1)
+        .frame(width: WindowStyle.width * share / 4.16, alignment: .leading)
     }
 
     private func dayLabel(_ date: Date) -> some View {

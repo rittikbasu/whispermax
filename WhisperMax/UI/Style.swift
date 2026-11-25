@@ -11,6 +11,9 @@ enum WindowStyle {
     static let placeholder = gray(0x5C)
     static let filled = gray(0xF2)
     static let future = gray(0x2C)
+    static let futureDay = gray(0x11)
+    static let futureDayContrast = gray(0x1C)
+    static let actionHover = gray(0x24)
     static let levels = [0x16, 0x33, 0x5C, 0x9A, 0xED].map(gray)
     static let width: CGFloat = 508
     static let bodySize: CGFloat = 14

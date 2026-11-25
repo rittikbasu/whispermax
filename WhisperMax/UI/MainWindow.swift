@@ -38,6 +38,7 @@ struct MainWindow: View {
             }
         }
         .windowFullScreenBehavior(.disabled)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background(WindowStyle.background.ignoresSafeArea())
         .foregroundStyle(WindowStyle.primary)
         .tint(WindowStyle.filled)

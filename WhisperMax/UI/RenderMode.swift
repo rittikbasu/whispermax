@@ -42,7 +42,8 @@ enum RenderMode {
         var scroll: CGFloat = 0
         var update = false
         var largeText = false
-        var copied = false
+        var mockHistory = false
+        var locale = Locale(identifier: "en_US")
         var recognitionRecoveries = false
         var onboarding = false
     }
@@ -52,11 +53,13 @@ enum RenderMode {
         app.setActivationPolicy(.accessory)
         app.appearance = NSAppearance(named: .darkAqua)
         let calendar = Calendar.current
-        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 12))!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 25, hour: 12))!
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let first = id(1)
+        let sunday = calendar.startOfDay(for: calendar.date(byAdding: .day, value: -3, to: now)!)
+        let british = Locale(identifier: "en_GB")
         let selection = (fixText as NSString).range(of: "cloud cape")
         var scenes: [Scene] = [
             .init(name: "history-50000", entryCount: 50_000),
@@ -64,10 +67,16 @@ enum RenderMode {
             .init(name: "history-first-day", days: 1, entryCount: 1),
             .init(name: "history-first-week", days: 4, entryCount: 3),
             .init(name: "history-under-a-year", days: 255),
-            .init(name: "history-over-a-year"),
-            .init(name: "history-copied", days: 1, entryCount: 1, copied: true),
-            .init(name: "history-more", history: HistoryScene(more: true)),
-            .init(name: "history-hovered", history: HistoryScene(hovered: first)),
+            .init(name: "history-over-a-year", mockHistory: true),
+            .init(name: "history-dense-strip"),
+            .init(name: "history-copied", history: HistoryScene(hovered: first, copied: true), mockHistory: true),
+            .init(name: "history-hovered", history: HistoryScene(hovered: first), mockHistory: true),
+            .init(name: "history-hovered-day", days: 35, history: HistoryScene(pointedDay: sunday),
+                  mockHistory: true, locale: british),
+            .init(name: "history-hovered-search-day", days: 35, history: HistoryScene(pointedDay: sunday),
+                  search: "pipeline", width: 560, mockHistory: true, locale: british),
+            .init(name: "history-time-12-hour", mockHistory: true),
+            .init(name: "history-time-24-hour", mockHistory: true, locale: Locale(identifier: "en_US-u-hc-h23")),
             .init(name: "history-fix-word", history: HistoryScene(hovered: id(2), correction: selection, replacement: "Cloud Cape")),
             .init(name: "dictionary-empty", page: .dictionary, days: 0, entryCount: 0),
             .init(name: "dictionary-full", page: .dictionary, dictionary: true),
@@ -173,7 +182,7 @@ enum RenderMode {
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(totals(scene.days, now: now)).write(to: scratch.appendingPathComponent("daily-totals.json"))
+        try encoder.encode(totals(scene.days, now: now, mockHistory: scene.mockHistory)).write(to: scratch.appendingPathComponent("daily-totals.json"))
         let source = scratch.appendingPathComponent("history.jsonl")
         FileManager.default.createFile(atPath: source.path, contents: nil)
         let lines = try FileHandle(forWritingTo: source)
@@ -246,7 +255,7 @@ enum RenderMode {
             MainWindow(fixedDate: now, scene: history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
                        chrome: chrome, renderLogin: true, renderUpdate: scene.update ? ("0.3.0", {}) : nil,
                        query: scene.search ?? ""
-            ).environment(controller).environment(\.locale, Locale(identifier: "en_US")).defaultAppStorage(defaults)
+            ).environment(controller).environment(\.locale, scene.locale).defaultAppStorage(defaults)
                 .environment(\.dynamicTypeSize, scene.largeText ? .accessibility2 : .large)
         }
         let hosting = NSHostingView(rootView: content(history))
@@ -296,10 +305,6 @@ enum RenderMode {
         }
         if scene.search != nil {
             RunLoop.main.run(until: Date().addingTimeInterval(0.22))
-            frame.layoutSubtreeIfNeeded()
-        }
-        if scene.history.more {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             frame.layoutSubtreeIfNeeded()
         }
         let drawStart = ContinuousClock.now
@@ -1554,16 +1559,19 @@ enum RenderMode {
         }
         func liveButtons(_ title: String) -> [NSButton] {
             frame.layoutSubtreeIfNeeded()
-            return buttons(title, in: hosting).sorted {
-                $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY
-            }
+            return buttons(title, in: hosting)
         }
-        func press(_ title: String, at index: Int = 0) {
-            runLoop { liveButtons(title).count > index }
-            let button = liveButtons(title)[index]
-            precondition(button.isAccessibilityElement() && button.accessibilityRole() == .button && button.isEnabled,
-                         "\(title) AX=\(button.isAccessibilityElement()) role=\(String(describing: button.accessibilityRole())) enabled=\(button.isEnabled)")
-            precondition(button.accessibilityPerformPress(), "Could not press \(title)")
+        func press(_ title: String) {
+            runLoop { !liveButtons(title).isEmpty }
+            precondition(liveButtons(title)[0].accessibilityPerformPress(), "Could not press \(title)")
+        }
+        func pressRow(_ title: String, _ transcript: SelectableTranscript) {
+            let event = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [],
+                                           timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                           eventNumber: 0, clickCount: 1, pressure: 1)!
+            let menu = transcript.menu(for: event)!
+            precondition(menu.items.map(\.title) == ["Copy", "Correct", "Delete"])
+            menu.performActionForItem(at: menu.indexOfItem(withTitle: title))
         }
         func choose(_ text: String, in transcript: SelectableTranscript) {
             transcript.setSelectedRange((transcript.string as NSString).range(of: text))
@@ -1589,31 +1597,24 @@ enum RenderMode {
             return window.firstResponder as! NSTextView
         }
         runLoop { row(entry.text) != nil && row(other.text) != nil }
-        runLoop { ["Correct", "Copy", "Delete"].allSatisfy { liveButtons($0).count == 2 } }
-        for index in 0..<2 {
-            let buttons = ["Correct", "Copy", "Delete"].map { liveButtons($0)[index] }
-            let rects = buttons.map { $0.convert($0.bounds, to: nil) }
-            precondition(rects.allSatisfy { $0.width > 20 && $0.height >= 20 }
-                         && rects[0].maxX <= rects[1].minX && rects[1].maxX <= rects[2].minX
-                         && rects[2].maxX < window.frame.width)
-            let delete = rects[2]
-            precondition(hosting.hitTest(CGPoint(x: delete.midX, y: delete.midY)) === buttons[2])
-        }
         try screenshot("idle-narrow")
         let text = row(entry.text)!, second = row(other.text)!
-        press("Correct")
+        precondition(window.makeFirstResponder(text))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+        try screenshot("focus-narrow")
+        pressRow("Correct", text)
         runLoop { text.choosingWords && window.firstResponder === text }
         try screenshot("choose-narrow")
         press("Cancel")
         runLoop { !text.correcting }
-        press("Correct")
+        pressRow("Correct", text)
         runLoop { text.choosingWords }
-        press("Correct")
+        pressRow("Correct", second)
         runLoop { !text.correcting && second.choosingWords && window.firstResponder === second }
         typeKey(53, "\u{1b}", in: second, window: window)
         runLoop { !second.correcting && controller.isSearchingHistory }
 
-        press("Correct")
+        pressRow("Correct", text)
         runLoop { text.choosingWords && window.firstResponder === text }
         text.moveWordRightAndModifySelection(nil)
         text.moveWordRightAndModifySelection(nil)
@@ -1628,7 +1629,7 @@ enum RenderMode {
         runLoop { !text.correcting && controller.isSearchingHistory }
         precondition(controller.historyEntry(at: 0) == entry && controller.wordDictionary.isEmpty)
 
-        press("Correct")
+        pressRow("Correct", text)
         runLoop { text.choosingWords && window.firstResponder === text }
         choose("juniper hill", in: text)
         editor = replacementEditor()
@@ -1655,7 +1656,7 @@ enum RenderMode {
         runLoop { controller.historyEntry(at: 0)?.text == "Juniper Hill needs the résumé." && row(other.text) != nil }
 
         let stale = row(other.text)!
-        press("Correct", at: 1)
+        pressRow("Correct", stale)
         runLoop { stale.choosingWords && window.firstResponder === stale }
         choose("resume", in: stale)
         editor = replacementEditor()
@@ -1674,36 +1675,30 @@ enum RenderMode {
         typeKey(53, "\u{1b}", in: chrome.searchField.currentEditor() as! NSTextView, window: window)
         runLoop { !controller.isSearchingHistory }
         print("History corrections: Correct, Cancel and Save at 560 pt; double-click, multiword selection, Return, Escape, blur, partial save and stale write passed")
-        runLoop { liveButtons("Delete").count == 2 }
         try screenshot("before-delete-narrow")
-        press("Delete")
-        runLoop { controller.historyCount == 1 && liveButtons("Delete").count == 1 }
+        pressRow("Delete", transcript(in: frame) as! SelectableTranscript)
+        runLoop { controller.historyCount == 1 }
         precondition(controller.pendingTranscriptDeletion != nil
                      && allHistory(in: scratch).first?.text == "Review the updated resume tomorrow.")
         // Capture the settled footer, not the transparent first frame of its transition.
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         try screenshot("delete-narrow")
         controller.undoPendingDeletion()
-        runLoop { controller.historyCount == 2 && liveButtons("Delete").count == 2 }
-        let delete = liveButtons("Delete")[0]
-        precondition(window.makeFirstResponder(delete) && window.firstResponder === delete)
-        typeKey(49, " ", in: delete, window: window)
-        runLoop { controller.historyCount == 1 }
-        controller.undoPendingDeletion()
-        runLoop { liveButtons("Delete").count == 2 }
-        press("Correct", at: 1)
-        runLoop { transcripts(in: frame).contains { ($0 as? SelectableTranscript)?.choosingWords == true } }
-        let choosing = transcripts(in: frame).compactMap { $0 as? SelectableTranscript }.first { $0.choosingWords }!
+        runLoop { controller.historyCount == 2 && transcripts(in: frame).count >= 2 }
+        let choosing = transcripts(in: frame).compactMap { $0 as? SelectableTranscript }
+            .first { $0.string == "Review the updated resume tomorrow." }!
+        pressRow("Correct", choosing)
+        runLoop { choosing.choosingWords }
         choose("Review", in: choosing)
         let retainedDraft = replacementEditor()
         retainedDraft.insertText("Check", replacementRange: retainedDraft.selectedRange())
-        press("Delete")
+        pressRow("Delete", transcript(in: frame) as! SelectableTranscript)
         runLoop { controller.historyCount == 1 && liveButtons("Save").first?.isEnabled == true }
         press("Save")
         runLoop { controller.historyEntry(at: 0)?.text == "Check the updated resume tomorrow." }
         controller.undoPendingDeletion()
         precondition(controller.historyCount == 2)
-        print("History Delete: narrow hit target, AX and keyboard activation, grouped Undo and unsaved correction across adjacent deletion passed")
+        print("History Delete: context menu, grouped Undo and unsaved correction across adjacent deletion passed")
     }
 
     private static func checkRecorder(in directory: URL) throws {
@@ -2212,12 +2207,20 @@ enum RenderMode {
         return stride(from: 0, to: library.count, by: Library.pageSize).flatMap { library.page(at: $0) }
     }
 
-    private static func totals(_ days: Int, now: Date) -> [String: DailyTotal] {
+    private static func totals(_ days: Int, now: Date, mockHistory: Bool) -> [String: DailyTotal] {
         let calendar = Calendar.current
         let format = Date.VerbatimFormatStyle(
             format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits)",
             locale: Locale(identifier: "en_US_POSIX"), timeZone: calendar.timeZone, calendar: calendar
         )
+        if mockHistory {
+            let samples = [(0, 2_190), (1, 4_870), (2, 212), (3, 647), (4, 2_104), (days - 1, 48)]
+                + (days > 365 ? [(34, 48)] : [])
+            return Dictionary(uniqueKeysWithValues: samples.map { offset, words in
+                let date = calendar.date(byAdding: .day, value: -offset, to: now)!
+                return (date.formatted(format), DailyTotal(words: words, seconds: Double(words) * 60 / 101, dictations: 1))
+            })
+        }
         let small = days == 1 ? [38] : [522, 413, 670, 307]
         var values: [(offset: Int, weight: Int)] = []
         for offset in 0..<days {
@@ -2264,21 +2267,24 @@ enum RenderMode {
         }
         return AnyRandomAccessCollection((0..<scene.entryCount).lazy.map { index in
             let early = scene.days <= 4
-            let app = early ? apps[3] : apps[index % apps.count]
-            let text = scene.entryCount == 50_000 && index == 49_000 ? "Synthetic archive marker."
+            let app = scene.mockHistory && index < 2 ? ["Notes", "Messages"][index] : early ? apps[3] : apps[index % apps.count]
+            let text = scene.mockHistory && index < 2
+                ? ["Can you move the review to Thursday and tell everyone the new build is ready to try?",
+                   "Let's keep the first version small."][index]
+                : scene.entryCount == 50_000 && index == 49_000 ? "Synthetic archive marker."
                 : scene.entryCount == 50_000 && [31, 63, 95, 127, 159].contains(index) ? "Synthetic marker \(index)."
                 : early && index == 0 ? "Sounds good, I'll have the notch build ready by this afternoon."
                 : scene.history.correction != nil && index == 1
                 ? fixText
                 : texts[index % texts.count]
             let day = calendar.date(byAdding: .day, value: -(index / (scene.entryCount == 50_000 ? 140 : 3)), to: today)!
-            let time = [9 * 3600 + 41 * 60, 9 * 3600 + 12 * 60, 8 * 3600 + 54 * 60]
+            let time = scene.mockHistory ? [13 * 3600 + 57 * 60, 13 * 3600 + 52 * 60, 13 * 3600 + 12 * 60]
+                : [9 * 3600 + 41 * 60, 9 * 3600 + 12 * 60, 8 * 3600 + 54 * 60]
             let seconds = scene.entryCount == 50_000 ? (9 * 3600 + 41 * 60) - index % 140 * 30 : time[index % 3]
             return TranscriptEntry(
                 id: id(index + 1), text: text, createdAt: day.addingTimeInterval(Double(seconds)), duration: 12.7,
-                outcome: scene.copied ? .copied : index == 3 ? .notLanded : .pasted,
-                insertionTargetName: scene.copied ? nil : app,
-                insertionTargetBundleIdentifier: scene.copied ? nil : Bundle.main.bundleIdentifier, modelName: "Fluid Speech Pro"
+                outcome: index == 3 ? .notLanded : .pasted, insertionTargetName: app,
+                insertionTargetBundleIdentifier: scene.mockHistory ? nil : Bundle.main.bundleIdentifier, modelName: "Fluid Speech Pro"
             )
         })
     }
