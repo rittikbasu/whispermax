@@ -22,6 +22,7 @@ final class AppUpdateController {
 @MainActor
 @Observable
 final class AppUpdateController: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUserDriverDelegate {
+    private static let releaseID = "com.whispermax.app"
     @ObservationIgnored private var standardUpdaterController: SPUStandardUpdaterController?
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
     private(set) var isStarted = false
@@ -29,7 +30,7 @@ final class AppUpdateController: NSObject, SPUUpdaterDelegate, @preconcurrency S
     private(set) var availableUpdate: AvailableAppUpdate?
 
     func start() {
-        guard standardUpdaterController == nil, Bundle.main.bundleIdentifier == ReleaseStorageMigration.releaseID else { return }
+        guard standardUpdaterController == nil, Bundle.main.bundleIdentifier == Self.releaseID else { return }
         let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         standardUpdaterController = controller
         isStarted = true

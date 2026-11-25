@@ -63,55 +63,51 @@ struct HistoryPage: View {
             }
             return ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if controller.historyPreparing {
-                        Text("Preparing history…").font(.system(size: bodySize))
-                    } else {
-                        headline(summary, results: results, choose: choose)
-                            .padding(.bottom, 22)
-                            .id(-1)
+                    headline(summary, results: results, choose: choose)
+                        .padding(.bottom, 22)
+                        .id(-1)
 
-                        if results == nil, lower == 0 {
-                            RecognitionRecoveries()
-                        }
-                        if lower > 0 {
-                            Color.clear.frame(height: 1).accessibilityHidden(true)
-                                .id("newer-\(lower)")
-                                .onAppear {
-                                    guard pagedRequest == request, rows.lowerBound == lower else { return }
-                                    anchor = (lower, .top)
-                                    let start = max(0, lower - Library.pageSize)
-                                    rows = start..<min(upper, start + Library.pageSize * 4)
-                                }
-                        }
-                        ForEach(lower..<upper, id: \.self) { index in
-                            VStack(alignment: .leading, spacing: 0) {
-                                if index == missingIndex, let missing { missingRow(missing) }
-                                if let entry = transcript(at: index) {
-                                    if index == lower || !Calendar.current.isDate(entry.createdAt, inSameDayAs:
-                                        results.map { $0.hits[index - 1].date } ?? transcript(at: index - 1)?.createdAt ?? .distantPast) {
-                                        dayLabel(entry.createdAt)
-                                            .padding(.top, index == lower ? 0 : 12)
-                                            .padding(.bottom, 6)
-                                    }
-                                    HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene(),
-                                               correction: $correction, query: request?.query ?? "")
-                                        .id(entry.id)
-                                }
-                            }
-                            .id(index)
-                        }
-                        if upper < count {
-                            Color.clear.frame(height: 1).accessibilityHidden(true)
-                                .id("older-\(upper)")
-                                .onAppear {
-                                    guard pagedRequest == request, rows.upperBound == upper else { return }
-                                    anchor = (upper - 1, .bottom)
-                                    let end = upper + Library.pageSize
-                                    rows = max(lower, end - Library.pageSize * 4)..<end
-                                }
-                        }
-                        if missingIndex == count, let missing { missingRow(missing).id(count) }
+                    if results == nil, lower == 0 {
+                        RecognitionRecoveries()
                     }
+                    if lower > 0 {
+                        Color.clear.frame(height: 1).accessibilityHidden(true)
+                            .id("newer-\(lower)")
+                            .onAppear {
+                                guard pagedRequest == request, rows.lowerBound == lower else { return }
+                                anchor = (lower, .top)
+                                let start = max(0, lower - Library.pageSize)
+                                rows = start..<min(upper, start + Library.pageSize * 4)
+                            }
+                    }
+                    ForEach(lower..<upper, id: \.self) { index in
+                        VStack(alignment: .leading, spacing: 0) {
+                            if index == missingIndex, let missing { missingRow(missing) }
+                            if let entry = transcript(at: index) {
+                                if index == lower || !Calendar.current.isDate(entry.createdAt, inSameDayAs:
+                                    results.map { $0.hits[index - 1].date } ?? transcript(at: index - 1)?.createdAt ?? .distantPast) {
+                                    dayLabel(entry.createdAt)
+                                        .padding(.top, index == lower ? 0 : 12)
+                                        .padding(.bottom, 6)
+                                }
+                                HistoryRow(entry: entry, scene: scene.hovered == entry.id ? scene : HistoryScene(),
+                                           correction: $correction, query: request?.query ?? "")
+                                    .id(entry.id)
+                            }
+                        }
+                        .id(index)
+                    }
+                    if upper < count {
+                        Color.clear.frame(height: 1).accessibilityHidden(true)
+                            .id("older-\(upper)")
+                            .onAppear {
+                                guard pagedRequest == request, rows.upperBound == upper else { return }
+                                anchor = (upper - 1, .bottom)
+                                let end = upper + Library.pageSize
+                                rows = max(lower, end - Library.pageSize * 4)..<end
+                            }
+                    }
+                    if missingIndex == count, let missing { missingRow(missing).id(count) }
                 }
                 .disabled(awaitingSearch)
                 .allowsHitTesting(!awaitingSearch)

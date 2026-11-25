@@ -44,15 +44,12 @@ struct SettingsPage: View {
                 row("Restore my clipboard after pasting") {
                     settingsToggle("Restore my clipboard after pasting", $restoreClipboard)
                 }
-                row("Keep what I said", controller.historyTotalsIncomplete
-                    ? "Some earlier daily totals may be incomplete."
-                    : "Your daily totals are kept either way. They hold numbers, not words.") {
+                row("Keep what I said", "Your daily totals are kept either way. They hold numbers, not words.") {
                     Picker("Keep what I said", selection: Binding(
-                        get: { controller.legacyHistoryLimit == nil ? controller.historyRetention : nil },
-                        set: { if let retention = $0 { controller.setHistoryRetention(retention) } }
+                        get: { controller.historyRetention },
+                        set: { controller.setHistoryRetention($0) }
                     )) {
-                        if let limit = controller.legacyHistoryLimit { Text("Last \(limit) transcripts").tag(nil as HistoryRetention?) }
-                        ForEach(HistoryRetention.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
+                        ForEach(HistoryRetention.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
                     .labelsHidden()
                     .buttonStyle(.borderless)
@@ -110,7 +107,7 @@ struct SettingsPage: View {
             Button("Cancel", role: .cancel) {}
             Button("Clear history", role: .destructive) { controller.clearHistory() }
         } message: {
-            Text("This deletes the text of everything you have dictated. Your totals stay.")
+            Text("This deletes your transcripts and recordings. Your daily totals stay.")
         }
         .onAppear {
             controller.audioInput.refresh()
@@ -218,7 +215,7 @@ struct SettingsPage: View {
     private func changeLogin(_ enabled: Bool) {
         guard renderLogin == nil else { return }
         do {
-            try LoginItem.main.setEnabled(enabled, defaults: .standard)
+            try LoginItem.main.setEnabled(enabled)
             loginChangeFailed = false
         } catch {
             loginChangeFailed = true

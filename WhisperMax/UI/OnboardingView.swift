@@ -165,8 +165,8 @@ struct OnboardingView: View {
                 }
             } else if controller.onboarding.trialNeedsSave {
                 HStack {
-                    Text(controller.historyPreparing ? "Waiting for History…" : "Couldn’t save your trial to History.")
-                    if !controller.historyPreparing { firstRunButton("Retry", action: controller.retryHistoryCleanup) }
+                    Text("Couldn’t save your trial to History.")
+                    firstRunButton("Retry", action: controller.retryHistoryCleanup)
                 }
                 .font(.system(size: smallSize))
                 .foregroundStyle(WindowStyle.secondary)

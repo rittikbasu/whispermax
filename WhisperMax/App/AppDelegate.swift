@@ -130,8 +130,6 @@ struct LoginItem {
         status == .requiresApproval ? openSettings : nil
     }
 
-    private static let handled = ReleaseStorageMigration.loginDefaultHandled
-
     static var main: Self {
 #if DEBUG
         return Self(status: { .notFound }, register: {}, unregister: {}, openSettings: {})
@@ -141,22 +139,7 @@ struct LoginItem {
 #endif
     }
 
-    func applyFirstLaunchDefault(defaults: UserDefaults, directory: URL) {
-        guard !defaults.bool(forKey: Self.handled) else { return }
-        defaults.set(true, forKey: Self.handled)
-        let preferences = ["ShortcutModifier", "HistoryRetention", "HistoryRetentionLimit", "LearnFromCorrections", "RestoreClipboard"]
-        let data = ["onboarding-complete", "history.sqlite3", "history.jsonl", "history.json", "history-migrated.json",
-                    "daily-totals.json", "daily-totals-retry.json", "Recordings", "word-dictionary.json", "audio-input-preference.json",
-                    "insertion-policy.json", "learning.json"]
-        guard !preferences.contains(where: { defaults.object(forKey: $0) != nil }),
-              !data.contains(where: { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }),
-              status() == .notRegistered else { return }
-        do { try register() }
-        catch { NSLog("WhisperMax could not enable Open at login: %@", error.localizedDescription) }
-    }
-
-    func setEnabled(_ enabled: Bool, defaults: UserDefaults) throws {
-        defaults.set(true, forKey: Self.handled)
+    func setEnabled(_ enabled: Bool) throws {
         switch (enabled, status()) {
         case (true, .notRegistered): try register()
         case (false, .enabled), (false, .requiresApproval): try unregister()

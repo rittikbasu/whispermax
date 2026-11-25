@@ -92,32 +92,10 @@ struct PendingTranscriptDeletion: Equatable {
 @MainActor
 @Observable
 final class AppController {
-    private enum HistoryMutation {
-        case action((AppController) -> Void)
-        case dictation(TranscriptEntry, Date?)
-        case totals(words: Int, seconds: Double, date: Date, now: Date?)
-        case recording([Float], UUID)
-
-        var withoutPrivateData: Self? {
-            switch self {
-            case let .dictation(entry, now):
-                .totals(words: entry.text.split(whereSeparator: \.isWhitespace).count, seconds: entry.duration,
-                        date: entry.createdAt, now: now)
-            case .recording: nil
-            case .totals, .action: self
-            }
-        }
-    }
-
-    @ObservationIgnored private lazy var library = Library(directory: libraryDirectory, clock: historyClock,
-                                                           defersPrivacyMarkerRemoval: true)
-    @ObservationIgnored private var historyMutations: [HistoryMutation] = []
-    @ObservationIgnored private var pendingNever = 0
-    @ObservationIgnored private var neverPreferenceToSync: UserDefaults?
+    @ObservationIgnored private lazy var library = Library(directory: libraryDirectory, clock: historyClock)
     @ObservationIgnored private var historyExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var historyExpiry: Date?
-    @ObservationIgnored private var pendingClear: Bool?
-    private(set) var historyPreparing = false
+    @ObservationIgnored private var pendingClear = false
     private let libraryDirectory: URL
     private let historyClock: @Sendable () -> Date
     private let defaults: UserDefaults
@@ -129,7 +107,6 @@ final class AppController {
     private(set) var retryingRecording: UUID?
     private(set) var recognitionRecoveryMessage: String?
     @ObservationIgnored private var recognitionRetryTask: Task<Void, Never>?
-    @ObservationIgnored private var deliveredTrialRecoveries: [UUID: (text: String, duration: Double)] = [:]
     @ObservationIgnored private var recordingPrivacyEpoch = UUID()
     @ObservationIgnored private var shuttingDown = false
     private let wordDictionaryStore: WordDictionaryStore
@@ -144,7 +121,7 @@ final class AppController {
         isTrialSaved: { [weak self] id in
             guard let self, storageReady else { return false }
             _ = historyRevision
-            return !historyPreparing && library.entry(id: id) != nil
+            return library.entry(id: id) != nil
         }
     )
     private let insertionService: TextInsertionService
@@ -224,7 +201,7 @@ final class AppController {
     private var loadedHistoryCount = 0
     private(set) var historyRevision = 0
 
-    private var canReadHistory: Bool { storageReady && !historyPreparing && pendingNever == 0 && historyRetention != .never }
+    private var canReadHistory: Bool { storageReady && historyRetention != .never }
 
     var historyCount: Int {
         guard canReadHistory else { return 0 }
@@ -258,11 +235,8 @@ final class AppController {
     var statusText: String = "Ready when you are"
     private let modelDisplayName = "Fluid Speech Pro"
     private(set) var historyRetention: HistoryRetention = .forever
-    private(set) var legacyHistoryLimit: Int?
     private(set) var historyStorageMessage: String?
     private(set) var historyRetryMessage: String?
-    private(set) var historyClearNeedsConfirmation = false
-    private(set) var historyTotalsIncomplete = false
     private(set) var dictionaryCleanupNeeded = false
     private(set) var dictionaryStorageMessage: String?
     var shortcutModifier: ShortcutModifier = .option {
@@ -307,7 +281,9 @@ final class AppController {
         self.libraryDirectory = libraryDirectory
         self.defaults = defaults
         self.historyClock = historyClock
-        self.prepareLaunchStorage = prepareLaunchStorage ?? { try Self.prepareStorage(in: libraryDirectory, defaults: defaults) }
+        self.prepareLaunchStorage = prepareLaunchStorage ?? {
+            try FileManager.default.createDirectory(at: libraryDirectory, withIntermediateDirectories: true)
+        }
         self.storageReady = isRender && prepareLaunchStorage == nil
         self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
         self.isRender = isRender
@@ -333,29 +309,12 @@ final class AppController {
         startModelPreparation()
     }
 
-    private static func prepareStorage(in libraryDirectory: URL, defaults: UserDefaults) throws {
-#if !DEBUG
-        let fresh = try ReleaseStorageMigration.prepare(release: libraryDirectory,
-            trial: ModelLocator.trialSupportDirectory, defaults: defaults) {
-                !NSRunningApplication.runningApplications(withBundleIdentifier: ReleaseStorageMigration.trialID).isEmpty
-            }
-#endif
-        try FileManager.default.createDirectory(at: libraryDirectory, withIntermediateDirectories: true)
-#if !DEBUG
-        if fresh { LoginItem.main.applyFirstLaunchDefault(defaults: defaults, directory: libraryDirectory) }
-        if let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            ModelLocator.cleanOldCaptureFiles(in: cache.appendingPathComponent("WhisperMax", isDirectory: true))
-        }
-#endif
-    }
-
     private func loadLaunchState() -> Bool {
         do {
             try prepareLaunchStorage()
         } catch {
             modelSetup = .failed
-            modelFailure = (error as? ReleaseStorageMigration.Failure)?.errorDescription
-                ?? "Couldn’t prepare local storage. Existing data was kept. Try again."
+            modelFailure = "Couldn’t prepare local storage. Existing data was kept. Try again."
             NSLog("WhisperMax could not prepare local storage: %@", error.localizedDescription)
             setError("Couldn’t open local storage.")
             return false
@@ -376,51 +335,10 @@ final class AppController {
         return true
     }
 
-    func loadHistory(defaults: UserDefaults, migrateInBackground: Bool? = nil) {
-        guard storageReady, !historyPreparing else { return }
-        let requestedErasure = library.hasPrivacyErasureRequest
-        let retention = requestedErasure ? .never
-            : defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:))
-        if requestedErasure { persistNever(using: defaults) }
-        let limit = defaults.integer(forKey: "HistoryRetentionLimit")
-        legacyHistoryLimit = retention != .never && [100, 500, 1000].contains(limit) ? limit : nil
-        historyRetention = retention ?? .forever
-        if (migrateInBackground ?? !isRender) && library.needsPreparation {
-            historyPreparing = true
-            let directory = libraryDirectory, retention = historyRetention, limit = legacyHistoryLimit, clock = historyClock
-            Task.detached(priority: .userInitiated) { @Sendable [weak self] in
-                let migrated = Library(directory: directory, clock: clock, defersPrivacyMarkerRemoval: true)
-                _ = migrated.load(retention: retention, limit: limit)
-                await self?.finishHistoryMigration(migrated)
-            }
-        } else {
-            retryHistoryCleanup()
-        }
-    }
-
-    private func finishHistoryMigration(_ migrated: sending Library) async {
-#if DEBUG
-        if let beforeHistoryMigrationCommit { await beforeHistoryMigrationCommit() }
-#endif
-        library = migrated
-        historyPreparing = false
-        updateHistoryStorageStatus()
-        let mutations = historyMutations
-        historyMutations.removeAll()
-        for mutation in mutations {
-            switch mutation {
-            case let .action(apply): apply(self)
-            case let .dictation(entry, now): saveDictation(entry, now: now)
-            case .totals: saveHistoryTotals(mutation)
-            case let .recording(samples, id): saveRecording(samples, id: id)
-            }
-        }
-    }
-
-    private func queueHistoryMutation(_ mutation: HistoryMutation) -> Bool {
-        guard historyPreparing else { return false }
-        historyMutations.append(mutation)
-        return true
+    func loadHistory(defaults: UserDefaults) {
+        guard storageReady else { return }
+        historyRetention = defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:)) ?? .forever
+        retryHistoryCleanup()
     }
 
     func toggleRecording() async {
@@ -479,7 +397,7 @@ final class AppController {
         var dictation = dictation
         var recognitionIssue: RecorderIssue?
         let id = UUID(), privacyEpoch = recordingPrivacyEpoch
-        let keptAtStart = historyRetention != .never && pendingNever == 0
+        let keptAtStart = historyRetention != .never
         let record = dictation.record
         dictation.record = { stop in
             let samples = try await record(stop)
@@ -532,7 +450,7 @@ final class AppController {
                                trialTarget: (() -> NSTextView?)? = nil) -> Dictation<TextInsertionService.Result> {
         let id = UUID()
         let privacyEpoch = recordingPrivacyEpoch
-        let keptAtStart = historyRetention != .never && pendingNever == 0
+        let keptAtStart = historyRetention != .never
         let canSend: (() -> Bool)? = trialTarget == nil ? { self.permissions.isAccessibilityTrusted } : nil
         var audioSeconds = 0.0
         var transcriptionMs = 0
@@ -589,7 +507,7 @@ final class AppController {
             save: { samples, _, text, insertion in
                 if !text.isEmpty {
                     let retained = keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
-                        && self.historyRetention != .never && self.pendingNever == 0
+                        && self.historyRetention != .never
                     if !retained, !Task.isCancelled,
                        insertion == nil || (insertion?.landing == .notLanded && insertion?.copiedOriginalAt == nil) {
                         self.recorderRecoveryText = text
@@ -604,14 +522,13 @@ final class AppController {
                         insertionTargetBundleIdentifier: insertion?.bundleID,
                         modelName: self.modelDisplayName
                     )
-                    self.saveDictation(entry, retainingText: retained)
-                    if retained { self.saveRecording(samples, id: id) }
+                    self.saveDictation(entry, samples: samples, retainingText: retained)
                     if trialTarget != nil, insertion?.landing == .landed, !Task.isCancelled {
                         self.onboarding.recordVerifiedDelivery(id: id, retained: retained)
                     }
                 } else {
                     self.lastTranscript = ""
-                    if !self.historyPreparing { self.retryHistoryCleanup() }
+                    self.retryHistoryCleanup()
                 }
             }
         )
@@ -799,101 +716,31 @@ final class AppController {
         }
     }
 
-    func clearHistory(allowingIncompleteTotals: Bool = false) {
+    func clearHistory() {
         guard storageReady else { return }
-        recognitionRetryTask?.cancel()
-        switch phase {
-        case .error(.unsent), .inserted(.notLanded): dismissRecorderNotice()
-        default: break
-        }
-        recorderRecoveryText = nil
-        if !queueHistoryMutation(.action { $0.eraseHistory(allowingIncompleteTotals: allowingIncompleteTotals) }) {
-            eraseHistory(allowingIncompleteTotals: allowingIncompleteTotals)
-        }
-    }
-
-    private func eraseHistory(allowingIncompleteTotals: Bool) {
-        discardPendingDeletion()
-        defer { updateHistoryStorageStatus() }
-        let privacy = historyRetention == .never
-        guard library.clearHistory(includingRecordings: privacy, allowingIncompleteTotals: allowingIncompleteTotals) else {
-            pendingClear = privacy ? nil : allowingIncompleteTotals
-            historyClearNeedsConfirmation = !privacy && library.clearNeedsTotalsConfirmation
-            historyStorageMessage = historyClearNeedsConfirmation || privacy ? nil : "Could not clear history."
-            return
-        }
-        pendingClear = nil
-        historyClearNeedsConfirmation = false
-        lastTranscript = ""
+        clearHistorySession()
+        pendingClear = !library.clearHistory()
         historyStorageMessage = nil
+        updateHistoryStorageStatus()
     }
 
     func setHistoryRetention(_ retention: HistoryRetention, defaults: UserDefaults? = nil) {
         guard storageReady else { return }
-        let defaults = defaults ?? self.defaults
-        if queueHistoryMutation(.action({ $0.setHistoryRetention(retention, defaults: defaults) })) {
-            if retention == .never {
-                pendingNever += 1
-                library.requestPrivacyErasure()
-                persistNever(using: defaults)
-                historyRetention = .never
-                legacyHistoryLimit = nil
-                historyMutations = historyMutations.compactMap(\.withoutPrivateData)
-                discardPendingDeletion()
-                stopKeepingPrivateHistory()
-            }
-            return
-        }
-        if pendingNever > 0 && retention != .never { return }
-        let now = historyClock()
-        if retention != .never,
-           legacyHistoryLimit != nil || (retention.cutoff(from: now) ?? .distantPast) < (historyRetention.cutoff(from: now) ?? .distantPast) {
-            if let defaults = neverPreferenceToSync { persistNever(using: defaults) }
-            reloadHistory()
-            guard neverPreferenceToSync == nil, !library.cleanupFailed,
-                  legacyHistoryLimit == nil || !library.appendFailed else { return }
-        }
-        discardPendingDeletion()
         historyRetention = retention
-        legacyHistoryLimit = nil
+        (defaults ?? self.defaults).set(retention.rawValue, forKey: "HistoryRetention")
+        discardPendingDeletion()
         if retention == .never {
-            pendingNever = max(0, pendingNever - 1)
-            pendingClear = nil
-            historyClearNeedsConfirmation = false
-            historyStorageMessage = nil
-            library.requestPrivacyErasure()
-            stopKeepingPrivateHistory()
+            pendingClear = false
+            recordingPrivacyEpoch = UUID()
+            clearHistorySession()
         }
-        if pendingNever == 0 {
-            if retention == .never { persistNever(using: defaults) }
-            else {
-                defaults.set(retention.rawValue, forKey: "HistoryRetention")
-                defaults.removeObject(forKey: "HistoryRetentionLimit")
-            }
-        }
-        reloadHistory()
+        retryHistoryCleanup()
     }
 
-    private func persistNever(using defaults: UserDefaults) {
-        defaults.set(HistoryRetention.never.rawValue, forKey: "HistoryRetention")
-        defaults.removeObject(forKey: "HistoryRetentionLimit")
-        neverPreferenceToSync = defaults.synchronize() ? nil : defaults
-        if let message = neverPreferenceFailure { historyRetryMessage = message }
-    }
-
-    private var neverPreferenceFailure: String? {
-        guard neverPreferenceToSync != nil else { return nil }
-        return library.hasDurablePrivacyErasureRequest
-            ? "Couldn’t save the Never setting. History will stay hidden if you reopen the app. Try again."
-            : "Couldn’t save Never for the next launch. History is hidden for now. Retry before quitting."
-    }
-
-    private func stopKeepingPrivateHistory() {
-        recordingPrivacyEpoch = UUID()
+    private func clearHistorySession() {
+        discardPendingDeletion()
         recognitionRetryTask?.cancel()
         recognitionRecoveryMessage = nil
-        deliveredTrialRecoveries.removeAll()
-        loadedRecognitionRecordings = []
         recorderRecoveryText = nil
         switch phase {
         case .error(.unsent), .inserted(.notLanded), .error(.recognitionFailed(saved: true)): dismissRecorderNotice()
@@ -906,48 +753,23 @@ final class AppController {
     }
 
     func retryHistoryCleanup() {
-        guard storageReady, !historyPreparing else { return }
-        if let defaults = neverPreferenceToSync { persistNever(using: defaults) }
-        if let pendingClear { eraseHistory(allowingIncompleteTotals: pendingClear) }
-        else { reloadHistory() }
-    }
-
-    private func reloadHistory() {
-        _ = library.load(retention: historyRetention, limit: legacyHistoryLimit)
-        updateHistoryStorageStatus()
-    }
-
-    func saveDictation(_ entry: TranscriptEntry, now: Date? = nil, retainingText: Bool = true) {
         guard storageReady else { return }
-        let mutation = HistoryMutation.dictation(entry, now)
-        if !retainingText || pendingNever > 0 || historyRetention == .never {
-            if let counts = mutation.withoutPrivateData, !queueHistoryMutation(counts) { saveHistoryTotals(counts) }
-            return
+        if pendingClear { clearHistory() }
+        else {
+            library.prune(retention: historyRetention)
+            updateHistoryStorageStatus()
         }
-        if queueHistoryMutation(mutation) { return }
-        lastTranscript = entry.text
-        library.append(entry, retention: historyRetention, limit: legacyHistoryLimit, now: now)
-        updateHistoryStorageStatus()
     }
 
-    private func saveHistoryTotals(_ mutation: HistoryMutation) {
-        guard case let .totals(words, seconds, date, now) = mutation else { return }
-        library.countDictation(words: words, seconds: seconds, at: date, retention: historyRetention,
-                               limit: legacyHistoryLimit, now: now)
-        updateHistoryStorageStatus()
-    }
-
-    func saveRecording(_ samples: [Float], id: UUID) {
+    func saveDictation(_ entry: TranscriptEntry, samples: [Float] = [], now: Date? = nil, retainingText: Bool = true) {
         guard storageReady else { return }
-        guard pendingNever == 0, historyRetention != .never else { return }
-        if queueHistoryMutation(.recording(samples, id)) { return }
-        library.keepTranscriptRecording(samples, id: id)
+        if retainingText && historyRetention != .never { lastTranscript = entry.text }
+        library.append(entry, samples: samples, retention: historyRetention, now: now, retainingText: retainingText)
         updateHistoryStorageStatus()
     }
 
     private func saveRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
-        guard storageReady, pendingNever == 0, historyRetention != .never else { return false }
-        // Recovery is a standalone WAV. It does not need to wait for the transcript index.
+        guard canReadHistory else { return false }
         let saved = library.keepRecognitionRecording(samples, id: id, at: date)
         updateHistoryStorageStatus()
         return saved
@@ -963,12 +785,8 @@ final class AppController {
 
     private func updateRecognitionRecordings() {
         let recordings = canReadHistory ? library.recognitionRecordings() : []
-        if canReadHistory, !library.cleanupFailed, !deliveredTrialRecoveries.isEmpty {
-            let ids = Set(recordings.map(\.id))
-            deliveredTrialRecoveries = deliveredTrialRecoveries.filter { ids.contains($0.key) }
-        }
-        if let url = recordingPlaybackURL, url.lastPathComponent.hasPrefix("recovery-"),
-           !recordings.contains(where: { library.recognitionRecordingURL($0) == url }) {
+        if let url = recordingPlaybackURL,
+           !FileManager.default.fileExists(atPath: url.path) || !canReadHistory {
             recordingPlayer?.stop()
             recordingPlayer = nil
             recordingPlaybackURL = nil
@@ -977,27 +795,17 @@ final class AppController {
     }
 
     private func updateHistoryStorageStatus() {
-        if historyRetention == .never && neverPreferenceToSync == nil { library.completePrivacyErasure() }
         loadedHistoryCount = canReadHistory ? library.count : 0
         historyRevision += 1
         updateRecognitionRecordings()
         dailyTotals = library.totals()
-        historyTotalsIncomplete = library.totalsIncomplete
         scheduleHistoryExpiry()
-        let preferenceFailure = neverPreferenceFailure
-        let cleanupFailure: String? = if library.privacyErasurePending && library.cleanupFailed {
-            preferenceFailure == nil ? "History is hidden. Could not finish erasing history and recordings."
-                : "Could not finish erasing history and recordings."
-        } else if library.cleanupFailed && pendingClear == nil { "Could not finish history cleanup." }
-        else { nil }
-        historyRetryMessage = [
-            preferenceFailure,
-            cleanupFailure,
-            pendingClear != nil && !historyClearNeedsConfirmation ? "History may still be on this Mac." : nil,
-            library.appendFailed ? "Could not save the transcript." : nil,
-            library.totalsFailed && !historyClearNeedsConfirmation ? "Could not save daily totals." : nil
-        ].compactMap { $0 }.joined(separator: " ")
-        if historyRetryMessage?.isEmpty == true { historyRetryMessage = nil }
+        let cleanupMessage: String? = if pendingClear { "Could not clear history. History may still be on this Mac." }
+            else if library.cleanupFailed && historyRetention == .never { "History is hidden. Could not finish erasing history and recordings." }
+            else if library.cleanupFailed { "Could not finish history cleanup." }
+            else { nil }
+        let messages = [cleanupMessage, library.appendFailed ? "Could not save the transcript." : nil].compactMap { $0 }
+        historyRetryMessage = messages.isEmpty ? nil : messages.joined(separator: " ")
     }
 
     private func scheduleHistoryExpiry() {
@@ -1016,8 +824,7 @@ final class AppController {
     }
 
     func refreshHistoryExpiry(clockChanged: Bool = false) {
-        guard canReadHistory, historyRetention == .oneMonth || historyRetention == .threeMonths,
-              clockChanged || historyExpiry.map({ $0 <= historyClock() }) == true else { return }
+        guard storageReady, clockChanged || historyExpiry.map({ $0 <= historyClock() }) == true else { return }
         let deadline = historyExpiry
         historyExpiryTask?.cancel()
         historyExpiryTask = nil
@@ -1142,12 +949,7 @@ final class AppController {
     func deleteRecognitionRecording(_ recording: RecognitionRecording) {
         guard canReadHistory else { return }
         if retryingRecording == recording.id { recognitionRetryTask?.cancel() }
-        if library.deleteRecognitionRecording(recording) {
-            deliveredTrialRecoveries.removeValue(forKey: recording.id)
-            recognitionRecoveryMessage = nil
-        } else {
-            recognitionRecoveryMessage = "Couldn’t delete the recording."
-        }
+        recognitionRecoveryMessage = library.deleteRecognitionRecording(recording) ? nil : "Couldn’t delete the recording."
         updateHistoryStorageStatus()
     }
 
@@ -1159,6 +961,11 @@ final class AppController {
 
     func retryRecognition(_ recording: RecognitionRecording) {
         guard canReadHistory, canRetryRecognition, library.recognitionRecordingURL(recording) != nil else { return }
+        recognitionRecoveryMessage = nil
+        if library.hasPendingRecognitionRetry(recording) {
+            retryHistoryCleanup()
+            return
+        }
         let recognize: ([Float]) async throws -> String
 #if DEBUG
         if let retryRecognitionFixture { recognize = retryRecognitionFixture }
@@ -1172,12 +979,9 @@ final class AppController {
         recognize = { try await engine.transcribe(samples: $0).text }
 #endif
         retryingRecording = recording.id
-        recognitionRecoveryMessage = nil
-        // Setup has no History view. Keep its recovery actionable until it reaches
-        // the trial editor. A failed disk save after delivery can retry without pasting twice.
         let isTrial = !onboarding.isComplete
         var trialTarget: (() -> NSTextView?)?
-        if isTrial, deliveredTrialRecoveries[recording.id] == nil {
+        if isTrial {
             if let editor = onboarding.editor {
                 editor.window?.makeFirstResponder(editor)
                 if onboarding.focusedEditor === editor { trialTarget = onboarding.beginTrial(at: editor) }
@@ -1198,41 +1002,28 @@ final class AppController {
             guard self.canReadHistory, let url = self.library.recognitionRecordingURL(recording) else { return }
             do {
                 try Task.checkCancellation()
-                let result: (text: String, duration: Double)
-                if isTrial, let delivered = self.deliveredTrialRecoveries[recording.id] {
-                    result = delivered
-                } else {
-                    let samples = try Self.readRecognitionSamples(at: url)
-                    let raw = try await recognize(samples)
-                    try Task.checkCancellation()
-                    guard self.canReadHistory, self.library.recognitionRecordingURL(recording) != nil else { return }
-                    let text = polish(raw, dictionary: self.wordDictionary)
-                    guard !text.isEmpty else {
-                        self.recognitionRecoveryMessage = "No speech detected. The recording is still saved."
-                        return
-                    }
-                    result = (text, Double(samples.count) / AudioRecorderService.targetSampleRate)
-                    if let trialTarget {
-                        let delivery = try? await self.insertionService.insert(text, dictionary: self.wordDictionary,
-                            localEditor: { self.canReadHistory && self.library.recognitionRecordingURL(recording) != nil
-                                ? trialTarget() : nil })
-                        try Task.checkCancellation()
-                        guard self.canReadHistory, self.library.recognitionRecordingURL(recording) != nil else { return }
-                        guard delivery?.landing == .landed else {
-                            self.recognitionRecoveryMessage = "Couldn’t put the transcript in the trial field. Try again."
-                            return
-                        }
-                        self.deliveredTrialRecoveries[recording.id] = result
-                    }
-                }
-                guard self.library.finishRecognitionRecording(recording, text: result.text,
-                    duration: result.duration, modelName: self.modelDisplayName) else {
-                    self.recognitionRecoveryMessage = "Couldn’t save the transcript. The recording is still saved."
+                let samples = try Self.readRecognitionSamples(at: url)
+                let text = polish(try await recognize(samples), dictionary: self.wordDictionary)
+                try Task.checkCancellation()
+                guard self.library.recognitionRecordingURL(recording) != nil else { return }
+                guard !text.isEmpty else {
+                    self.recognitionRecoveryMessage = "No speech detected. The recording is still saved."
                     return
                 }
-                self.deliveredTrialRecoveries.removeValue(forKey: recording.id)
+                if let trialTarget {
+                    let delivery = try? await self.insertionService.insert(text, dictionary: self.wordDictionary,
+                        localEditor: { self.library.recognitionRecordingURL(recording) != nil ? trialTarget() : nil })
+                    try Task.checkCancellation()
+                    guard self.library.recognitionRecordingURL(recording) != nil else { return }
+                    guard delivery?.landing == .landed else {
+                        self.recognitionRecoveryMessage = "Couldn’t put the transcript in the trial field. Try again."
+                        return
+                    }
+                    self.onboarding.recordVerifiedDelivery(id: recording.id, retained: true)
+                }
+                _ = self.library.finishRecognitionRecording(recording, text: text,
+                    duration: Double(samples.count) / AudioRecorderService.targetSampleRate, modelName: self.modelDisplayName)
                 self.updateHistoryStorageStatus()
-                if isTrial { self.onboarding.recordVerifiedDelivery(id: recording.id, retained: true) }
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
                 self.recognitionRecoveryMessage = "Couldn’t transcribe. The recording is still saved."
@@ -1264,7 +1055,7 @@ final class AppController {
 
     func deleteEntry(_ entry: TranscriptEntry) {
         guard storageReady else { return }
-        guard !historyPreparing, let deletion = library.delete(entry) else {
+        guard let deletion = library.delete(entry) else {
             historyStorageMessage = "Could not delete the transcript. Try again."
             return
         }
@@ -1277,10 +1068,9 @@ final class AppController {
 
     func undoPendingDeletion() {
         guard storageReady else { return }
-        if queueHistoryMutation(.action { $0.undoPendingDeletion() }) { return }
         let expired = discardExpiredUndoEntries()
         guard let pendingTranscriptDeletion else { scheduleHistoryExpiry(); return }
-        guard library.restore(pendingTranscriptDeletion.entries, retention: historyRetention, limit: legacyHistoryLimit) else {
+        guard library.restore(pendingTranscriptDeletion.entries) else {
             pendingDeleteResetTask?.cancel()
             pendingDeleteResetTask = nil
             self.pendingTranscriptDeletion?.restoreFailed = true
@@ -1422,13 +1212,8 @@ final class AppController {
     }
 
     private func prepareInitialModel() async throws {
-#if DEBUG
-        let trial: URL? = nil
-#else
-        let trial = ModelLocator.trialModelDirectory
-#endif
         transcriptionEngine = try await ModelLocator.prepareModel(
-            release: ModelLocator.modelsDirectory, trial: trial,
+            in: ModelLocator.modelsDirectory,
             isLegacy: FluidSpeechProModelPackage.isValidLegacyInstallation,
             verify: { try await FluidSpeechProModelPackage.publicPack(in: $0).verifiedInstallation() },
             warm: { try await self.warmModel(at: $0) },
@@ -1474,7 +1259,6 @@ final class AppController {
     var retryRecognitionFixture: (([Float]) async throws -> String)?
     func waitForRecognitionRetryFixture() async { await recognitionRetryTask?.value }
     var prepareModelFixture: (@MainActor ((FluidSpeechProModelPackage.Progress) -> Void) async throws -> Bool)?
-    var beforeHistoryMigrationCommit: (() async -> Void)?
 #endif
 
     private func startModelPreparation() {

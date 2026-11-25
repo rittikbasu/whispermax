@@ -25,6 +25,8 @@ final class HistoryStorage {
         }
         sqlite3_busy_timeout(db, 50)
         if !readOnly {
+            guard sqlite3_db_readonly(db, "main") == 0 else { throw CocoaError(.fileWriteNoPermission) }
+            try run("PRAGMA journal_mode=DELETE")
             try run("PRAGMA secure_delete=ON")
         }
     }
@@ -64,10 +66,10 @@ final class HistoryStorage {
         }
     }
 
-    func transaction(_ work: () throws -> Void) throws {
+    func transaction(_ kind: String = "IMMEDIATE", _ work: () throws -> Void) throws {
         access.lock()
         defer { access.unlock() }
-        try run("BEGIN IMMEDIATE")
+        try run("BEGIN \(kind)")
         do {
             try work()
             try run("COMMIT")
@@ -93,13 +95,15 @@ final class HistoryStorage {
 
     func create() throws {
         try run("""
-            CREATE TABLE history (
+            CREATE TABLE IF NOT EXISTS history (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL,
                 duration REAL NOT NULL, outcome TEXT NOT NULL, app TEXT, bundle TEXT, model TEXT NOT NULL
             )
             """)
-        try run("CREATE INDEX chronological ON history(created DESC, seq DESC)")
-        try run("CREATE INDEX identity ON history(id)")
+        try run("CREATE INDEX IF NOT EXISTS chronological ON history(created DESC, seq DESC)")
+        try run("CREATE INDEX IF NOT EXISTS identity ON history(id)")
+        try run("CREATE TABLE IF NOT EXISTS totals (day TEXT PRIMARY KEY, words INTEGER, seconds REAL, dictations INTEGER)")
+        try run("CREATE TABLE IF NOT EXISTS failed (id TEXT PRIMARY KEY, created REAL)")
     }
 
     func insert(_ entry: TranscriptEntry, number: Int? = nil) throws {
@@ -124,8 +128,11 @@ final class HistoryStorage {
         return rows
     }
 
-    func contains(_ entry: TranscriptEntry) throws -> Bool {
-        try entries("WHERE id=?", [entry.id.uuidString]).contains(entry)
+    func add(_ total: DailyTotal, day: String) throws {
+        try run("""
+            INSERT INTO totals VALUES (?,?,?,?) ON CONFLICT(day) DO UPDATE SET
+            words=words+excluded.words, seconds=seconds+excluded.seconds, dictations=dictations+excluded.dictations
+            """, [day, total.words, total.seconds, total.dictations])
     }
 
     func scan<Row, Value>(
@@ -160,10 +167,14 @@ final class HistoryStorage {
         throw CancellationError()
     }
 
-    func trim(cutoff: Double, limit: Int) throws {
-        try run("DELETE FROM history WHERE created < ?", [cutoff])
-        if limit != Int.max {
-            try run("DELETE FROM history WHERE seq IN (SELECT seq FROM history \(Self.order) LIMIT -1 OFFSET ?)", [limit])
+    func recordings(_ cutoff: Double) throws -> [RecognitionRecording] {
+        var recordings: [RecognitionRecording] = []
+        try run("SELECT id,created FROM failed WHERE created>=? ORDER BY created DESC", [cutoff]) {
+            if let id = Self.text($0, 0).flatMap(UUID.init(uuidString:)) {
+                recordings.append(.init(id: id, createdAt: Date(timeIntervalSinceReferenceDate: sqlite3_column_double($0, 1))))
+            }
+            return true
         }
+        return recordings
     }
 }

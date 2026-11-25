@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import CoreAudio
 import os
 import ServiceManagement
+import SQLite3
 import SwiftUI
 
 @MainActor
@@ -118,17 +119,13 @@ enum RenderMode {
             }
             if CommandLine.arguments.contains("--whispermax-onboarding-only") {
                 try checkOnboarding(in: directory, defaults: defaults)
-                try checkLoginItem(in: directory)
+                try checkLoginItem()
                 return
             }
             if CommandLine.arguments.contains("--whispermax-retention-only") {
-                try checkColdRetention(in: directory, defaults: defaults)
-                try checkMigrationOrdering(in: directory, defaults: defaults)
                 try checkRetention(in: directory, now: now, defaults: defaults)
                 try checkLiveRetention(in: directory, now: now, defaults: defaults)
-                for name in ["clear-totals-recovery", "never-purge-retry", "never-totals-incomplete"] {
-                    try render(.init(name: name, page: .settings), now: now, in: directory, defaults: defaults)
-                }
+                try render(.init(name: "never-purge-retry", page: .settings), now: now, in: directory, defaults: defaults)
                 return
             }
             for scene in scenes {
@@ -136,11 +133,10 @@ enum RenderMode {
                     try render(scene, now: now, in: directory, defaults: defaults)
                 }
             }
+            try checkLaunchStorage(in: directory, defaults: defaults)
             try checkOnboarding(in: directory, defaults: defaults)
-            try checkLoginItem(in: directory)
+            try checkLoginItem()
             checkMenu(in: directory)
-            try checkColdRetention(in: directory, defaults: defaults)
-            try checkMigrationOrdering(in: directory, defaults: defaults)
             try checkRetention(in: directory, now: now, defaults: defaults)
             try checkManualCorrection(in: directory, now: now, defaults: defaults)
             try checkCorrectionControls(in: directory, now: now, defaults: defaults)
@@ -208,29 +204,16 @@ enum RenderMode {
         let start = ContinuousClock.now
         controller.loadHistory(defaults: defaults)
         precondition(controller.historyEntry(at: 0) == fixture.first)
-        if ["clear-totals-recovery", "never-purge-retry", "never-totals-incomplete"].contains(scene.name) {
+        if scene.name == "never-purge-retry" {
             let files = FileManager.default
             let backup = scratch.appendingPathComponent("history-corrupt-20261122-120000.json")
             try Data("Synthetic old transcript".utf8).write(to: backup)
             let original = controller.dailyTotals
-            try Data("Malformed totals receipt".utf8).write(to: scratch.appendingPathComponent("daily-totals-retry.json"))
-            switch scene.name {
-            case "clear-totals-recovery":
-                controller.clearHistory()
-                precondition(controller.historyClearNeedsConfirmation && controller.historyCount == fixture.count)
-            case "never-purge-retry":
-                try files.setAttributes([.immutable: true], ofItemAtPath: backup.path)
-                controller.setHistoryRetention(.never, defaults: defaults)
-                precondition(controller.historyCount == 0 && controller.historyRetryMessage?.contains("History is hidden") == true)
-            default:
-                controller.setHistoryRetention(.never, defaults: defaults)
-                precondition(controller.historyCount == 0 && controller.historyTotalsIncomplete && controller.historyRetryMessage == nil)
-            }
-            precondition(controller.dailyTotals == original)
-            if scene.name == "never-purge-retry" {
-                try files.setAttributes([.immutable: false], ofItemAtPath: backup.path)
-            }
-            defaults.removeObject(forKey: "HistoryRetention")
+            try files.setAttributes([.immutable: true], ofItemAtPath: backup.path)
+            controller.setHistoryRetention(.never, defaults: defaults)
+            precondition(controller.historyCount == 0 && controller.historyRetryMessage?.contains("History is hidden") == true)
+            precondition(controller.dailyTotals == original && defaults.string(forKey: "HistoryRetention") == "never")
+            try files.setAttributes([.immutable: false], ofItemAtPath: backup.path)
         }
         let storageReady = ContinuousClock.now
         if scene.dictionary { controller.wordDictionary = dictionary(now: now) }
@@ -331,10 +314,6 @@ enum RenderMode {
         }
         let png = bitmap.representation(using: .png, properties: [:])!
         try png.write(to: directory.appendingPathComponent("\(scene.name).png"))
-        if scene.name == "clear-totals-recovery" {
-            controller.clearHistory(allowingIncompleteTotals: true)
-            precondition(controller.historyCount == 0 && controller.historyTotalsIncomplete && controller.historyRetryMessage == nil)
-        }
         if scene.name == "never-purge-retry" {
             controller.retryHistoryCleanup()
             precondition(controller.historyCount == 0 && controller.historyRetryMessage == nil)
@@ -368,12 +347,11 @@ enum RenderMode {
             RunLoop.main.run(until: Date().addingTimeInterval(8.25))
             precondition(controller.pendingTranscriptDeletion?.count == 2)
             try captureNotice("history-undo")
-            let database = scratch.appendingPathComponent("history.sqlite3")
-            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
+            let unlockUndo = lockHistory(in: scratch)
             controller.undoPendingDeletion()
             precondition(controller.pendingTranscriptDeletion?.restoreFailed == true && controller.historyCount == original.count - 2)
             try captureNotice("history-undo-retry")
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
+            unlockUndo()
             controller.undoPendingDeletion()
             precondition(controller.pendingTranscriptDeletion == nil && Library(directory: scratch).load() == original)
             controller.deleteEntry(original[0])
@@ -914,8 +892,7 @@ enum RenderMode {
 
         let previousEntry = controller.historyEntry(at: 0)
         let files = FileManager.default
-        let database = scratch.appendingPathComponent("history.sqlite3")
-        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
+        let unlock = lockHistory(in: scratch)
         tap(.command, code: kVK_Command)
         let secondTap = ContinuousClock.now
         tap(.command, code: kVK_Command)
@@ -933,12 +910,13 @@ enum RenderMode {
         controller.completeOnboarding()
         precondition(!controller.onboarding.isComplete && !controller.onboarding.receiptFailed)
         try draw("trial-save-retry")
-        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
+        unlock()
         controller.retryHistoryCleanup()
         controller.retryHistoryCleanup()
         let beforeDone = Library(directory: scratch).load()
         precondition(controller.onboarding.trialSucceeded && beforeDone.count == 4 && beforeDone.first?.text == speech
-                     && beforeDone.first?.outcome == .pasted && controller.dailyTotals == countsBeforeRetry)
+                     && beforeDone.first?.outcome == .pasted && controller.dailyTotals.values.reduce(0) { $0 + $1.dictations }
+                        == countsBeforeRetry.values.reduce(0) { $0 + $1.dictations } + 1)
         precondition(board.changeCount == foreignCount && foreign.reads == 0
                      && !editor.allowsUndo && window.undoManager?.canUndo != true)
         try draw("trial-complete")
@@ -989,7 +967,6 @@ enum RenderMode {
         returning.retryModelPreparation()
         runLoop { returning.modelSetup == .ready }
         try checkUntrustedRecording(returning, directory: scratch, defaults: defaults, board: board, service: service)
-        try checkTrialMigration(in: scratch, defaults: defaults, service: service, makeWindow: { makeWindow(for: $0).0 })
 
         let neverDir = scratch.appendingPathComponent("never")
         try FileManager.default.createDirectory(at: neverDir, withIntermediateDirectories: true)
@@ -1034,41 +1011,6 @@ enum RenderMode {
         print(String(format: "Synthetic trial: second tap to listening %.2f ms; stop to local delivery with write blocked %.2f ms",
                      (listening - secondTap) / .milliseconds(1), (arrival - listening) / .milliseconds(1)))
         print("Onboarding: closed-window and focus retry buttons, rejected press, unchanged clipboard, rejected edit, exact History retry, receipt failure, 560×480 transition and Never undo/redo passed")
-    }
-
-    private static func checkTrialMigration(in scratch: URL, defaults: UserDefaults, service: TextInsertionService,
-                                            makeWindow: (AppController) -> NSWindow) throws {
-        let directory = scratch.appendingPathComponent("migration-trial")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let old = storageFixture("An unrelated saved row.", date: .now - 60)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode([old]).write(to: directory.appendingPathComponent("history.json"))
-        let controller = AppController(libraryDirectory: directory, isRender: true, insertionService: service)
-        let release = StopSignal()
-        controller.beforeHistoryMigrationCommit = { await release.wait() }
-        controller.loadHistory(defaults: defaults, migrateInBackground: true)
-        controller.modelSetup = .ready
-        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
-        let window = makeWindow(controller)
-        runLoop { controller.onboarding.focusedEditor != nil }
-        let editor = controller.onboarding.focusedEditor!
-        editor.insertText("Hello world", replacementRange: editor.selectedRange())
-        Task { await controller.runRecorderInsertionFixture(text: "The answer.", trialTarget: { controller.onboarding.focusedEditor }) }
-        runLoop { controller.onboarding.trialNeedsSave }
-        precondition(controller.historyPreparing && editor.string == "Hello world the answer.")
-        controller.completeOnboarding()
-        precondition(!controller.onboarding.isComplete && !controller.onboarding.receiptFailed)
-        release.fire()
-        runLoop { controller.onboarding.trialSucceeded }
-        let library = Library(directory: directory)
-        let rows = library.load()
-        precondition(rows.map(\.text) == ["The answer.", old.text] && rows[0].outcome == .pasted
-                     && library.totals().values.reduce(0) { $0 + $1.dictations } == 2)
-        controller.completeOnboarding()
-        precondition(controller.onboarding.isComplete && library.entry(id: rows[0].id) == rows[0])
-        withExtendedLifetime(window) {}
-        print("Trial migration: local delivery waited for queued History, then the exact entry and totals appeared once")
     }
 
     private static func checkUntrustedRecording(_ controller: AppController, directory: URL, defaults: UserDefaults,
@@ -1143,54 +1085,23 @@ enum RenderMode {
         print("Returner with Accessibility off: fallback chord and menu start/stop, unsent History and explicit Never Copy passed")
     }
 
-    private static func checkLoginItem(in directory: URL) throws {
-        let scratch = directory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        for scenario in ["fresh", "existing-data", "existing-preference", "enabled", "approval", "unavailable", "failure"] {
-            let suite = UUID().uuidString
-            let defaults = UserDefaults(suiteName: suite)!
-            defer { defaults.removePersistentDomain(forName: suite) }
-            let receipt = scratch.appendingPathComponent("onboarding-complete")
-            if scenario == "existing-data" { try Data().write(to: receipt) }
-            if scenario == "existing-preference" { defaults.set(false, forKey: "RestoreClipboard") }
-            var status: SMAppService.Status = switch scenario {
-            case "enabled": .enabled
-            case "approval": .requiresApproval
-            case "unavailable": .notFound
-            default: .notRegistered
-            }
-            var registers = 0, unregisters = 0, openedSettings = 0
-            let item = LoginItem(status: { status }, register: {
-                registers += 1
-                if scenario == "failure" { throw RecorderIssue.generic("Fixture registration failure") }
-                status = .requiresApproval
-            }, unregister: {
-                unregisters += 1
-                status = .notRegistered
-            }, openSettings: { openedSettings += 1 })
-            item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
-            item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
-            let expected = scenario == "fresh" || scenario == "failure" ? 1 : 0
-            precondition(registers == expected)
-            if scenario == "fresh" {
-                precondition(status == .requiresApproval)
-                try item.setEnabled(true, defaults: defaults)
-                precondition(registers == 1)
-                try item.setEnabled(false, defaults: defaults)
-                precondition(status == .notRegistered && unregisters == 1)
-                item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
-                try item.setEnabled(true, defaults: defaults)
-                status = .enabled
-                precondition(item.approvalAction(for: status) == nil)
-                status = .requiresApproval // An opt-out outside the app.
-                item.applyFirstLaunchDefault(defaults: defaults, directory: scratch)
-                item.approvalAction(for: item.status())?()
-                precondition(status == .requiresApproval && registers == 2 && unregisters == 1 && openedSettings == 1)
-            }
-            if scenario == "existing-data" { try FileManager.default.removeItem(at: receipt) }
-        }
-        print("Open at login: default once, existing installs, approval/unavailable status, failed registration, and manual/system opt-outs passed with fake service")
+    private static func checkLoginItem() throws {
+        var status = SMAppService.Status.notRegistered
+        var registers = 0, unregisters = 0, openedSettings = 0
+        let item = LoginItem(status: { status }, register: {
+            registers += 1
+            status = .requiresApproval
+        }, unregister: {
+            unregisters += 1
+            status = .notRegistered
+        }, openSettings: { openedSettings += 1 })
+        try item.setEnabled(true)
+        try item.setEnabled(true)
+        item.approvalAction(for: item.status())?()
+        precondition(registers == 1 && openedSettings == 1 && status == .requiresApproval)
+        try item.setEnabled(false)
+        precondition(unregisters == 1 && status == .notRegistered && item.approvalAction(for: status) == nil)
+        print("Open at login: explicit setting and approval passed with fake service")
     }
 
     private static func checkMenu(in directory: URL) {
@@ -1246,6 +1157,38 @@ enum RenderMode {
         print("Native menu: order, shortcuts, permission items, pinned microphone, missing pin and Bluetooth fallback passed")
     }
 
+    private static func checkLaunchStorage(in directory: URL, defaults: UserDefaults) throws {
+        let files = FileManager.default
+        let parent = directory.appendingPathComponent(UUID().uuidString)
+        let scratch = parent.appendingPathComponent("data")
+        defer {
+            defaults.removeObject(forKey: "HistoryRetention")
+            try? files.removeItem(at: parent)
+        }
+        try Data("Synthetic obstruction".utf8).write(to: parent)
+        defaults.set("never", forKey: "HistoryRetention")
+        let controller = AppController(libraryDirectory: scratch, isRender: true, defaults: defaults,
+            prepareLaunchStorage: { try files.createDirectory(at: scratch, withIntermediateDirectories: true) })
+        var loaded = 0
+        controller.launchStorageDidLoad = { loaded += 1 }
+        controller.prepareModelFixture = { _ in true }
+        controller.launch()
+        precondition(!controller.storageReady && loaded == 0 && controller.modelSetup == .failed)
+        let entry = storageFixture("Synthetic launch transcript", date: .now)
+        controller.saveDictation(entry)
+        precondition(!files.fileExists(atPath: scratch.path))
+
+        try files.removeItem(at: parent)
+        controller.retryModelPreparation()
+        runLoop { controller.modelSetup == .ready }
+        precondition(controller.storageReady && loaded == 1 && controller.historyRetention == .never)
+        controller.saveDictation(entry, samples: [0.25])
+        let reopened = Library(directory: scratch)
+        precondition(reopened.load().isEmpty && reopened.totals().values.first?.dictations == 1)
+        precondition(!files.fileExists(atPath: reopened.recordingsDirectory.path))
+        print("Launch storage: blocked writes, Retry and the saved Never preference passed")
+    }
+
     private static func checkRetention(in output: URL, now: Date, defaults: UserDefaults) throws {
         let files = FileManager.default
         let scratch = output.appendingPathComponent(UUID().uuidString)
@@ -1253,87 +1196,37 @@ enum RenderMode {
         let controller = AppController(libraryDirectory: scratch, isRender: true)
         let history = Array(entries(for: .init(name: "retention", entryCount: 104), now: now))
         controller.loadHistory(defaults: defaults)
-        for entry in history.dropFirst(3).reversed() { controller.saveDictation(entry, now: now) }
-        precondition(controller.historyRetention == .forever && allHistory(in: scratch).count == 101)
+        for entry in history.dropFirst().reversed() { controller.saveDictation(entry, now: now) }
+        precondition(controller.historyRetention == .forever && controller.historyCount == 103)
+        let unlock = lockHistory(in: scratch)
+        controller.saveDictation(history[0], samples: [0.25], now: now)
+        precondition(controller.historyRetryMessage?.contains("save the transcript") == true && controller.historyCount == 103)
+        unlock()
+        controller.retryHistoryCleanup()
+        precondition(controller.historyRetryMessage == nil && allHistory(in: scratch) == history)
+        let totals = controller.dailyTotals
+        precondition(totals.values.reduce(0) { $0 + $1.dictations } == 104)
 
-        defaults.set(100, forKey: "HistoryRetentionLimit")
-        let reopened = AppController(libraryDirectory: scratch, isRender: true)
-        reopened.loadHistory(defaults: defaults)
-        precondition(reopened.legacyHistoryLimit == 100 && allHistory(in: scratch) == Array(history[3..<103]))
-        reopened.deleteEntry(history[3])
-        reopened.saveDictation(history[2], now: now)
-        reopened.undoPendingDeletion()
-        precondition(allHistory(in: scratch) == Array(history[2..<102]))
-        reopened.setHistoryRetention(.forever, defaults: defaults)
-        precondition(reopened.legacyHistoryLimit == nil && allHistory(in: scratch) == Array(history[2..<102]))
-
-        let database = scratch.appendingPathComponent("history.sqlite3")
-        let totalsURL = scratch.appendingPathComponent("daily-totals.json")
-        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
-        reopened.saveDictation(history[1], now: now)
-        precondition(reopened.historyRetryMessage?.contains("save the transcript") == true && reopened.historyCount == 100)
-        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
-        let goodTotals = reopened.dailyTotals
-        let saved = try Data(contentsOf: totalsURL)
-        try Data("broken".utf8).write(to: totalsURL)
-        reopened.saveDictation(history[0], now: now)
-        precondition(reopened.historyRetryMessage?.contains("save daily totals") == true && reopened.dailyTotals == goodTotals)
-        try saved.write(to: totalsURL)
-        let repaired = Library(directory: scratch)
-        precondition(allHistory(in: scratch) == Array(history.prefix(102)))
-        reopened.retryHistoryCleanup()
-        precondition(reopened.historyRetryMessage == nil)
-        precondition(repaired.totals().values.reduce(0) { $0 + $1.dictations } == 104)
-
-        reopened.deleteEntry(history[1])
-        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: scratch.path)
-        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path) }
-        reopened.clearHistory()
-        precondition(reopened.historyStorageMessage != nil && reopened.historyCount == 101 && reopened.pendingTranscriptDeletion == nil)
-        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path)
-        reopened.clearHistory()
-        reopened.undoPendingDeletion()
-        let last = Library(directory: scratch)
-        precondition(reopened.historyStorageMessage == nil && last.load().isEmpty && last.totals() == repaired.totals())
-        print("Storage: 101 uncapped, capped load/append/Undo leave 100, Forever preserves the cap's deletions; append, totals and Clear failures recover")
+        controller.deleteEntry(history[1])
+        let unlockClear = lockHistory(in: scratch)
+        controller.clearHistory()
+        precondition(controller.historyRetryMessage?.contains("Could not clear history") == true
+                     && controller.historyCount == 103 && controller.pendingTranscriptDeletion == nil)
+        unlockClear()
+        controller.retryHistoryCleanup()
+        precondition(controller.historyRetryMessage == nil && controller.historyCount == 0 && controller.dailyTotals == totals)
+        precondition(!files.fileExists(atPath: scratch.appendingPathComponent("Recordings").path))
+        print("Storage: uncapped history, buffered save, and Clear with Retry passed")
     }
 
-    private static func checkColdRetention(in output: URL, defaults: UserDefaults) throws {
-        let files = FileManager.default
-        let scratch = output.appendingPathComponent(UUID().uuidString)
-        defer {
-            try? files.removeItem(at: scratch)
-            defaults.removeObject(forKey: "HistoryRetention")
+    private static func lockHistory(in directory: URL) -> () -> Void {
+        var handle: OpaquePointer?
+        precondition(sqlite3_open_v2(directory.appendingPathComponent("history.sqlite3").path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        precondition(sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+        return {
+            precondition(sqlite3_exec(handle, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(handle)
         }
-        let now = Date(), sentinel = "Expired transcript retention sentinel"
-        let recent = storageFixture("Recent transcript", date: now)
-        let expired = storageFixture(sentinel, date: now.addingTimeInterval(-60 * 86_400))
-        let initial = Library(directory: scratch)
-        initial.append(expired)
-        initial.append(recent)
-        let totals = scratch.appendingPathComponent("daily-totals.json")
-        let original = try Data(contentsOf: totals), broken = Data("Malformed totals".utf8)
-        try broken.write(to: totals)
-        defaults.set(HistoryRetention.oneMonth.rawValue, forKey: "HistoryRetention")
-        let cold = AppController(libraryDirectory: scratch, isRender: true)
-        cold.loadHistory(defaults: defaults)
-        precondition(cold.historyCount == 1 && cold.historyEntry(at: 0) == recent)
-        precondition(cold.historyRetryMessage?.contains("finish history cleanup") == true)
-        cold.setHistoryRetention(.forever, defaults: defaults)
-        precondition(cold.historyRetention == .oneMonth && defaults.string(forKey: "HistoryRetention") == "oneMonth")
-        let database = scratch.appendingPathComponent("history.sqlite3")
-        let beforeRepair = try Data(contentsOf: database)
-        let totalsBeforeRepair = try Data(contentsOf: totals)
-        precondition(beforeRepair.range(of: Data(sentinel.utf8)) != nil && totalsBeforeRepair == broken)
-        try original.write(to: totals)
-        cold.setHistoryRetention(.forever, defaults: defaults)
-        precondition(cold.historyRetention == .forever && cold.historyRetryMessage == nil)
-        let reopened = Library(directory: scratch)
-        precondition(reopened.load() == [recent] && reopened.totals() == initial.totals())
-        let afterRepair = try Data(contentsOf: database)
-        let names = try files.contentsOfDirectory(atPath: scratch.path).sorted()
-        precondition(afterRepair.range(of: Data(sentinel.utf8)) == nil && names == ["daily-totals.json", "history.sqlite3"])
-        print("Cold retention: corrupt totals stayed intact, Forever was refused until the expired text was erased on disk")
     }
 
     private static func checkLiveRetention(in output: URL, now: Date, defaults: UserDefaults) throws {
@@ -1349,9 +1242,8 @@ enum RenderMode {
             let live = storageFixture("Synthetic expiry match", date: cutoff + 0.35)
             let deleted = storageFixture("Synthetic expiry undo", date: cutoff + 0.35)
             let initial = Library(directory: scratch)
-            initial.append(live)
+            initial.append(live, samples: [0.5])
             initial.append(deleted)
-            initial.keepRecording([0.5], id: live.id)
             let totals = initial.totals()
             defaults.set("oneMonth", forKey: "HistoryRetention")
             let controller = AppController(libraryDirectory: scratch, isRender: true, historyClock: { clock.withLock { $0 } })
@@ -1397,7 +1289,8 @@ enum RenderMode {
             precondition(reopened.load().isEmpty && reopened.totals() == totals)
             let database = try Data(contentsOf: scratch.appendingPathComponent("history.sqlite3"))
             precondition(database.range(of: Data(live.text.utf8)) == nil && database.range(of: Data(deleted.text.utf8)) == nil)
-            precondition(files.fileExists(atPath: initial.recordingsDirectory.path))
+            let recordings = try files.contentsOfDirectory(atPath: initial.recordingsDirectory.path)
+            precondition(recordings.isEmpty)
             if !wake {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.2))
                 frame.layoutSubtreeIfNeeded()
@@ -1409,70 +1302,6 @@ enum RenderMode {
             print(String(format: "Live %@: %.1f ms through search refresh, with cached list, Paste Last, held Undo and disk checked",
                          wake ? "wake" : "deadline", (ContinuousClock.now - started) / .milliseconds(1)))
         }
-    }
-
-    private static func checkMigrationOrdering(in output: URL, defaults: UserDefaults) throws {
-        let files = FileManager.default
-        defer { defaults.removeObject(forKey: "HistoryRetention") }
-        for mode in 0..<4 {
-            let scratch = output.appendingPathComponent(UUID().uuidString)
-            let source = scratch.appendingPathComponent("history.json")
-            defer {
-                try? files.setAttributes([.immutable: false], ofItemAtPath: source.path)
-                try? files.removeItem(at: scratch)
-            }
-            let library = Library(directory: scratch)
-            let now = Date(timeIntervalSince1970: 1_800_000_000)
-            let original = storageFixture("Original transcript", date: now.addingTimeInterval(-2))
-            let saved = storageFixture("Queued transcript", date: now.addingTimeInterval(-1))
-            let hidden = storageFixture("Private queued transcript sentinel", date: now)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode([original]).write(to: source)
-            if mode == 3 { try files.setAttributes([.immutable: true], ofItemAtPath: source.path) }
-            let controller = AppController(libraryDirectory: scratch, isRender: true)
-            controller.loadHistory(defaults: defaults, migrateInBackground: true)
-            precondition(controller.historyPreparing)
-            if mode == 1 { controller.clearHistory() }
-            controller.saveDictation(saved, now: now)
-            controller.saveRecording([0.5], id: saved.id)
-            if mode == 0 { controller.clearHistory() }
-            if mode >= 2 {
-                controller.setHistoryRetention(.oneMonth, defaults: defaults)
-                controller.setHistoryRetention(.never, defaults: defaults)
-                precondition(defaults.string(forKey: "HistoryRetention") == "never" && controller.lastTranscript.isEmpty)
-                controller.saveDictation(hidden, now: now)
-                controller.saveRecording([0.75], id: hidden.id)
-                controller.clearHistory()
-                controller.undoPendingDeletion()
-                controller.setHistoryRetention(.forever, defaults: defaults)
-            }
-            precondition(!files.fileExists(atPath: library.recordingsDirectory.path) && controller.historyPreparing)
-            runLoop { !controller.historyPreparing }
-            if mode == 3 {
-                precondition(controller.historyRetention == .never && controller.historyRetryMessage != nil)
-                let database = try Data(contentsOf: scratch.appendingPathComponent("history.sqlite3"))
-                precondition(database.range(of: Data(saved.text.utf8)) == nil && database.range(of: Data(hidden.text.utf8)) == nil)
-                precondition(!files.fileExists(atPath: library.recordingsDirectory.path))
-                try files.setAttributes([.immutable: false], ofItemAtPath: source.path)
-                controller.setHistoryRetention(.forever, defaults: defaults)
-                precondition(controller.historyRetention == .forever && controller.historyRetryMessage == nil)
-            }
-            let reopened = Library(directory: scratch)
-            precondition(reopened.load() == (mode == 1 ? [saved] : []) && !reopened.cleanupFailed)
-            precondition(reopened.totals().values.reduce(0) { $0 + $1.dictations } == (mode >= 2 ? 3 : 2))
-            precondition(!files.fileExists(atPath: source.path) && controller.pendingTranscriptDeletion == nil)
-            let wav = library.recordingsDirectory.appendingPathComponent("\(saved.id.uuidString).wav")
-            precondition(files.fileExists(atPath: wav.path) == (mode < 2))
-            if mode >= 2 {
-                precondition(controller.historyRetention == .forever && controller.lastTranscript.isEmpty)
-                let names = try files.contentsOfDirectory(atPath: scratch.path).sorted()
-                let database = try Data(contentsOf: scratch.appendingPathComponent("history.sqlite3"))
-                precondition(names == ["daily-totals.json", "history.sqlite3"])
-                for row in [original, saved, hidden] { precondition(database.range(of: Data(row.text.utf8)) == nil) }
-            }
-        }
-        print("Migration: Save then Clear, Clear then Save, queued policies, immediate Never, recordings and Undo passed on reopened storage")
     }
 
     private static func storageFixture(_ text: String, date: Date) -> TranscriptEntry {
@@ -1502,13 +1331,12 @@ enum RenderMode {
         try files.removeItem(at: dictionary)
         try savedDictionary.write(to: dictionary)
 
-        let db = scratch.appendingPathComponent("history.sqlite3")
-        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: db.path)
+        let unlock = lockHistory(in: scratch)
         precondition(controller.fixWord(in: entry, range: range, replacement: "résumé")?.hasPrefix("Saved to Dictionary") == true)
         let partial = try WordDictionaryStore(directory: scratch).load().entries
         precondition(controller.historyEntry(at: 0) == entry && polish("resume", dictionary: partial) == "résumé")
 
-        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: db.path)
+        unlock()
         precondition(controller.fixWord(in: entry, range: range, replacement: "résumé") == nil)
         let reopened = try WordDictionaryStore(directory: scratch).load().entries
         precondition(reopened == partial && Library(directory: scratch).load().first?.text == "Send the résumé.")
@@ -1636,13 +1464,12 @@ enum RenderMode {
         editor.insertText("Juniper Hill", replacementRange: editor.selectedRange())
         window.makeFirstResponder(chrome.searchField)
         precondition(controller.historyEntry(at: 0) == entry && controller.wordDictionary.isEmpty)
-        let database = scratch.appendingPathComponent("history.sqlite3").path
-        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database)
+        let unlockCorrection = lockHistory(in: scratch)
         press("Save")
         runLoop { polish("juniper hill", dictionary: controller.wordDictionary) == "Juniper Hill" }
         precondition(text.correcting && controller.historyEntry(at: 0) == entry)
         try screenshot("partial-save-narrow")
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database)
+        unlockCorrection()
         press("Save")
         let corrected = "Juniper Hill needs the resume."
         runLoop { controller.historyEntry(at: 0)?.text == corrected && row(corrected) != nil }
