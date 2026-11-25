@@ -39,7 +39,7 @@ enum RecordingPhase: Equatable {
 
 enum RecorderIssue: Equatable {
     case microphonePermissionRequired, accessibilityPermissionRequired
-    case noSpeechDetected
+    case noSpeechDetected, noSound(String)
     case recordingStartFailed, microphoneDisconnected
     case trialDeliveryFailed
     case recognitionFailed(saved: Bool)
@@ -51,6 +51,7 @@ enum RecorderIssue: Equatable {
         case .microphonePermissionRequired: "Allow microphone access."
         case .accessibilityPermissionRequired: "Allow Accessibility access."
         case .noSpeechDetected: "No speech detected."
+        case .noSound(let microphone): "No sound from \(microphone)."
         case .microphoneDisconnected: "Microphone disconnected."
         case .recordingStartFailed: "Couldn’t start the microphone."
         case .trialDeliveryFailed: "Text didn’t reach the trial editor."
@@ -132,6 +133,7 @@ final class AppController {
     @ObservationIgnored private var dictationPasteDispatched = false
     private var stopSignal: StopSignal?
     private weak var disconnectedStop: StopSignal?
+    private var recordingMicrophoneName: String?
     private var pendingDeleteResetTask: Task<Void, Never>?
     @ObservationIgnored private var deletionNoticeHeld = false
     private var pendingPhaseResetTask: Task<Void, Never>?
@@ -386,6 +388,7 @@ final class AppController {
                 dictationPasteDispatched = false
                 stopSignal = nil
                 disconnectedStop = nil
+                recordingMicrophoneName = nil
             }
             let pipeline = makeDictation(stop: stop, trialTarget: trialTarget)
             await finishDictation(pipeline, until: stop, isTrial: trialTarget != nil)
@@ -396,12 +399,16 @@ final class AppController {
                                  isTrial: Bool = false) async {
         var dictation = dictation
         var recognitionIssue: RecorderIssue?
+        var noSound = false
         let id = UUID(), privacyEpoch = recordingPrivacyEpoch
         let keptAtStart = historyRetention != .never
         let record = dictation.record
         dictation.record = { stop in
             let samples = try await record(stop)
-            return Self.hasAudibleSamples(samples) ? samples : []
+            if Self.hasAudibleSamples(samples) { return samples }
+            // Bluetooth microphones start with a moment of true silence.
+            noSound = samples.count >= 24_000
+            return []
         }
         let transcribe = dictation.transcribe
         dictation.transcribe = { samples in
@@ -420,7 +427,9 @@ final class AppController {
         do {
             guard let insertion = try await dictation.run(until: stop) else {
                 try Task.checkCancellation()
-                setRecorderIssue(disconnectedStop === stop ? .microphoneDisconnected : .noSpeechDetected)
+                if disconnectedStop === stop { setRecorderIssue(.microphoneDisconnected) }
+                else if noSound { setRecorderIssue(.noSound(recordingMicrophoneName ?? "the microphone")) }
+                else { setRecorderIssue(.noSpeechDetected) }
                 return
             }
             if Task.isCancelled { returnToIdle(); return }
@@ -631,6 +640,8 @@ final class AppController {
         var pipeline = makeDictation(trialTarget: trialTarget)
         pipeline.record = { _ in samples }
         pipeline.transcribe = recognize
+        recordingMicrophoneName = audioInput.effectiveInput?.name
+        defer { recordingMicrophoneName = nil }
         phase = .transcribing
         await finishDictation(pipeline, until: StopSignal(), isTrial: trialTarget != nil)
     }
@@ -1167,14 +1178,17 @@ final class AppController {
 
         while true {
             try Task.checkCancellation()
+            let deviceID = audioInput.prepareForRecording()
+            let microphoneName = audioInput.effectiveInput?.name
             let recorder = AudioRecorderService(
-                deviceID: audioInput.prepareForRecording(),
+                deviceID: deviceID,
                 onDeviceLost: { [weak self] in self?.recorderDeviceLost(for: stop) }
             ) { [weak self] level, duration in
                 self?.receiveRecorderMeter(level: CGFloat(level), duration: duration, for: stop)
             }
             do {
                 try await recorder.start(until: stop)
+                recordingMicrophoneName = microphoneName
                 return recorder
             } catch {
                 if error is CancellationError { throw error }

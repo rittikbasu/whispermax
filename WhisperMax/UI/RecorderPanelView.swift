@@ -3,7 +3,7 @@ import CoreText
 
 enum RecorderPanelState: Equatable {
     case hidden, listening, transcribing, gettingReady, pasted(NSImage?), copied, silence
-    case missed(Int?, recovery: Bool = false), learned(String), problem(String, action: String?)
+    case missed(Int?, recovery: Bool = false), learned(String), problem(String, action: String?), noSound(String)
 
     var label: String {
         switch self {
@@ -14,6 +14,7 @@ enum RecorderPanelState: Equatable {
         case .pasted: "Pasted"
         case .copied: "Copied"
         case .silence: RecorderIssue.noSpeechDetected.statusMessage
+        case .noSound(let microphone): RecorderIssue.noSound(microphone).statusMessage
         case .missed: "Didn't land."
         case .learned(let word): "Learned \(word)"
         case .problem(let message, _): message
@@ -22,12 +23,14 @@ enum RecorderPanelState: Equatable {
 
     var isTranscribing: Bool { self == .transcribing || self == .gettingReady }
     var hasMeter: Bool { self == .listening || isTranscribing }
+    var isWide: Bool { self == .silence || self == .copied }
 
     var action: String? {
         switch self {
         case .learned: "Undo"
         case .missed(_, true): "Copy"
         case .problem(_, let action): action
+        case .noSound: "Change"
         default: nil
         }
     }
@@ -37,6 +40,7 @@ enum RecorderPanelState: Equatable {
 /// preserves the same spacing without applying any mask to that display.
 struct RecorderPanelGeometry {
     static let shoulder: CGFloat = 8
+    static let expansion: CGFloat = 33
     let centerX: CGFloat
     let topY: CGFloat
     let width: CGFloat
@@ -59,8 +63,9 @@ struct RecorderPanelGeometry {
     }
 
     var frame: CGRect {
-        CGRect(x: centerX - width / 2 - Self.shoulder, y: topY - earHeight - 55,
-               width: width + 2 * Self.shoulder, height: earHeight + 55)
+        let halfWidth = width / 2 + Self.shoulder + Self.expansion
+        return CGRect(x: centerX - halfWidth, y: topY - earHeight - 55,
+                      width: 2 * halfWidth, height: earHeight + 55)
     }
 }
 
@@ -69,13 +74,24 @@ final class RecorderPanelView: NSView {
     override var isFlipped: Bool { true }
 
     private static let ink = NSColor(srgbRed: 0.949, green: 0.949, blue: 0.949, alpha: 1)
-    private static let meterInset = RecorderPanelGeometry.shoulder + 13
+    private static let timerGray = gray(0xB8)
+    private static let dotGray = gray(0x9A)
+    private static let secondaryGray = gray(0xA5)
+    private static let rowFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private static let timerFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
     private static let rippleDelay: TimeInterval = 0.12
+    private static let silenceSettle: TimeInterval = 0.25
+    private static let shakeDuration: TimeInterval = 0.45
+
+    private static func gray(_ byte: UInt8) -> NSColor {
+        let value = CGFloat(byte) / 255
+        return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)
+    }
+
     private final class NoticeButton: NSButton {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func draw(_ dirtyRect: NSRect) {}
     }
-    private static let buttonFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     private let noticeButton = NoticeButton()
     var button: NSButton { noticeButton }
     var onAction: (() -> Void)?
@@ -108,6 +124,7 @@ final class RecorderPanelView: NSView {
         let level: CGFloat
         let elapsed: TimeInterval
         let ownsCopy: Bool
+        var inset: CGFloat
         var alpha: CGFloat
     }
     private struct Cue {
@@ -126,6 +143,7 @@ final class RecorderPanelView: NSView {
     private var fadeDuration: TimeInterval = 0.14
     private var age: Double { max(0, now - changedAt) }
     private var fraction: CGFloat { min(1, age / duration) }
+    private var baseLeft: CGFloat { bounds.midX - geometry.width / 2 }
     private var successDelay: TimeInterval {
         guard !reduceMotion else { return 0 }
         switch state {
@@ -151,8 +169,16 @@ final class RecorderPanelView: NSView {
     }
 
     private func room(for state: RecorderPanelState) -> CGFloat {
-        let target = size(for: state)
+        let target = size(for: state == .silence ? .transcribing : state)
         return max(0, min((size.width - target.width + 22) / 20, (size.height - target.height + 10) / 8))
+    }
+
+    private func rowInset(for item: RecorderPanelState) -> CGFloat {
+        let expansion = RecorderPanelGeometry.expansion
+        let followsSilence = item == .silence || (!reduceMotion && state == .silence && item.isTranscribing)
+        guard item.isWide || followsSilence else { return 13 }
+        let outset = reduceMotion ? expansion : max(0, size.width - geometry.width) / 2
+        return 13 - outset * (followsSilence ? 1 - 2 / expansion : 1)
     }
 
     private var incomingAlpha: CGFloat {
@@ -170,6 +196,9 @@ final class RecorderPanelView: NSView {
         var layers = outgoing.compactMap { sample -> Content? in
             var item = sample
             item.alpha *= 1 - fade
+            if !reduceMotion, state == .silence, item.state.isTranscribing {
+                item.inset = rowInset(for: item.state)
+            }
             if !reduceMotion { item.alpha = min(item.alpha, room(for: item.state)) }
             return item.alpha > 0 ? item : nil
         }
@@ -178,7 +207,7 @@ final class RecorderPanelView: NSView {
             let meterTime = (state.isTranscribing ? transcribingAt : now) - listeningAt
             layers.append(Content(state: state, age: state.isTranscribing ? now - transcribingAt : age,
                                   listeningTime: meterTime, level: level,
-                                  elapsed: elapsed, ownsCopy: stillOwnsCopy, alpha: alpha))
+                                  elapsed: elapsed, ownsCopy: stillOwnsCopy, inset: rowInset(for: state), alpha: alpha))
         }
         return layers
     }
@@ -189,7 +218,7 @@ final class RecorderPanelView: NSView {
             cue.opacity *= 1 - fade
             return cue
         }
-        let meterX = Self.meterInset + 1.75
+        let meterX = baseLeft + 14.75
         let safeX = (bounds.width - geometry.cutoutWidth) / 2 - (geometry.cutoutWidth > 0 ? 4 : 7)
         let anchoredX = geometry.cutoutWidth > 0 ? safeX : bounds.midX
         let x = reduceMotion ? anchoredX : max(meterX, min(safeX, bounds.midX - size.width / 2 + 7))
@@ -224,7 +253,8 @@ final class RecorderPanelView: NSView {
         if next.isTranscribing, !state.isTranscribing { transcribingAt = time }
         state = next
         changedAt = time
-        fadeDuration = reduceMotion ? duration : (successDelay > 0 ? successDelay : 0.14)
+        let normalFade = next == .silence ? Self.silenceSettle : (successDelay > 0 ? successDelay : 0.14)
+        fadeDuration = reduceMotion ? duration : normalFade
         if next == .listening {
             listeningAt = time
             entryCueOpacity = 1
@@ -248,8 +278,8 @@ final class RecorderPanelView: NSView {
             button.setAccessibilityElement(showAction)
         }
         needsDisplay = true
-        if fraction == 1 { outgoing.removeAll(); outgoingCue = nil }
-        return fraction < 1 || (!reduceMotion && state.hasMeter)
+        if fraction == 1, fade == 1 { outgoing.removeAll(); outgoingCue = nil }
+        return fraction < 1 || (!reduceMotion && (state.hasMeter || (state == .silence && age < Self.silenceSettle + Self.shakeDuration)))
     }
 
     var canHitButton: Bool { !button.isHidden }
@@ -281,18 +311,16 @@ final class RecorderPanelView: NSView {
     private func size(for state: RecorderPanelState) -> CGSize {
         switch state {
         case .hidden: CGSize(width: geometry.cutoutWidth, height: geometry.cutoutWidth > 0 ? geometry.earHeight : 0)
-        case .silence:
-            CGSize(width: geometry.cutoutWidth > 0 ? geometry.width : 152,
-                   height: geometry.cutoutWidth > 0 ? geometry.earHeight + 30 : 28)
-        case .learned, .problem, .missed: CGSize(width: geometry.width, height: geometry.earHeight + 35)
+        case .silence, .copied: CGSize(width: geometry.width + 2 * RecorderPanelGeometry.expansion, height: geometry.earHeight)
+        case .learned, .problem, .missed, .noSound: CGSize(width: geometry.width, height: geometry.earHeight + 35)
         case .gettingReady: CGSize(width: geometry.width, height: geometry.earHeight + 25)
         default: CGSize(width: geometry.width, height: geometry.earHeight)
         }
     }
 
     private func actionFrame(for action: String) -> CGRect {
-        let width = ceil(Self.lineWidth(Self.textLine(action, font: Self.buttonFont))) + 18
-        return CGRect(x: geometry.frame.width - RecorderPanelGeometry.shoulder - 15 - width,
+        let width = ceil(Self.lineWidth(Self.textLine(action, font: Self.rowFont))) + 18
+        return CGRect(x: geometry.frame.width / 2 + geometry.width / 2 - 15 - width,
                       y: geometry.earHeight + 2, width: width, height: 21)
     }
 
@@ -380,11 +408,20 @@ final class RecorderPanelView: NSView {
         }
         let item = content.state
         let midY = geometry.earHeight / 2
-        let x = Self.meterInset
+        let x = baseLeft + content.inset
         let right = bounds.width - x
         let symbol = CGRect(x: x, y: midY - 7.5, width: 15, height: 15)
-        let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
         let age = content.age
+        func drawTimer(inset: CGFloat = 0) {
+            let total = Int(content.elapsed.rounded(.down))
+            let timer = String(format: "%d:%02d", total / 60, total % 60)
+            drawText(timer, at: right - inset, midY: midY, font: Self.timerFont,
+                     color: increaseContrast ? Self.ink : Self.timerGray, trailing: true)
+        }
+        func drawDots(offset: CGFloat = 0) {
+            drawRecorderMeter(at: CGPoint(x: x + offset, y: midY), level: 0, listeningTime: 0,
+                             transitionTime: 0, rippling: false, reduced: false, color: Self.dotGray)
+        }
         switch item {
         case .listening, .transcribing, .gettingReady:
             let rippleTime = age - Self.rippleDelay
@@ -392,10 +429,7 @@ final class RecorderPanelView: NSView {
                              listeningTime: content.listeningTime, transitionTime: max(0, rippleTime),
                              rippling: item.isTranscribing && (reduceMotion || rippleTime > 0),
                              reduced: reduceMotion, color: Self.ink)
-            let total = Int(content.elapsed.rounded(.down))
-            let timer = String(format: "%d:%02d", total / 60, total % 60)
-            drawText(timer, at: right, midY: midY, font: mono,
-                     color: Self.ink.withAlphaComponent(increaseContrast ? 1 : 0.68), trailing: true)
+            drawTimer()
             if item == .gettingReady {
                 drawText(item.label, at: x, midY: geometry.earHeight + 10, font: .systemFont(ofSize: 12),
                          color: Self.ink.withAlphaComponent(increaseContrast ? 1 : 0.68))
@@ -406,21 +440,30 @@ final class RecorderPanelView: NSView {
                 icon?.draw(in: CGRect(x: right - 15, y: symbol.minY, width: 15, height: 15),
                            from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             } else {
-                drawText("Copied", at: right + 5, midY: midY, font: .systemFont(ofSize: 10.5, weight: .medium), trailing: true)
+                drawText("Copied", at: right - 2, midY: midY, font: Self.rowFont, trailing: true)
             }
         case .silence:
-            let font = NSFont.systemFont(ofSize: 12.5)
-            let line = Self.textLine(item.label, font: font)
-            let mid = geometry.cutoutWidth > 0 ? geometry.earHeight + 15 : midY
-            Self.drawLine(line, at: (bounds.width - Self.lineWidth(line)) / 2, midY: mid, font: font)
-        case .learned, .missed, .problem:
+            let shake = max(0, min(1, (age - Self.silenceSettle) / Self.shakeDuration))
+            drawDots(offset: reduceMotion ? 0 : sin(shake * 4 * .pi) * 4 * (1 - shake))
+            let reveal = min(1, max(0, (age - 0.10) / (reduceMotion ? 0.05 : 0.15)))
+            let line = Self.textLine("No speech", font: Self.rowFont, color: Self.ink.withAlphaComponent(reveal))
+            let width = Self.lineWidth(line)
+            // Keep the whole phrase in the ear as it widens around the fixed cutout.
+            let textX = max(right - width, bounds.midX + geometry.cutoutWidth / 2 + 1)
+            if textX + width <= right + 10 {
+                Self.drawLine(line, at: textX, midY: midY, font: Self.rowFont)
+            }
+        case .learned, .missed, .problem, .noSound:
             if case .learned = item {
                 let star = NSImage(systemSymbolName: "star", accessibilityDescription: nil)?
                     .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))?
                     .withSymbolConfiguration(.init(paletteColors: [Self.ink]))
                 star?.draw(in: symbol, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            } else if case .noSound = item {
+                drawDots(offset: 2)
+                drawTimer(inset: 2)
             } else {
-                drawText("!", at: x + 1, midY: midY, font: mono)
+                drawText("!", at: x + 1, midY: midY, font: .monospacedSystemFont(ofSize: 11, weight: .medium))
             }
             let left = x + 2
             var available = right - 2 - left
@@ -428,8 +471,8 @@ final class RecorderPanelView: NSView {
                 let frame = actionFrame(for: action)
                 NSColor(white: increaseContrast ? 0.26 : 0.12, alpha: 1).setFill()
                 NSBezierPath(roundedRect: frame, xRadius: 10.5, yRadius: 10.5).fill()
-                let line = Self.textLine(action, font: Self.buttonFont)
-                Self.drawLine(line, at: frame.midX - Self.lineWidth(line) / 2, midY: frame.midY, font: Self.buttonFont)
+                let line = Self.textLine(action, font: Self.rowFont)
+                Self.drawLine(line, at: frame.midX - Self.lineWidth(line) / 2, midY: frame.midY, font: Self.rowFont)
                 available = frame.minX - 10 - left
             }
             let font = NSFont.systemFont(ofSize: 12.5)
@@ -441,6 +484,13 @@ final class RecorderPanelView: NSView {
                 Self.drawLine(line, at: left, midY: mid, font: font)
                 drawText(word, at: left + prefix, midY: mid, font: .systemFont(ofSize: 12.5, weight: .semibold),
                          width: available - prefix)
+            } else if case .noSound(let name) = item {
+                let lead = Self.textLine("No sound ", font: Self.rowFont)
+                let prefix = Self.lineWidth(lead)
+                Self.drawLine(lead, at: left, midY: mid, font: Self.rowFont)
+                drawText("from \(name)", at: left + prefix, midY: mid, font: .systemFont(ofSize: 12),
+                         color: increaseContrast ? Self.ink : Self.secondaryGray,
+                         width: available - prefix, truncation: .middle)
             } else {
                 drawText(item.label, at: left, midY: mid, font: font, width: available)
             }
@@ -454,12 +504,12 @@ final class RecorderPanelView: NSView {
     }
 
     private func drawText(_ value: String, at x: CGFloat, midY: CGFloat, font: NSFont, color: NSColor = ink,
-                          trailing: Bool = false, width: CGFloat? = nil) {
+                          trailing: Bool = false, width: CGFloat? = nil, truncation: CTLineTruncationType = .end) {
         let line = Self.textLine(value, font: font, color: color)
         let length = Self.lineWidth(line)
         if let width, width < length {
             guard width > 0, let truncated = CTLineCreateTruncatedLine(
-                line, width, .end, Self.textLine("…", font: font, color: color)) else { return }
+                line, width, truncation, Self.textLine("…", font: font, color: color)) else { return }
             Self.drawLine(truncated, at: x, midY: midY, font: font)
         } else {
             Self.drawLine(line, at: trailing ? x - length : x, midY: midY, font: font)

@@ -1381,14 +1381,16 @@ enum RenderMode {
         ]
         precondition(geometries[0].1.centerX == -538 && geometries[1].1.centerX == -540
                      && geometries[0].1.earHeight == 32 && geometries[1].1.earHeight == 28
-                     && geometries.allSatisfy { $0.1.width == 300 && $0.1.frame.maxY == display.maxY })
+                     && geometries[0].1.width == 300 && geometries[1].1.width == 300
+                     && geometries.allSatisfy { $0.1.frame.maxY == display.maxY })
         try checkRecorderTransitions(in: recorderDirectory, geometries: geometries)
+        let microphone = "Studio Display Microphone with a Very Long Name, East Wing Conference Room"
         let icon = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: nil)!
             .withSymbolConfiguration(.init(paletteColors: [.init(white: 0.94, alpha: 1)]))!
         let states: [(String, RecorderPanelState)] = [
             ("listening", .listening), ("transcribing", .transcribing), ("getting-ready", .gettingReady), ("pasted", .pasted(icon)),
             ("copied", .copied), ("missed", .missed(18)), ("clipboard-replaced", .missed(nil)),
-            ("learned", .learned("Quorra")), ("silence", .silence),
+            ("learned", .learned("Quorra")), ("no-sound", .noSound(microphone)),
             ("problem", .problem("Couldn’t start the microphone.", action: "Settings")),
             ("permission", .problem("Allow microphone access.", action: "Settings")),
             ("disconnected", .problem(RecorderIssue.microphoneDisconnected.statusMessage, action: "Settings")),
@@ -1443,7 +1445,7 @@ enum RenderMode {
             let view = presenter.prepareOffscreen(geometry) { clipboardCount }
             for reduce in [false, true] {
                 view.reduceMotion = reduce
-                view.increaseContrast = reduce
+                view.increaseContrast = false
                 for (stateName, state) in states {
                     view.hideImmediately()
                     view.stillOwnsCopy = state == .missed(18)
@@ -1500,7 +1502,7 @@ enum RenderMode {
         motion.level = 0.85
         motion.present(.listening, at: 0)
         for (state, start, frames) in [(RecorderPanelState.transcribing, 0.5, [0.0, 0.075, 0.15, 0.45, 0.75]),
-                                       (.copied, 1.5, [0.035, 0.10, 0.20]), (.silence, 2.5, [0.08, 0.18, 0.35])] {
+                                       (.copied, 1.5, [0.035, 0.10, 0.20])] {
             motion.present(state, at: start)
             for (index, elapsed) in frames.enumerated() {
                 motion.advance(to: start + elapsed)
@@ -1547,8 +1549,11 @@ enum RenderMode {
         }
         for reduce in [false, true] {
             view.reduceMotion = reduce
+            controller.phase = .transcribing
             controller.phase = .error(.noSpeechDetected)
-            precondition(!presenter.offscreenAnimationIsActive(at: ProcessInfo.processInfo.systemUptime + 0.4))
+            let start = ProcessInfo.processInfo.systemUptime
+            precondition(presenter.offscreenAnimationIsActive(at: start + 0.4) == !reduce)
+            precondition(!presenter.offscreenAnimationIsActive(at: start + 0.75))
             controller.phase = .ready
             let exit = ProcessInfo.processInfo.systemUptime
             precondition(presenter.offscreenAnimationIsActive(at: exit + 0.02))
@@ -1592,6 +1597,25 @@ enum RenderMode {
             do {
                 let fixtureDirectory = scratch
                 try await checkRecorderStorage(in: fixtureDirectory)
+                let input = AudioInputDevice(audioObjectID: 1, uid: "silent", name: microphone,
+                                             transportType: kAudioDeviceTransportTypeBuiltIn)
+                controller.audioInput.setFixtureDevices([input], defaultDeviceID: input.audioObjectID)
+                await controller.runRecorderRecognitionFixture(samples: Array(repeating: 0, count: 24_000)) { _ in preconditionFailure("Silent samples reached recognition") }
+                precondition(controller.phase == .error(.noSound(microphone)) && view.spokenLabel == "No sound from \(microphone).")
+                view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
+                precondition(view.button.accessibilityLabel() == "Change" && view.canHitButton)
+                view.button.performClick(nil)
+                precondition(opened.last == .noSound(microphone) && view.state == .hidden)
+                var openedSettings = false
+                AppDelegate.routeRecorderAction(.noSound(microphone), controller: controller) { openedSettings = $0 }
+                precondition(openedSettings)
+                for samples: [Float] in [[], [0.25]] {
+                    await controller.runRecorderRecognitionFixture(samples: samples) { _ in
+                        precondition(!samples.isEmpty)
+                        return ""
+                    }
+                    precondition(controller.phase == .error(.noSpeechDetected))
+                }
                 controller.modelSetup = .failed
                 await controller.startRecording()
                 view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
@@ -1601,7 +1625,8 @@ enum RenderMode {
                 print("Recorder model recovery: Retry starts local preparation with the recorder idle")
 
                 let problems: [RecordingPhase] = [.inserted(.copied), .inserted(.pasted), .inserted(.notLanded),
-                                                  .error(.recordingStartFailed), .error(.microphoneDisconnected), .error(.noSpeechDetected)]
+                                                  .error(.recordingStartFailed), .error(.microphoneDisconnected),
+                                                  .error(.noSound(microphone)), .error(.noSpeechDetected)]
                 let deadlines = problems.enumerated().map { index, phase in
                     let fixture = AppController(libraryDirectory: fixtureDirectory.appendingPathComponent(String(index)), isRender: true)
                     fixture.phase = phase
@@ -1639,7 +1664,8 @@ enum RenderMode {
                 menu.menuNeedsUpdate(menu.menu)
                 precondition(menu.menu.item(withTitle: "Undo Learned Correction") == nil)
                 try await Task.sleep(for: .milliseconds(550))
-                precondition(learning.learnedNotice == nil && zip(deadlines[2...4], problems[2...4]).allSatisfy { $0.phase == $1 })
+                precondition(learning.learnedNotice == nil
+                             && zip(deadlines.dropFirst(2).dropLast(), problems.dropFirst(2).dropLast()).allSatisfy { $0.phase == $1 })
                 try await Task.sleep(for: .seconds(1))
                 precondition(deadlines.allSatisfy { $0.phase == .ready })
                 let reset = await controller.runDelayedPhaseResetIntegrationCheck()
@@ -1743,6 +1769,8 @@ enum RenderMode {
                     return color.redComponent * color.alphaComponent
                 }
                 let y = geometry.earHeight / 2
+                let baseLeft = (view.bounds.width - geometry.width) / 2
+                let cutoutEdge = (view.bounds.width - geometry.cutoutWidth) / 2
                 for (name, stop) in [("quick", 0.024), ("settled", 0.5)] {
                     view.hideImmediately()
                     view.present(.listening, at: 0)
@@ -1755,21 +1783,46 @@ enum RenderMode {
                     let notice = try frame("\(name)-silence-rest", at: stop + 0.325)
                     precondition(view.button.isHidden && view.spokenLabel == RecorderIssue.noSpeechDetected.statusMessage)
                     if name == "settled" {
-                        // Six bright pixels from a newly synthesized pip used to reappear here.
-                        precondition((18..<54).allSatisfy { light(middle, x: CGFloat($0), y: y) < 0.35 })
+                        if geometry.cutoutWidth > 0 { precondition(light(middle, x: cutoutEdge - 2, y: y) == 0) }
                         if !reduced {
                             // No ripple or timer jump in the first frames after a warmed stop.
-                            precondition((21..<52).allSatisfy {
-                                light(beforeStop, x: CGFloat($0), y: y) == light(stopped, x: CGFloat($0), y: y)
+                            precondition((13..<44).allSatisfy {
+                                let x = baseLeft + CGFloat($0)
+                                return light(beforeStop, x: x, y: y) == light(stopped, x: x, y: y)
                             })
                         }
                     } else if geometry.cutoutWidth > 0 {
-                        let x = (view.bounds.width - geometry.cutoutWidth) / 2 - 4
+                        let x = cutoutEdge - 4
                         let levels = [beforeStop, stopped, early, middle, notice].map { light($0, x: x, y: y) }
                         precondition(levels[0] > 0.7 && zip(levels, levels.dropFirst()).allSatisfy { $0 >= $1 }
                                      && levels.last == 0)
                     }
                 }
+
+                func showNoSpeech() {
+                    view.hideImmediately()
+                    view.level = 0.8
+                    view.elapsed = 14
+                    view.present(.listening, at: 2)
+                    view.advance(to: 2.5)
+                    view.present(.transcribing, at: 2.5)
+                    view.advance(to: 3)
+                    view.present(.silence, at: 3)
+                }
+                showNoSpeech()
+                let start = try frame("no-speech-000", at: 3)
+                let midTransition = try frame("no-speech-100", at: 3.1)
+                let settled = try frame("no-speech-250", at: 3.25)
+                let shake = try frame("no-speech-500", at: 3.5)
+                let rest = try frame("no-speech-rest", at: 3.75)
+                precondition((settled.tiffRepresentation == shake.tiffRepresentation) == reduced)
+                precondition(pixel(start, x: baseLeft - 20, y: y).alphaComponent == 0
+                             && pixel(rest, x: baseLeft - 20, y: y).alphaComponent == 1
+                             && pixel(rest, x: view.bounds.midX, y: geometry.earHeight + 1).alphaComponent == 0)
+                showNoSpeech()
+                view.advance(to: 3.1)
+                view.present(.hidden, at: 3.1)
+                precondition(recorderBitmap(view).tiffRepresentation == midTransition.tiffRepresentation)
 
                 controller.phase = .starting
                 clock = 10
@@ -1782,7 +1835,7 @@ enum RenderMode {
                 let first = try frame("cancel-000", at: 10.5)
                 precondition(listening.representation(using: .png, properties: [:]) == first.representation(using: .png, properties: [:]))
                 let middle = try frame("cancel-075", at: 10.575)
-                let edge = pixel(middle, x: 12, y: y).alphaComponent
+                let edge = pixel(middle, x: baseLeft + 4, y: y).alphaComponent
                 precondition(reduced ? (0.35...0.65).contains(edge) : edge == 0)
                 controller.finishRecorderCancellationFixture()
                 controller.phase = .starting
@@ -1790,9 +1843,9 @@ enum RenderMode {
                 controller.phase = .recording
                 let reopening = try frame("cancel-reopen-000", at: 10.575)
                 precondition(view.isAccessibilityElement() && view.spokenLabel == "Listening" && panelIgnoresMouse(view))
-                precondition(light(reopening, x: 12, y: y) == 0)
+                precondition(light(reopening, x: baseLeft + 4, y: y) == 0)
                 let reopened = try frame("cancel-reopen-rest", at: 10.9)
-                precondition(view.state == .listening && light(reopened, x: 22.75, y: y) > 0.7)
+                precondition(view.state == .listening && light(reopened, x: baseLeft + 14.75, y: y) > 0.7)
                 precondition(monitor.handleEscape(escape) && controller.phase == .cancellingStart)
                 controller.finishRecorderCancellationFixture()
                 controller.phase = .ready

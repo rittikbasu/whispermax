@@ -65,6 +65,7 @@ final class RecorderPanelController: NSObject {
         case .inserted(.notLanded): next = .missed(controller.missedCopyChangeCount, recovery: controller.recorderRecoveryText != nil)
         case .inserted(.notSent): next = .hidden
         case .error(.noSpeechDetected): next = .silence
+        case .error(.noSound(let microphone)): next = .noSound(microphone)
         case .error(let issue):
             let action: String?
             switch issue {
@@ -148,7 +149,7 @@ final class RecorderPanelController: NSObject {
             controller.undoLearnedCorrection()
         case .missed:
             controller.copyRecorderRecovery()
-        case .problem:
+        case .problem, .noSound:
             guard view.state.action != nil, case .error(let issue) = controller.phase else { return }
             if case .unsent = issue, controller.recorderRecoveryText != nil {
                 controller.copyRecorderRecovery()
