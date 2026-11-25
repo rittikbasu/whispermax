@@ -114,11 +114,11 @@ struct HistoryPage: View {
                 .accessibilityHidden(awaitingSearch)
                 .frame(maxWidth: WindowStyle.width, alignment: .leading)
                 .padding(.horizontal, 24)
-                .padding(.top, 14)
                 .padding(.bottom, 36)
                 .frame(maxWidth: .infinity, alignment: .top)
                 .background(PageScrollVisibility())
             }
+            .contentMargins(.top, 14, for: .scrollContent)
             .windowScrollFade()
             .onChange(of: rows) {
                 scroll.scrollTo(anchor.0, anchor: anchor.1)

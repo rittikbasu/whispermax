@@ -54,6 +54,7 @@ struct SettingsPage: View {
                     .labelsHidden()
                     .buttonStyle(.borderless)
                     .fixedSize()
+                    .padding(.trailing, -6)
                 }
                 Button("Clear history…") { confirmClear = true }
                     .buttonStyle(.plain)
@@ -157,6 +158,7 @@ struct SettingsPage: View {
         .labelsHidden()
         .buttonStyle(.borderless)
         .frame(maxWidth: 190, alignment: .trailing)
+        .padding(.trailing, -6)
     }
 
     private func row<Control: View>(_ title: String, _ detail: String? = nil, @ViewBuilder control: () -> Control) -> some View {

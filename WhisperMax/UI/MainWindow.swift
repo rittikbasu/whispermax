@@ -254,6 +254,7 @@ private struct SearchInput: View {
         TextField(label, text: $query, prompt: Text(label).foregroundStyle(WindowStyle.tertiary))
             .labelsHidden()
             .textFieldStyle(.plain)
+            .tint(WindowStyle.filled)
             .foregroundStyle(WindowStyle.primary)
             .autocorrectionDisabled()
             .focused($focused)

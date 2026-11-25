@@ -463,7 +463,7 @@ final class RecorderPanelView: NSView {
                 drawDots(offset: 2)
                 drawTimer(inset: 2)
             } else {
-                drawText("!", at: x + 1, midY: midY, font: .monospacedSystemFont(ofSize: 11, weight: .medium))
+                drawText("!", at: x + 1, midY: midY, font: Self.rowFont)
             }
             let left = x + 2
             var available = right - 2 - left
@@ -488,9 +488,9 @@ final class RecorderPanelView: NSView {
                 let lead = Self.textLine("No sound ", font: Self.rowFont)
                 let prefix = Self.lineWidth(lead)
                 Self.drawLine(lead, at: left, midY: mid, font: Self.rowFont)
-                drawText("from \(name)", at: left + prefix, midY: mid, font: .systemFont(ofSize: 12),
+                drawText("from \(name.replacingOccurrences(of: " Microphone", with: ""))", at: left + prefix, midY: mid, font: .systemFont(ofSize: 12),
                          color: increaseContrast ? Self.ink : Self.secondaryGray,
-                         width: available - prefix, truncation: .middle)
+                         width: available - prefix)
             } else {
                 drawText(item.label, at: left, midY: mid, font: font, width: available)
             }
@@ -504,12 +504,12 @@ final class RecorderPanelView: NSView {
     }
 
     private func drawText(_ value: String, at x: CGFloat, midY: CGFloat, font: NSFont, color: NSColor = ink,
-                          trailing: Bool = false, width: CGFloat? = nil, truncation: CTLineTruncationType = .end) {
+                          trailing: Bool = false, width: CGFloat? = nil) {
         let line = Self.textLine(value, font: font, color: color)
         let length = Self.lineWidth(line)
         if let width, width < length {
             guard width > 0, let truncated = CTLineCreateTruncatedLine(
-                line, width, truncation, Self.textLine("…", font: font, color: color)) else { return }
+                line, width, .end, Self.textLine("…", font: font, color: color)) else { return }
             Self.drawLine(truncated, at: x, midY: midY, font: font)
         } else {
             Self.drawLine(line, at: trailing ? x - length : x, midY: midY, font: font)

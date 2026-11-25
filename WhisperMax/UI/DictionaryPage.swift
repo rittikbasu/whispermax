@@ -65,7 +65,6 @@ struct DictionaryPage: View {
             }
             .frame(maxWidth: WindowStyle.width, alignment: .leading)
             .padding(.horizontal, 24)
-            .padding(.top, 14)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity)
             .background(PageScrollVisibility())
@@ -74,6 +73,7 @@ struct DictionaryPage: View {
         .onChange(of: query) {
             if !query.isEmpty { position.scrollTo(edge: .top) }
         }
+        .contentMargins(.top, 14, for: .scrollContent)
         .windowScrollFade()
         .onAppear {
             if draft == nil, let openEntry, let entry = controller.wordDictionary.first(where: { $0.id == openEntry }) {
