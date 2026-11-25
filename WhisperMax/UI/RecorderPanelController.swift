@@ -53,10 +53,10 @@ final class RecorderPanelController: NSObject {
         let next: RecorderPanelState
         switch phase {
         case .starting, .cancellingStart: next = .hidden
-        case .ready, .loadingModel:
+        case .ready:
             next = controller.learnedNotice.map { .learned($0.pair.preferred) } ?? .hidden
         case .recording: next = .listening
-        case .transcribing: next = .transcribing
+        case .transcribing: next = controller.waitingForModel ? .gettingReady : .transcribing
         case .inserted(.pasted): next = .pasted(controller.insertionTargetIcon)
         case .inserted(.copied): next = .copied
         case .inserted(.notLanded): next = .missed(controller.missedCopyChangeCount, recovery: controller.recorderRecoveryText != nil)

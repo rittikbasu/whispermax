@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 
 enum RecorderPanelState: Equatable {
-    case hidden, listening, transcribing, pasted(NSImage?), copied, silence
+    case hidden, listening, transcribing, gettingReady, pasted(NSImage?), copied, silence
     case missed(Int?, recovery: Bool = false), learned(String), problem(String, action: String?)
 
     var label: String {
@@ -10,6 +10,7 @@ enum RecorderPanelState: Equatable {
         case .hidden: ""
         case .listening: "Listening"
         case .transcribing: "Transcribing"
+        case .gettingReady: "Getting ready…"
         case .pasted: "Pasted"
         case .copied: "Copied"
         case .silence: RecorderIssue.noSpeechDetected.statusMessage
@@ -19,7 +20,8 @@ enum RecorderPanelState: Equatable {
         }
     }
 
-    var hasMeter: Bool { self == .listening || self == .transcribing }
+    var isTranscribing: Bool { self == .transcribing || self == .gettingReady }
+    var hasMeter: Bool { self == .listening || isTranscribing }
 
     var action: String? {
         switch self {
@@ -118,6 +120,7 @@ final class RecorderPanelView: NSView {
     private var now: TimeInterval = 0
     private var changedAt: TimeInterval = 0
     private var listeningAt: TimeInterval = 0
+    private var transcribingAt: TimeInterval = 0
     private var fromSize: CGSize = .zero
     private var duration: TimeInterval = 0.27
     private var fadeDuration: TimeInterval = 0.14
@@ -156,8 +159,8 @@ final class RecorderPanelView: NSView {
         // If stop interrupted the opening, don't bring in a second meter before
         // the result arrives. An already visible meter continues straight through.
         guard !reduceMotion else { return fade }
-        if state == .transcribing, !outgoing.contains(where: { $0.state == .listening }) {
-            return min(room(for: state), max(0, min(1, (age - Self.rippleDelay) / fadeDuration)))
+        if state.isTranscribing, !outgoing.contains(where: { $0.state == .listening || $0.state.isTranscribing }) {
+            return min(room(for: state), max(0, min(1, (now - transcribingAt - Self.rippleDelay) / fadeDuration)))
         }
         let arrival = successDelay > 0 ? min(1, max(0, (age - successDelay) / 0.075)) : fade
         return min(arrival, room(for: state))
@@ -172,8 +175,9 @@ final class RecorderPanelView: NSView {
         }
         let alpha = incomingAlpha
         if state != .hidden, alpha > 0 {
-            let meterTime = (state == .transcribing ? changedAt : now) - listeningAt
-            layers.append(Content(state: state, age: age, listeningTime: meterTime, level: level,
+            let meterTime = (state.isTranscribing ? transcribingAt : now) - listeningAt
+            layers.append(Content(state: state, age: state.isTranscribing ? now - transcribingAt : age,
+                                  listeningTime: meterTime, level: level,
                                   elapsed: elapsed, ownsCopy: stillOwnsCopy, alpha: alpha))
         }
         return layers
@@ -217,6 +221,7 @@ final class RecorderPanelView: NSView {
             : CGSize(width: 18, height: 5)
         let target = size(for: next)
         duration = reduceMotion ? 0.15 : (next == .hidden || target.height < currentSize.height ? 0.21 : 0.275)
+        if next.isTranscribing, !state.isTranscribing { transcribingAt = time }
         state = next
         changedAt = time
         fadeDuration = reduceMotion ? duration : (successDelay > 0 ? successDelay : 0.14)
@@ -280,6 +285,7 @@ final class RecorderPanelView: NSView {
             CGSize(width: geometry.cutoutWidth > 0 ? geometry.width : 152,
                    height: geometry.cutoutWidth > 0 ? geometry.earHeight + 30 : 28)
         case .learned, .problem, .missed: CGSize(width: geometry.width, height: geometry.earHeight + 35)
+        case .gettingReady: CGSize(width: geometry.width, height: geometry.earHeight + 25)
         default: CGSize(width: geometry.width, height: geometry.earHeight)
         }
     }
@@ -380,16 +386,20 @@ final class RecorderPanelView: NSView {
         let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
         let age = content.age
         switch item {
-        case .listening, .transcribing:
+        case .listening, .transcribing, .gettingReady:
             let rippleTime = age - Self.rippleDelay
             drawRecorderMeter(at: CGPoint(x: x, y: midY), level: content.level,
                              listeningTime: content.listeningTime, transitionTime: max(0, rippleTime),
-                             rippling: item == .transcribing && (reduceMotion || rippleTime > 0),
+                             rippling: item.isTranscribing && (reduceMotion || rippleTime > 0),
                              reduced: reduceMotion, color: Self.ink)
             let total = Int(content.elapsed.rounded(.down))
             let timer = String(format: "%d:%02d", total / 60, total % 60)
             drawText(timer, at: right, midY: midY, font: mono,
                      color: Self.ink.withAlphaComponent(increaseContrast ? 1 : 0.68), trailing: true)
+            if item == .gettingReady {
+                drawText(item.label, at: x, midY: geometry.earHeight + 10, font: .systemFont(ofSize: 12),
+                         color: Self.ink.withAlphaComponent(increaseContrast ? 1 : 0.68))
+            }
         case .pasted, .copied:
             drawRecorderTick(in: symbol, progress: reduceMotion ? 1 : min(1, (age - 0.075) / 0.20), color: Self.ink)
             if case .pasted(let icon) = item {

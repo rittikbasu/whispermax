@@ -13,6 +13,7 @@ actor FluidSpeechProEngine {
 
     private let modelURL: URL
     private var manager: AsrManager?
+    private var lastInferenceFinished = ContinuousClock.now
 
     init(modelURL: URL) {
         self.modelURL = modelURL
@@ -42,8 +43,15 @@ actor FluidSpeechProEngine {
         try await asrManager.initialize(models: models)
         try Task.checkCancellation()
         _ = try await asrManager.transcribe(Self.warmUpSamples, source: .microphone)
+        lastInferenceFinished = .now
         try Task.checkCancellation()
         manager = asrManager
+    }
+
+    func warmUpIfIdle() async throws {
+        guard let manager, ContinuousClock.now - lastInferenceFinished > .seconds(30) else { return }
+        defer { lastInferenceFinished = .now }
+        _ = try await manager.transcribe(Self.warmUpSamples, source: .microphone)
     }
 
     func transcribe(samples: [Float]) async throws -> (text: String, inferenceDuration: TimeInterval) {
@@ -54,6 +62,7 @@ actor FluidSpeechProEngine {
             ? samples + Array(repeating: 0, count: 16_000 - samples.count)
             : samples
         let startedAt = DispatchTime.now().uptimeNanoseconds
+        defer { lastInferenceFinished = .now }
         let result = try await manager.transcribe(paddedSamples, source: .microphone)
         try Task.checkCancellation()
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000_000

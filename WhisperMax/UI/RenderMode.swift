@@ -1207,6 +1207,9 @@ enum RenderMode {
         let normal = ["Start Dictating", "Paste Last Transcript", mic, "Open whispermax", "Settings…", "Quit"]
         bar.menuNeedsUpdate(menu)
         precondition(titles() == normal)
+        controller.modelSetup = .preparing
+        bar.menuNeedsUpdate(menu)
+        precondition(menu.items[0].isEnabled)
         precondition(menu.items[0].badge?.stringValue == "⌥ ⌥")
         precondition(menu.items[1].keyEquivalent == "v" && menu.items[1].keyEquivalentModifierMask == [.control, .command])
         precondition(menu.item(withTitle: "Settings…")?.keyEquivalent == ",")
@@ -1724,7 +1727,7 @@ enum RenderMode {
         let icon = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: nil)!
             .withSymbolConfiguration(.init(paletteColors: [.init(white: 0.94, alpha: 1)]))!
         let states: [(String, RecorderPanelState)] = [
-            ("listening", .listening), ("transcribing", .transcribing), ("pasted", .pasted(icon)),
+            ("listening", .listening), ("transcribing", .transcribing), ("getting-ready", .gettingReady), ("pasted", .pasted(icon)),
             ("copied", .copied), ("missed", .missed(18)), ("clipboard-replaced", .missed(nil)),
             ("learned", .learned("Quorra")), ("silence", .silence),
             ("problem", .problem("Couldn’t start the microphone.", action: "Settings")),
@@ -1733,7 +1736,7 @@ enum RenderMode {
             ("unsent-history", .problem("Text wasn’t sent.", action: "History")),
             ("unsent-copy", .problem("Text wasn’t sent.", action: "Copy")),
             ("model-retry", .problem("Couldn’t prepare the model.", action: "Retry")),
-            ("model-loading", .problem("The speech model is still loading.", action: nil)),
+            ("model-downloading", .problem(RecorderIssue.modelDownloading(38).statusMessage, action: nil)),
             ("recognition-recovery", .problem(RecorderIssue.recognitionFailed(saved: true).statusMessage, action: "History")),
             ("recognition-failure", .problem(RecorderIssue.recognitionFailed(saved: false).statusMessage, action: nil))
         ]
@@ -1787,7 +1790,7 @@ enum RenderMode {
                     view.stillOwnsCopy = state == .missed(18)
                     view.level = 0.80
                     view.elapsed = 11
-                    if state == .transcribing || state == .copied || state == .pasted(icon) {
+                    if state.isTranscribing || state == .copied || state == .pasted(icon) {
                         view.present(.listening, at: 0)
                         view.advance(to: 0.5)
                         view.elapsed = 14
@@ -1818,6 +1821,19 @@ enum RenderMode {
                 }
             }
         }
+        let recordingIcon = MenuBar.recordingImage
+        let pixels = CGRect(x: 0, y: 0, width: recordingIcon.size.width * 2, height: recordingIcon.size.height * 2)
+        let iconBitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(pixels.width), pixelsHigh: Int(pixels.height),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: iconBitmap)
+        recordingIcon.draw(in: pixels)
+        NSGraphicsContext.restoreGraphicsState()
+        precondition(recordingIcon.isTemplate && iconBitmap.colorAt(x: 19, y: 16)?.alphaComponent == 0
+                     && iconBitmap.colorAt(x: 19, y: 3)?.alphaComponent == 1)
+        try iconBitmap.representation(using: .png, properties: [:])!.write(
+            to: recorderDirectory.appendingPathComponent("menu-bar-recording.png"))
         let motion = presenter.prepareOffscreen(geometries[1].1) { clipboardCount }
         motion.hideImmediately()
         motion.reduceMotion = false
@@ -1910,22 +1926,20 @@ enum RenderMode {
         controller.phase = .ready
         precondition(!monitor.handleEscape(plainEscape))
         print("Recorder hit-through and Escape: actions, clipboard revocation, passive dismissal, active consumption, idle and onboarding scope passed")
+        checkRecordingWhilePreparing(in: scratch, geometry: geometries[0].1, escape: plainEscape)
 
         var completion: Result<Void, Error>?
         Task { @MainActor in
             do {
                 let fixtureDirectory = scratch
                 try await checkRecorderStorage(in: fixtureDirectory)
-                controller.phase = .loadingModel
-                await controller.startRecording()
-                precondition(view.state == .problem("The speech model is still loading.", action: nil))
                 controller.modelSetup = .failed
                 await controller.startRecording()
                 view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
                 precondition(view.state == .problem("Couldn’t prepare the model.", action: "Retry"))
                 view.button.performClick(nil)
-                precondition(controller.phase == .loadingModel && controller.modelSetup == .preparing && view.state == .hidden)
-                print("Recorder model recovery: loading has no dead-end action, Retry enters local preparation")
+                precondition(controller.phase == .ready && controller.modelSetup == .preparing && view.state == .hidden)
+                print("Recorder model recovery: Retry starts local preparation with the recorder idle")
 
                 let problems: [RecordingPhase] = [.inserted(.copied), .inserted(.pasted), .inserted(.notLanded),
                                                   .error(.recordingStartFailed), .error(.microphoneDisconnected), .error(.noSpeechDetected)]
@@ -1945,15 +1959,15 @@ enum RenderMode {
                 try await Task.sleep(for: .milliseconds(800))
                 precondition(zip(deadlines, problems).allSatisfy { $0.phase == $1 })
                 try await Task.sleep(for: .milliseconds(350))
-                precondition(deadlines.prefix(2).allSatisfy { $0.phase == .loadingModel })
+                precondition(deadlines.prefix(2).allSatisfy { $0.phase == .ready })
                 precondition(deadlines.last?.phase == .error(.noSpeechDetected))
                 cancelled.cancelRecording()
                 precondition(cancelled.phase == .cancellingStart && !cancelled.canUndoLearnedCorrection)
                 cancelled.finishRecorderCancellationFixture()
                 try await Task.sleep(for: .milliseconds(650))
-                precondition(deadlines.last?.phase == .loadingModel && deadlines[2].phase == .inserted(.notLanded))
+                precondition(deadlines.last?.phase == .ready && deadlines[2].phase == .inserted(.notLanded))
                 try await Task.sleep(for: .seconds(4.9))
-                precondition(learning.phase == .loadingModel && learning.learnedNotice != nil)
+                precondition(learning.phase == .ready && learning.learnedNotice != nil)
                 let menu = MenuBar(controller: cancelled)
                 menu.menuNeedsUpdate(menu.menu)
                 let undo = menu.menu.item(withTitle: "Undo Learned Correction")!
@@ -1968,7 +1982,7 @@ enum RenderMode {
                 try await Task.sleep(for: .milliseconds(550))
                 precondition(learning.learnedNotice == nil && zip(deadlines[2...4], problems[2...4]).allSatisfy { $0.phase == $1 })
                 try await Task.sleep(for: .seconds(1))
-                precondition(deadlines.allSatisfy { $0.phase == .loadingModel })
+                precondition(deadlines.allSatisfy { $0.phase == .ready })
                 let reset = await controller.runDelayedPhaseResetIntegrationCheck()
                 precondition(reset)
                 print("Recorder deadlines: 1 s success, 1.65 s silence, 6 s learning after overlap, 8 s problem/miss, and superseded timeout passed")
@@ -1979,6 +1993,60 @@ enum RenderMode {
         }
         runLoop(timeout: 12) { completion != nil }
         try completion!.get()
+    }
+
+    private static func checkRecordingWhilePreparing(in directory: URL, geometry: RecorderPanelGeometry, escape: NSEvent) {
+        enum Outcome: String, CaseIterable { case success, failure, cancelled }
+        for outcome in Outcome.allCases {
+            let service = TextInsertionService(isOffscreen: true)
+            service.insertFixture = { _ in .init(landing: .landed) }
+            let controller = AppController(libraryDirectory: directory.appendingPathComponent(outcome.rawValue),
+                                           isRender: true, insertionService: service)
+            controller.onboarding.setCompleteForFixture(true)
+            controller.permissions.setFixture(microphone: .authorized, accessibility: true)
+            let presenter = RecorderPanelController(controller: controller) { _ in preconditionFailure("Unexpected action") }
+            let view = presenter.prepareOffscreen(geometry) { 0 }
+            controller.phaseDidChange = { [weak presenter] in presenter?.update(for: $0) }
+            let preparation = StopSignal()
+            controller.prepareModelFixture = { _ in
+                await preparation.wait()
+                if outcome == .failure { throw RecorderIssue.modelUnavailable }
+                return true
+            }
+            var transcriptions = 0
+            controller.trialSpeechFixture = {
+                precondition(view.state == .transcribing)
+                transcriptions += 1
+                return "Recorded before the model was ready."
+            }
+            controller.beginOnboardingSetup()
+            precondition(controller.phase == .ready && controller.modelSetup == .preparing)
+            Task { await controller.startRecording() }
+            runLoop { controller.phase == .recording }
+            controller.stopRecording()
+            precondition(view.state == .transcribing)
+            runLoop(timeout: 4) { view.state == .gettingReady }
+            precondition(controller.statusText == "Transcribing locally…" && transcriptions == 0)
+            if outcome == .cancelled {
+                precondition(GlobalHotkeyMonitor(controller: controller).handleEscape(escape))
+                runLoop(timeout: 0.25) { controller.phase == .ready }
+                precondition(controller.modelSetup == .preparing && !controller.waitingForModel && view.state == .hidden)
+            }
+            preparation.fire()
+            switch outcome {
+            case .success:
+                runLoop { controller.phase == .inserted(.pasted) }
+                precondition(transcriptions == 1 && controller.historyCount == 1)
+            case .failure:
+                runLoop { controller.phase == .error(.recognitionFailed(saved: true)) }
+                precondition(transcriptions == 0 && controller.recognitionRecordings.count == 1 && view.state.action == "History")
+            case .cancelled:
+                runLoop { controller.modelSetup == .ready }
+                precondition(controller.phase == .ready && transcriptions == 0
+                             && controller.historyCount == 0 && controller.recognitionRecordings.isEmpty)
+            }
+        }
+        print("Recording during model preparation: delayed hint, transcription, saved audio on failure, and prompt Escape passed")
     }
 
     private static func panelIgnoresMouse(_ view: RecorderPanelView) -> Bool {

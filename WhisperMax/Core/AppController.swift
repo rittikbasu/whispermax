@@ -5,7 +5,6 @@ import Foundation
 import Observation
 
 enum RecordingPhase: Equatable {
-    case loadingModel
     case ready
     case starting
     case cancellingStart
@@ -44,7 +43,7 @@ enum RecorderIssue: Equatable {
     case recordingStartFailed, microphoneDisconnected
     case trialDeliveryFailed
     case recognitionFailed(saved: Bool)
-    case modelLoading, modelUnavailable, unsent(String)
+    case modelDownloading(Int), modelUnavailable, unsent(String)
     case generic(String)
 
     var statusMessage: String {
@@ -56,7 +55,7 @@ enum RecorderIssue: Equatable {
         case .recordingStartFailed: "Couldn’t start the microphone."
         case .trialDeliveryFailed: "Text didn’t reach the trial editor."
         case .recognitionFailed(let saved): saved ? "No transcript. Audio saved." : "Couldn’t transcribe the recording."
-        case .modelLoading: "The speech model is still loading."
+        case .modelDownloading(let percent): "Downloading the speech model, \(percent)%."
         case .modelUnavailable: "Couldn’t prepare the model."
         case .generic(let message), .unsent(let message): message
         }
@@ -160,7 +159,7 @@ final class AppController {
     @ObservationIgnored private var deletionNoticeHeld = false
     private var pendingPhaseResetTask: Task<Void, Never>?
 
-    var phase: RecordingPhase = .loadingModel {
+    var phase: RecordingPhase = .ready {
         didSet {
             if phase == .starting { recorderRecoveryText = nil }
             if !phase.canCancelDictation, onboarding.taps == 2 { onboarding.taps = 0 }
@@ -182,6 +181,9 @@ final class AppController {
     var modelSetup: ModelSetup = .idle
     private(set) var modelDownload: FluidSpeechProModelPackage.Progress?
     private(set) var modelFailure: String?
+    private(set) var waitingForModel = false {
+        didSet { if oldValue != waitingForModel { phaseDidChange?(phase) } }
+    }
 
     var modelDownloadDetail: String? {
         guard let modelDownload else { return nil }
@@ -216,7 +218,6 @@ final class AppController {
     var isSearchingHistory = false
     @ObservationIgnored var focusSearchField: (() -> Void)?
     private(set) var previousPage: SidebarSelection = .home
-    // The status item reads the current meter as the last element.
     private(set) var waveformLevels: [CGFloat] = [0]
     var recordingDuration: TimeInterval = 0
     var lastTranscript: String = ""
@@ -254,8 +255,8 @@ final class AppController {
     private(set) var learnedNotice: CorrectionLearning.Learned? {
         didSet { phaseDidChange?(phase) }
     }
-    var canUndoLearnedCorrection: Bool { learnedNotice != nil && (phase == .ready || phase == .loadingModel) }
-    var statusText: String = "Loading local model..."
+    var canUndoLearnedCorrection: Bool { learnedNotice != nil && phase == .ready }
+    var statusText: String = "Ready when you are"
     private let modelDisplayName = "Fluid Speech Pro"
     private(set) var historyRetention: HistoryRetention = .forever
     private(set) var legacyHistoryLimit: Int?
@@ -439,34 +440,19 @@ final class AppController {
     func startRecording() async {
         guard storageReady, !shuttingDown else { return }
         let editor = onboarding.focusedEditor
-        guard dictationTask == nil, retryingRecording == nil, onboarding.isComplete || editor != nil else { return }
+        guard dictationTask == nil, retryingRecording == nil, !phase.canCancelDictation, phase != .cancellingStart,
+              onboarding.isComplete || editor != nil else { return }
 
         if modelSetup == .missing || modelSetup == .failed {
             setRecorderIssue(.modelUnavailable)
             return
         }
-        guard phase != .loadingModel, modelPreparationTask == nil else {
-            setRecorderIssue(.modelLoading)
+        if let download = modelDownload {
+            setRecorderIssue(.modelDownloading(Int(download.received * 100 / max(1, download.total))))
             return
         }
-
-        guard phase != .starting,
-              phase != .cancellingStart,
-              phase != .recording,
-              phase != .transcribing else { return }
 
         guard permissions.microphoneGranted else { setRecorderIssue(.microphonePermissionRequired); return }
-        let engine: FluidSpeechProEngine?
-#if DEBUG
-        engine = transcriptionEngine ?? (trialSpeechFixture == nil ? nil : FluidSpeechProEngine(modelURL: libraryDirectory))
-#else
-        engine = transcriptionEngine
-#endif
-        guard let engine else {
-            startModelPreparation()
-            return
-        }
-
         let trialTarget = onboarding.beginTrial(at: editor)
         if canUndoLearnedCorrection { clearLearnedNotice() }
         phase = .starting
@@ -474,6 +460,7 @@ final class AppController {
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
+        if let transcriptionEngine { Task { try? await transcriptionEngine.warmUpIfIdle() } }
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -483,17 +470,7 @@ final class AppController {
                 stopSignal = nil
                 disconnectedStop = nil
             }
-            var pipeline = makeDictation(using: engine, stop: stop, trialTarget: trialTarget)
-#if DEBUG
-            if let trialSpeechFixture {
-                pipeline.record = { stop in
-                    self.receiveRecorderMeter(level: 0.25, duration: 1, for: stop)
-                    await stop.wait()
-                    return Array(repeating: 0.25, count: 16_000)
-                }
-                pipeline.transcribe = { _ in try await trialSpeechFixture() }
-            }
-#endif
+            let pipeline = makeDictation(stop: stop, trialTarget: trialTarget)
             await finishDictation(pipeline, until: stop, isTrial: trialTarget != nil)
         }
     }
@@ -552,7 +529,7 @@ final class AppController {
         }
     }
 
-    private func makeDictation(using engine: FluidSpeechProEngine, stop: StopSignal? = nil,
+    private func makeDictation(stop: StopSignal? = nil,
                                trialTarget: (() -> NSTextView?)? = nil) -> Dictation<TextInsertionService.Result> {
         let id = UUID()
         let privacyEpoch = recordingPrivacyEpoch
@@ -561,8 +538,29 @@ final class AppController {
         var audioSeconds = 0.0
         var transcriptionMs = 0
         return Dictation(
-            record: { try await self.record(until: $0, expandAccessibility: trialTarget == nil) },
+            record: { signal in
+#if DEBUG
+                if self.trialSpeechFixture != nil {
+                    self.receiveRecorderMeter(level: 0.25, duration: 1, for: signal)
+                    await signal.wait()
+                    return Array(repeating: 0.25, count: 16_000)
+                }
+#endif
+                return try await self.record(until: signal, expandAccessibility: trialTarget == nil)
+            },
             transcribe: { samples in
+                do {
+                    let hintAt = ContinuousClock.now + .seconds(2)
+                    defer { self.waitingForModel = false }
+                    while self.modelPreparationTask != nil {
+                        if ContinuousClock.now > hintAt { self.waitingForModel = true }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                }
+#if DEBUG
+                if self.modelSetup == .ready, let speech = self.trialSpeechFixture { return try await speech() }
+#endif
+                guard let engine = self.transcriptionEngine else { throw RecorderIssue.modelUnavailable }
                 audioSeconds = Double(samples.count) / AudioRecorderService.targetSampleRate
                 let start = ContinuousClock.now
                 let output = try await engine.transcribe(samples: samples)
@@ -714,8 +712,7 @@ final class AppController {
 
     func runRecorderRecognitionFixture(samples: [Float], trialTarget: (() -> NSTextView?)? = nil,
                                        recognize: @escaping ([Float]) async throws -> String) async {
-        let engine = FluidSpeechProEngine(modelURL: libraryDirectory)
-        var pipeline = makeDictation(using: engine, trialTarget: trialTarget)
+        var pipeline = makeDictation(trialTarget: trialTarget)
         pipeline.record = { _ in samples }
         pipeline.transcribe = recognize
         phase = .transcribing
@@ -766,7 +763,7 @@ final class AppController {
         try? await Task.sleep(for: .milliseconds(60))
         let currentErrorWasPreserved = phase == .error(currentError)
         try? await Task.sleep(for: .milliseconds(180))
-        return currentErrorWasPreserved && phase == .loadingModel
+        return currentErrorWasPreserved && phase == .ready
     }
 #endif
 
@@ -1472,7 +1469,6 @@ final class AppController {
         guard storageReady, modelPreparationTask == nil, modelSetup != .ready else { return }
         modelFailure = nil
         modelSetup = .preparing
-        phase = .loadingModel
         if isRender {
 #if DEBUG
             guard prepareModelFixture != nil else { return }
@@ -1503,8 +1499,6 @@ final class AppController {
                 modelSetup = .failed
                 setModelFailure(error)
             }
-            phase = .ready
-            statusText = idleStatusText
         }
     }
 
@@ -1569,16 +1563,11 @@ final class AppController {
         missedCopyChangeCount = nil
         recordingDuration = 0
         waveformLevels = [0]
-        phase = modelSetup == .idle || modelSetup == .preparing ? .loadingModel : .ready
+        phase = .ready
     }
 
     private var idleStatusText: String {
-        if modelSetup == .missing || modelSetup == .failed { return RecorderIssue.modelUnavailable.statusMessage }
-        if !permissions.microphoneGranted {
-            return "Grant microphone access to start dictation."
-        }
-
-        return modelSetup != .ready ? "Loading local model..." : "Ready when you are"
+        permissions.microphoneGranted ? "Ready when you are" : "Grant microphone access to start dictation."
     }
 
     private func permissionsDidRefresh(hadMicrophone: Bool, hadAccessibility: Bool) {

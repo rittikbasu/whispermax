@@ -7,8 +7,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let controller: AppController
     private let updates: AppUpdateController?
     private var statusItem: NSStatusItem?
-    private var animation: Timer?
-    private let idleImage = MenuBar.mark([4, 8, 11, 8, 4])
+    private static let idleImage = mark(recording: false)
+    static let recordingImage = mark(recording: true)
 
     init(controller: AppController, updates: AppUpdateController? = nil) {
         self.controller = controller
@@ -21,24 +21,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
     func install() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.menu = menu
-        item.button?.image = idleImage
+        item.button?.image = Self.idleImage
         item.button?.setAccessibilityLabel("whispermax")
         statusItem = item
     }
 
     func update(for phase: RecordingPhase) {
-        if phase == .recording, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            guard animation == nil else { return }
-            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.animate() }
-            }
-            animation = timer
-            RunLoop.main.add(timer, forMode: .common)
-        } else {
-            animation?.invalidate()
-            animation = nil
-            statusItem?.button?.image = idleImage
-        }
+        statusItem?.button?.image = phase == .recording ? Self.recordingImage : Self.idleImage
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -49,7 +38,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         let active = controller.phase == .recording || controller.phase == .starting
         let record = add(active ? "Stop Dictating" : "Start Dictating", #selector(toggle))
         record.isEnabled = controller.onboarding.isComplete && controller.permissions.microphoneGranted
-            && controller.phase != .loadingModel && controller.phase != .cancellingStart && controller.phase != .transcribing
+            && controller.phase != .cancellingStart && controller.phase != .transcribing
         let key = controller.hotkeyDisplay
         record.badge = !record.isEnabled || key == "Menu Bar" ? nil
             : NSMenuItemBadge(string: !controller.usesOptionTapShortcut || active ? key : "\(key) \(key)")
@@ -107,22 +96,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return item
     }
 
-    private func animate() {
-        let time = ProcessInfo.processInfo.systemUptime * 12
-        let level = min(1, (controller.waveformLevels.last ?? 0) * 10)
-        let heights = [4, 8, 11, 8, 4].enumerated().map { index, base in
-            max(2, CGFloat(base) + CGFloat(sin(time - Double(index))) * (1 + level * 2))
-        }
-        statusItem?.button?.image = Self.mark(heights)
-    }
-
-    private static func mark(_ heights: [CGFloat]) -> NSImage {
-        let image = NSImage(size: NSSize(width: 16, height: 14), flipped: false) { _ in
-            NSColor.black.setFill()
-            for (index, height) in heights.enumerated() {
-                let bar = NSRect(x: CGFloat(index) * 3.5, y: (14 - height) / 2, width: 2, height: height)
-                NSBezierPath(roundedRect: bar, xRadius: 1, yRadius: 1).fill()
+    private static func mark(recording: Bool) -> NSImage {
+        let size = recording ? NSSize(width: 19, height: 16) : NSSize(width: 16, height: 14)
+        let image = NSImage(size: size, flipped: false) { bounds in
+            let path = NSBezierPath()
+            path.windingRule = .evenOdd
+            if recording { path.appendRoundedRect(bounds, xRadius: 5, yRadius: 5) }
+            for (index, height) in ([4, 8, 11, 8, 4] as [CGFloat]).enumerated() {
+                let bar = NSRect(x: (size.width - 16) / 2 + CGFloat(index) * 3.5,
+                                 y: (size.height - height) / 2, width: 2, height: height)
+                path.appendRoundedRect(bar, xRadius: 1, yRadius: 1)
             }
+            NSColor.black.setFill()
+            path.fill()
             return true
         }
         image.isTemplate = true
