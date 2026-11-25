@@ -72,7 +72,18 @@ struct MainWindow: View {
                        value: controller.pendingTranscriptDeletion != nil)
         }
         .frame(width: 580)
-        .frame(minHeight: 480 - (controller.onboarding.isComplete ? 52 : 32), maxHeight: .infinity)
+        .frame(minHeight: 480 - (controller.onboarding.isComplete ? 52 : 32),
+               maxHeight: controller.onboarding.isComplete ? .infinity : 448)
+        .onChange(of: controller.onboarding.isComplete) { _, complete in
+            guard complete, let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) else { return }
+            // The next turn has the new maximum height.
+            Task { @MainActor in
+                var frame = window.frame
+                frame.origin.y -= 720 - frame.height
+                frame.size.height = 720
+                window.setFrame(frame, display: true, animate: !reduceMotion)
+            }
+        }
         .background(WindowStyle.background.ignoresSafeArea())
         .toolbar {
             if controller.onboarding.isComplete {

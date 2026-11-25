@@ -147,4 +147,9 @@ struct LoginItem {
         default: break
         }
     }
+
+    func applyOnboardingChoice(_ enabled: Bool) {
+        do { try setEnabled(enabled) }
+        catch { NSLog("Could not update Open at login: %@", error.localizedDescription) }
+    }
 }

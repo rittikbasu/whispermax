@@ -494,10 +494,24 @@ enum RenderMode {
         }
     }
 
-    @MainActor
-    private final class ModelPreparationFixture {
+    @MainActor @Observable
+    fileprivate final class ModelPreparationFixture {
         var attempts = 0
         var mayFinish = false
+        var received: Int64 = 248_000_000
+        var demoTime = 0.0
+        var reduceMotion = false
+        var largeText = false
+    }
+
+    private struct OnboardingFixtureView: View {
+        let model: ModelPreparationFixture
+
+        var body: some View {
+            MainWindow(renderLogin: true)
+                .environment(\.onboardingDemo, (model.demoTime, model.reduceMotion))
+                .environment(\.dynamicTypeSize, model.largeText ? .accessibility2 : .large)
+        }
     }
 
     private static func checkOnboarding(in output: URL, defaults: UserDefaults) throws {
@@ -519,8 +533,12 @@ enum RenderMode {
         let model = ModelPreparationFixture()
         controller.prepareModelFixture = { progress in
             model.attempts += 1
-            if model.attempts == 1 { progress(.init(received: 212_000_000, total: 652_475_761)) }
-            while !model.mayFinish { try await Task.sleep(for: .milliseconds(5)) }
+            while !model.mayFinish {
+                if model.attempts == 1 {
+                    progress(.init(received: model.received, total: 652_475_761))
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
             if model.attempts == 1 { throw FluidSpeechProModelPackage.Failure.interrupted }
             if model.attempts == 2 { throw RecorderIssue.modelUnavailable }
             return true
@@ -557,7 +575,7 @@ enum RenderMode {
                                          styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                                          backing: .buffered, defer: true)
             window.isReleasedWhenClosed = false
-            let content = NSHostingView(rootView: MainWindow(renderLogin: true)
+            let content = NSHostingView(rootView: OnboardingFixtureView(model: model)
                 .environment(controller).defaultAppStorage(defaults))
             content.sizingOptions = []
             window.contentView = content
@@ -568,21 +586,41 @@ enum RenderMode {
         }
         controller.launch()
         runLoop { model.attempts == 1 }
-        precondition(!controller.onboarding.isComplete && controller.modelDownload?.received == 212_000_000)
+        precondition(!controller.onboarding.isComplete && controller.modelDownload?.received == 248_000_000)
         var window = makeWindow(for: controller)
-        func draw(_ name: String) throws {
-            let frame = window.contentView!.superview!
-            window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 580, height: 480)), display: false)
+        func draw(_ name: String, in target: OffscreenWindow? = nil, time: Double = 0, reduced: Bool = false,
+                  height: CGFloat = 480, settle: Bool = false) throws {
+            let target = target ?? window
+            model.demoTime = time
+            model.reduceMotion = reduced
+            let frame = target.contentView!.superview!
+            target.setFrame(NSRect(origin: target.frame.origin, size: NSSize(width: 580, height: height)), display: false)
+            if settle {
+                frame.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.23))
+            }
             frame.layoutSubtreeIfNeeded()
             let bitmap = recorderBitmap(frame)
             try bitmap.representation(using: .png, properties: [:])!
                 .write(to: output.appendingPathComponent("onboarding-\(name).png"))
         }
         precondition(controller.modelSetup == .preparing && !controller.permissions.microphoneGranted && !controller.onboarding.isReady)
-        try draw("setup-downloading")
+        try draw("microphone", time: 0.7)
+        try draw("microphone-second-tap", time: 0.86)
+        try draw("microphone-waveform", time: 2.1)
+        try draw("microphone-reduced-motion", reduced: true)
+        controller.permissions.setFixture(microphone: .needsSettings, accessibility: false)
+        try draw("microphone-denied", time: 4.5)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: false)
+        try draw("accessibility", time: 0.8, settle: true)
+        try draw("accessibility-switch-on", time: 2)
+        try draw("accessibility-reduced-motion", reduced: true)
+        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
+        model.received = 509_000_000
+        runLoop { controller.modelDownload?.received == 509_000_000 }
+        try draw("model-downloading", settle: true)
         model.mayFinish = true
         runLoop { controller.modelSetup == .failed }
-        controller.permissions.setFixture(microphone: .authorized, accessibility: false)
         precondition(controller.modelDownload == nil
                      && controller.modelFailure == FluidSpeechProModelPackage.Failure.interrupted.errorDescription)
         try draw("setup-download-retry")
@@ -591,8 +629,8 @@ enum RenderMode {
         controller.retryModelPreparation()
         controller.retryModelPreparation()
         runLoop { model.attempts == 2 }
-        try draw("setup-preparing")
-        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
+        try draw("setup-preparing", time: 0.4)
+        try draw("setup-preparing-reduced-motion", reduced: true)
         precondition(!controller.onboarding.isReady && controller.onboarding.editor == nil)
         model.mayFinish = true
         runLoop { controller.modelSetup == .failed }
@@ -603,7 +641,7 @@ enum RenderMode {
             return controller.onboarding.focusedEditor != nil
         }
         precondition(model.attempts == 3)
-        try draw("trial-ready")
+        try draw("trial-ready", settle: true)
         controller.completeOnboarding()
         precondition(!controller.onboarding.isComplete && controller.historyCount == 1)
 
@@ -661,7 +699,7 @@ enum RenderMode {
             precondition(monitor.handleLocalEvent(release) === release)
         }
         var transcriptions = 0
-        let speech = "This is the first thing I have said to my Mac."
+        let speech = "This is the first thing I said to my Mac."
         controller.trialSpeechFixture = { transcriptions += 1; return speech }
         tap(.option, code: kVK_Option)
         precondition(controller.onboarding.taps == 1)
@@ -765,7 +803,13 @@ enum RenderMode {
                         == countsBeforeRetry.values.reduce(0) { $0 + $1.dictations } + 1)
         precondition(board.changeCount == foreignCount && foreign.reads == 0
                      && !editor.allowsUndo && window.undoManager?.canUndo != true)
+        precondition(controller.onboarding.openAtLogin && controller.onboarding.focusedEditor === editor)
+        try draw("trial-complete-custom-shortcut", settle: true)
+        controller.shortcutModifier = .option
         try draw("trial-complete")
+        controller.onboarding.openAtLogin = false
+        try draw("trial-complete-login-off")
+        try draw("trial-complete-default-window", height: 720)
 
         let receipt = scratch.appendingPathComponent("onboarding-complete")
         try files.createDirectory(at: receipt, withIntermediateDirectories: true)
@@ -821,16 +865,24 @@ enum RenderMode {
         runLoop { never.phase == .error(.trialDeliveryFailed) }
         never.prepareTrialRetry()
         precondition(never.recorderRecoveryText == speech && board.changeCount == beforeNeverCopy)
+        try draw("trial-copy-recovery", in: neverWindow)
         never.copyRecorderRecovery()
         precondition(never.recorderRecoveryText == nil && board.changeCount != beforeNeverCopy
                      && board.string(forType: .string) == speech)
         neverEditor.delegate = nil
-        Task { await never.runRecorderInsertionFixture(text: speech, trialTarget: { never.onboarding.focusedEditor }) }
+        let long = Array(repeating: speech, count: 5).joined(separator: " ")
+        Task { await never.runRecorderInsertionFixture(text: long, trialTarget: { never.onboarding.focusedEditor }) }
         runLoop { never.onboarding.trialSucceeded }
         let reopened = Library(directory: neverDir)
-        precondition(never.onboarding.text == speech && never.historyCount == 0 && reopened.load().isEmpty
+        precondition(never.onboarding.text == long && never.historyCount == 0 && reopened.load().isEmpty
                      && reopened.totals().values.first?.dictations == 2
                      && !FileManager.default.fileExists(atPath: reopened.recordingsDirectory.path))
+        try draw("trial-complete-long-never", in: neverWindow, settle: true)
+        precondition(neverEditor.font?.pointSize == 20 && neverEditor.string == long)
+        model.largeText = true
+        try draw("trial-complete-large-text", in: neverWindow, reduced: true, settle: true)
+        precondition((neverEditor.font?.pointSize ?? 0) > 20)
+        model.largeText = false
         precondition(neverWindow.undoManager?.canUndo != true && neverWindow.undoManager?.canRedo != true)
         never.completeOnboarding()
         runLoop { neverWindow.toolbar != nil }

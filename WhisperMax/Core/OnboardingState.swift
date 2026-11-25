@@ -8,6 +8,7 @@ final class OnboardingState {
     private(set) var receiptFailed = false
     var text = ""
     var taps = 0
+    var openAtLogin = true
     private var trialDictationActive = false
     @ObservationIgnored weak var editor: NSTextView?
     private var verifiedTrial: (id: UUID, retained: Bool)?
