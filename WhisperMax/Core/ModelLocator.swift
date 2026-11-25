@@ -11,9 +11,7 @@ enum ModelLocator {
 
     static let wordDictionaryFileURL = appSupportDirectory.appendingPathComponent("word-dictionary.json")
     static let audioInputPreferenceFileURL = appSupportDirectory.appendingPathComponent("audio-input-preference.json")
-    static let insertionPolicyFileURL = appSupportDirectory.appendingPathComponent("insertion-policy.json")
     static let onboardingCompleteFileURL = appSupportDirectory.appendingPathComponent("onboarding-complete")
-    static let debugRecordingsDirectory = appSupportDirectory.appendingPathComponent("Recordings", isDirectory: true)
     static let modelsDirectory = appSupportDirectory.appendingPathComponent("Models", isDirectory: true)
     // Model delivery never writes to a hand-installed pack.
     private static let legacyName = "fluid-parakeet-pro-coreml"

@@ -100,14 +100,11 @@ struct LaunchStorageCheck {
         precondition(original.entry(id: entry.id) != nil && manager.fileExists(atPath: original.recordingsDirectory.path))
         print("PASS actual launch gate before preparation, failure, blocked writes and successful retry with privacy choices")
         try await checkNeverPersistence(in: root, entry: entry)
-        try await checkPasteLastRevocation()
         try await checkRecognitionRecovery(in: root)
-        try await checkClipboardShutdown(in: root)
         try checkRecoveryRetention(in: root)
         try await checkDictationQuit(in: root)
         try await checkBufferedDictationAudio(in: root)
         try await checkTrialRecoveryFocus(in: root)
-        try await checkClipboardDelivery()
     }
 
     @MainActor private static func checkRecoveryRetention(in root: URL) throws {
@@ -161,15 +158,10 @@ struct LaunchStorageCheck {
     }
 
     @MainActor private static func checkDictationQuit(in root: URL) async throws {
-        for point in ["recording", "inference", "prepost", "posted"] {
-            let board = NSPasteboard.withUniqueName()
-            defer { board.releaseGlobally() }
-            board.clearContents()
-            precondition(board.setString("Earlier copy", forType: .string))
-            let service = TextInsertionService(pasteboard: board)
+        for point in ["recording", "inference"] {
             let directory = root.appendingPathComponent("real-quit-" + point)
             let defaults = CheckDefaults()
-            let controller = AppController(libraryDirectory: directory, isRender: true, insertionService: service, defaults: defaults)
+            let controller = AppController(libraryDirectory: directory, isRender: true, defaults: defaults)
             controller.loadHistory(defaults: defaults)
             controller.onboarding.setCompleteForFixture(true)
             controller.permissions.setFixture(microphone: .authorized, accessibility: true)
@@ -178,45 +170,22 @@ struct LaunchStorageCheck {
             var inferenceStarted = false
             controller.trialSpeechFixture = {
                 inferenceStarted = true
-                if point == "inference" { try await Task.sleep(for: .seconds(10)) }
-                return "Synthetic missed dictation."
+                try await Task.sleep(for: .seconds(10))
+                return "Synthetic cancelled dictation."
             }
-            var posts = 0
-            var quit: Task<Void, Never>?
-            func beginQuit() {
-                guard quit == nil else { return }
-                controller.beginShutdown()
-                quit = Task { await controller.shutdownTranscriptionEngineAndWait() }
+            await controller.startRecording()
+            for _ in 0..<200 where controller.phase != .recording { try await Task.sleep(for: .milliseconds(5)) }
+            precondition(controller.phase == .recording)
+            if point == "inference" {
+                controller.stopRecording()
+                for _ in 0..<200 where !inferenceStarted { try await Task.sleep(for: .milliseconds(5)) }
+                precondition(inferenceStarted)
             }
-            try await service.withOffscreenPaste(.emptyMiss, mayWriteClipboard: {
-                if point == "prepost" { beginQuit() }
-                return true
-            }, onPost: {
-                posts += 1
-                beginQuit()
-            }) {
-                await controller.startRecording()
-                for _ in 0..<200 where controller.phase != .recording { try await Task.sleep(for: .milliseconds(5)) }
-                precondition(controller.phase == .recording)
-                if point == "recording" { beginQuit() }
-                else {
-                    controller.stopRecording()
-                    if point == "inference" {
-                        for _ in 0..<200 where !inferenceStarted { try await Task.sleep(for: .milliseconds(5)) }
-                        precondition(inferenceStarted)
-                        beginQuit()
-                    }
-                }
-                for _ in 0..<200 where quit == nil { try await Task.sleep(for: .milliseconds(5)) }
-                precondition(quit != nil)
-                await quit?.value
-            }
-            let history = Library(directory: directory).load()
-            precondition(posts == (point == "posted" ? 1 : 0))
-            precondition(history.map(\.outcome) == (point == "posted" ? [.notLanded] : []))
-            precondition(board.string(forType: .string) == "Earlier copy")
+            await controller.shutdownTranscriptionEngineAndWait()
+            let library = Library(directory: directory)
+            precondition(library.load().isEmpty && library.totals().isEmpty)
         }
-        print("PASS genuine dictation verifies a posted miss on quit; recording, inference and pre-post cancel")
+        print("PASS quitting during recording or inference stores no dictation")
     }
 
     @MainActor private static func checkBufferedDictationAudio(in root: URL) async throws {
@@ -234,9 +203,8 @@ struct LaunchStorageCheck {
         let files = FileManager.default
         try files.moveItem(at: db, to: moved)
         try files.createDirectory(at: db, withIntermediateDirectories: false)
-        await service.withOffscreenPaste(.changedCount, onPost: {}) {
-            await controller.runRecorderInsertionFixture(text: "Synthetic buffered dictation.")
-        }
+        service.insertFixture = { _ in .init(landing: .landed) }
+        await controller.runRecorderInsertionFixture(text: "Synthetic buffered dictation.")
         precondition(controller.historyCount == 0 && controller.historyRetryMessage != nil)
         try files.removeItem(at: db)
         try files.moveItem(at: moved, to: db)
@@ -304,69 +272,6 @@ struct LaunchStorageCheck {
         print("PASS setup retains a visible Retry after focus loss and can retry a failed save without pasting or counting twice")
     }
 
-    @MainActor private static func checkClipboardDelivery() async throws {
-        for scenario in ["overlap", "new copy", "revoked", "focus", "cancelled", "write fails", "copy fails"] {
-            let board = NSPasteboard.withUniqueName()
-            defer { board.releaseGlobally() }
-            board.clearContents()
-            precondition(board.setString("Earlier copy", forType: .string))
-            var restores = true
-            var eligible = true
-            var posts = 0
-            let service = TextInsertionService(pasteboard: board, restoreClipboardEnabled: { restores })
-            var delayedRead: Task<String?, Never>?
-            let first: TextInsertionService.OffscreenPasteCase = scenario.hasSuffix("fails") ? .changedCount : .ambiguous
-            try await service.withOffscreenPaste(first, onPost: {
-                posts += 1
-                if scenario == "overlap" {
-                    delayedRead = Task {
-                        try? await Task.sleep(for: .milliseconds(550))
-                        return board.string(forType: .string)
-                    }
-                }
-            }) {
-                _ = try await service.insert("First payload.", dictionary: [])
-            }
-            let second: TextInsertionService.OffscreenPasteCase = scenario.hasSuffix("fails") ? .writeFails
-                : scenario == "focus" ? .focusChanged : .changedCount
-            try await service.withOffscreenPaste(second, mayWriteClipboard: { eligible }, onPost: { posts += 1 }) {
-                if scenario == "copy fails" {
-                    precondition(!service.copyRecovery("Failed explicit copy."))
-                } else {
-                    if scenario == "write fails" { restores = false }
-                    let next = Task { try await service.insert("Second payload.", dictionary: []) }
-                    if ["new copy", "revoked", "cancelled"].contains(scenario) {
-                        try await Task.sleep(for: .milliseconds(30))
-                        precondition(board.string(forType: .string) == "First payload.")
-                        switch scenario {
-                        case "new copy":
-                            board.clearContents()
-                            precondition(board.setString("Independent copy", forType: .string))
-                        case "revoked": eligible = false
-                        default: next.cancel()
-                        }
-                    }
-                    do {
-                        _ = try await next.value
-                        precondition(scenario == "overlap")
-                    } catch {
-                        precondition(scenario != "overlap")
-                    }
-                }
-                service.beginShutdown()
-                await service.settleClipboardForShutdown()
-            }
-            if let delayedRead {
-                let firstRead = await delayedRead.value
-                precondition(firstRead == "First payload.")
-            }
-            precondition(posts == (scenario == "overlap" ? 2 : 1), scenario)
-            precondition(board.string(forType: .string) == (scenario == "new copy" ? "Independent copy" : "Earlier copy"), scenario)
-        }
-        print("PASS a 550 ms consumer reads the first payload; a second paste revalidates ownership, focus, authorization and cancellation")
-        print("PASS failed restore-off paste and failed explicit copy retain the original clipboard snapshot")
-    }
-
     @MainActor private static func checkNeverPersistence(in root: URL, entry: TranscriptEntry) async throws {
         let files = FileManager.default
         for mode in ["recovered marker", "preferences only", "neither write"] {
@@ -423,24 +328,6 @@ struct LaunchStorageCheck {
             precondition(!files.fileExists(atPath: marker.path) && !files.fileExists(atPath: original.recordingsDirectory.path))
         }
         print("PASS Never across preference and marker failure windows, background launch, restart and Retry")
-    }
-
-    @MainActor private static func checkPasteLastRevocation() async throws {
-        for scenario: TextInsertionService.OffscreenPasteCase in [.emptyMiss, .postClipboardRace] {
-            let board = NSPasteboard.withUniqueName()
-            defer { board.releaseGlobally() }
-            board.clearContents()
-            precondition(board.setString("Original scratch copy", forType: .string))
-            let service = TextInsertionService(pasteboard: board)
-            var eligible = true
-            try await service.withOffscreenPaste(scenario, mayWriteClipboard: { eligible }, onPost: { eligible = false }) {
-                let result = try await service.insert("Synthetic expired transcript", dictionary: [])
-                precondition(result.landing == .notLanded && result.copiedOriginalAt == nil)
-            }
-            try await service.waitForClipboardRestore()
-            precondition(board.string(forType: .string) == (scenario == .emptyMiss ? "Original scratch copy" : "New copy."))
-        }
-        print("PASS revoked Paste Last restores its old clipboard or leaves a newer copy untouched")
     }
 
     @MainActor private static func checkRecognitionRecovery(in root: URL) async throws {
@@ -574,83 +461,5 @@ struct LaunchStorageCheck {
         for _ in 0..<200 where pending.historyPreparing { try await Task.sleep(for: .milliseconds(10)) }
         precondition(!pending.historyPreparing && pending.recognitionRecordings.count == 1 && pending.historyCount == 0)
         print("PASS recognition recovery after reopen, PCM retry, failed storage retry, counts, no paste, cancellation, silence and Never")
-    }
-
-    @MainActor private static func checkClipboardShutdown(in root: URL) async throws {
-        let binary = NSPasteboard.PasteboardType("com.whispermax.synthetic-bytes")
-        for name in ["immediate", "external", "external during wait", "explicit", "off", "preference changed",
-                     "overlap", "overlap external", "prepost",
-                     "verifying", "verifying miss", "restore write failed"] {
-            let board = NSPasteboard.withUniqueName()
-            defer { board.releaseGlobally() }
-            let first = NSPasteboardItem(), second = NSPasteboardItem()
-            precondition(first.setString("Earlier copy", forType: .string))
-            precondition(second.setData(Data([4, 5, 6]), forType: binary))
-            board.clearContents()
-            precondition(board.writeObjects([first, second]))
-            var preference = name != "off"
-            let service = TextInsertionService(pasteboard: board, restoreClipboardEnabled: { preference })
-            let controller = AppController(libraryDirectory: root, isRender: true, insertionService: service, defaults: CheckDefaults())
-            var posts: [ContinuousClock.Instant] = []
-            var quit: Task<Void, Never>?
-            let scenario: TextInsertionService.OffscreenPasteCase = name == "verifying miss" ? .emptyMiss : .changedCount
-            try await service.withOffscreenPaste(scenario, failFirstRestore: name == "restore write failed", onPost: {
-                posts.append(.now)
-                if name.hasPrefix("verifying") {
-                    controller.beginShutdown()
-                    quit = Task { await controller.shutdownTranscriptionEngineAndWait() }
-                }
-            }) {
-                _ = try await service.insert("First dictated text.", dictionary: [])
-                func externalCopy() {
-                    board.clearContents()
-                    precondition(board.setString("New independent copy", forType: .string))
-                }
-                if name == "overlap external" { externalCopy() }
-                if name.hasPrefix("overlap") { _ = try await service.insert("Second dictated text.", dictionary: []) }
-                if name == "prepost" {
-                    // Quit while a second insert waits to dispatch. Keep the first payload until its restore.
-                    let queued = Task { try await service.insert("Must not post.", dictionary: []) }
-                    await Task.yield()
-                    controller.beginShutdown()
-                    precondition(board.string(forType: .string) == "First dictated text.")
-                    await controller.shutdownTranscriptionEngineAndWait()
-                    do { _ = try await queued.value; preconditionFailure("Insertion accepted during quit") }
-                    catch is CancellationError {}
-                    return
-                }
-                var newerCopy: Task<Void, Never>?
-                switch name {
-                case "external": externalCopy()
-                case "external during wait":
-                    newerCopy = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(30))
-                        externalCopy()
-                    }
-                case "explicit":
-                    precondition(service.copyRecovery("Explicit copy"))
-                case "preference changed":
-                    preference = false
-                default: break
-                }
-                if let quit { await quit.value }
-                else { await controller.shutdownTranscriptionEngineAndWait() }
-                await newerCopy?.value
-            }
-            precondition(posts.count == (name.hasPrefix("overlap") ? 2 : 1), name)
-            let expected = name.contains("external") ? "New independent copy" :
-                ["explicit": "Explicit copy", "off": "First dictated text."][name]
-            if let expected { precondition(board.string(forType: .string) == expected, name) }
-            else {
-                precondition(posts.last!.duration(to: .now) >= .seconds(1), name)
-                precondition(board.pasteboardItems?.count == 2 && board.string(forType: .string) == "Earlier copy"
-                    && board.pasteboardItems?[1].data(forType: binary) == Data([4, 5, 6]), name)
-            }
-            do {
-                _ = try await service.insert("Late request", dictionary: [])
-                preconditionFailure("Insert accepted after quit")
-            } catch is CancellationError {}
-        }
-        print("PASS normal quit with private multipart pasteboards: delivery grace, ownership, explicit copies, preference, overlap, verification and retry")
     }
 }

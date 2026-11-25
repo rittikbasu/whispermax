@@ -17,7 +17,6 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # The check runs offscreen and never starts NSApplication.
 APP_OBJECTS=("$OBJECTS"/*.o)
 APP_OBJECTS=("${(@)APP_OBJECTS:#*/WhisperMaxApp.o}")
-APP_OBJECTS=("${(@)APP_OBJECTS:#*/DebugInsertionCheck.o}")
 swiftc -swift-version 6 -target arm64-apple-macosx26.0 -parse-as-library \
   -I "$PRODUCTS" -F "$PRODUCTS" \
   -Xcc "-fmodule-map-file=$INTERMEDIATES/GeneratedModuleMaps/yyjson.modulemap" \

@@ -577,7 +577,7 @@ final class AppController {
                     return try await self.insertionService.insert($0, dictionary: self.wordDictionary,
                         log: self.libraryDirectory == ModelLocator.appSupportDirectory,
                         timing: (audioSeconds, transcriptionMs, stop?.firedAt),
-                        mayWriteClipboard: canSend,
+                        mayPaste: canSend,
                         localEditor: trialTarget, onPasteDispatched: {
                         if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
                     }, onCorrection: { [weak self] pair in
@@ -723,101 +723,6 @@ final class AppController {
     }
 
     func finishRecorderCancellationFixture() { returnToIdle() }
-
-    func runInsertionCheck(samples: [Float], using engine: FluidSpeechProEngine, fixedText: String?,
-                           pid: pid_t, bundleID: String, identity: String, roles: Set<String>,
-                           clipboardOwner: URL, prefilled: Bool, learning: Bool, activateFrom: pid_t?) async throws -> [String: Any] {
-        let issue = RecorderIssue.generic("The bound test focus changed.")
-        let clipboardIssue = RecorderIssue.generic("Clipboard ownership changed or its receipt is unavailable.")
-        let readReceipt = { try? String(contentsOf: clipboardOwner, encoding: .utf8) }
-        let ownsClipboard = { readReceipt().flatMap(Int.init) == NSPasteboard.general.changeCount }
-        guard loadDictionary() else { throw RecorderIssue.generic("Could not load the temporary dictionary.") }
-        let deadline = ContinuousClock.now + .seconds(10)
-        var origin = activateFrom
-        var pinnedWindow: AXUIElement?, pinnedField: AXUIElement?
-        var bound: (() -> (NSRunningApplication, AXUIElement)?)?
-        while ContinuousClock.now < deadline {
-            guard ownsClipboard() else { throw clipboardIssue }
-            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            if front == pid { origin = nil }
-            guard front == pid || (origin != nil && front == origin) else { throw issue }
-            bound = insertionService.debugTarget(pid: pid, bundleID: bundleID, identity: identity, roles: roles,
-                                                 activateFrom: origin, deadline: deadline,
-                                                 pinnedWindow: &pinnedWindow, pinnedField: &pinnedField)
-            if bound != nil { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        guard let validate = bound else { throw RecorderIssue.generic("Could not bind the marked window and matching field.") }
-        var lostFocus = false
-        let checkTarget = {
-            let target = lostFocus ? nil : validate()
-            lostFocus = target == nil
-            return target
-        }
-        let activation = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { notification in
-            let activated = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
-            MainActor.assumeIsolated { if activated != pid { lostFocus = true } }
-        }
-        let poll = Task { @MainActor in
-            while !Task.isCancelled && !lostFocus {
-                if validate() == nil { lostFocus = true; return }
-                try? await Task.sleep(for: .milliseconds(40))
-            }
-        }
-        defer {
-            poll.cancel()
-            NSWorkspace.shared.notificationCenter.removeObserver(activation)
-        }
-        if fixedText == nil {
-            do { try await engine.prepare() }
-            catch { throw RecorderIssue.generic("Could not prepare the transcription model.") }
-        }
-        guard checkTarget() != nil else { throw issue }
-        guard ownsClipboard() else { throw clipboardIssue }
-        if prefilled, !insertionService.debugFieldMatches("Hello world", validate: checkTarget, moveCursor: true) {
-            throw RecorderIssue.generic("Could not verify the prefilled field and caret.")
-        }
-        var dictation = makeDictation(using: engine)
-        dictation.record = { _ in samples }
-        let transcribe = dictation.transcribe
-        dictation.transcribe = {
-            if let fixedText { return fixedText }
-            do { return try await transcribe($0) }
-            catch { throw RecorderIssue.generic("Could not transcribe the WAV.") }
-        }
-        let id = UUID()
-        dictation.insert = { text in
-            try await self.insertionService.insert(text, dictionary: self.wordDictionary, validateTarget: checkTarget,
-                mayWriteClipboard: ownsClipboard,
-                clipboardReceipt: { expected, count in
-                    guard readReceipt() == (count == nil ? String(expected) : "in-flight") else { return false }
-                    return (try? (count.map(String.init) ?? "in-flight")
-                        .write(to: clipboardOwner, atomically: true, encoding: .utf8)) != nil
-                },
-                onCorrection: learning ? { self.observeCorrection($0, dictation: id) } : nil)
-        }
-        guard let insertion = try await dictation.run(until: StopSignal()) else {
-            throw RecorderIssue.generic("The WAV yielded no dictation.")
-        }
-        guard checkTarget() != nil else { throw issue }
-        guard ownsClipboard() else { throw clipboardIssue }
-        let expectedText = prefilled ? "Hello world the answer." : lastTranscript
-        let fieldMatches = insertionService.debugFieldMatches(expectedText, validate: checkTarget,
-                                                               replacement: learning ? "Please call Brynlow today." : nil)
-        let copied = insertion.copiedOriginalAt == NSPasteboard.general.changeCount && ownsClipboard()
-            && NSPasteboard.general.string(forType: .string) == lastTranscript && ownsClipboard()
-        try await insertionService.waitForClipboardRestore()
-        if learning { await insertionService.waitForFieldWatch() }
-        guard checkTarget() != nil else { throw issue }
-        guard ownsClipboard() else { throw clipboardIssue }
-        let learned = try !learning || wordDictionaryStore.load().entries.contains {
-            $0.text == "Brynlow" && $0.heardAs == ["Brinlow"] && $0.learnedAt != nil
-        }
-        return ["result": insertion.landing.rawValue, "fieldMatches": fieldMatches, "copied": copied,
-                "postedPaste": insertion.postedAt != nil, "learnedVariant": learned]
-    }
 
     func checkRecorderMeterFixture(firstFrame: (ContinuousClock.Instant) -> Void) {
         let stop = StopSignal()
@@ -1391,7 +1296,7 @@ final class AppController {
         Task { @MainActor in
             refreshHistoryExpiry()
             guard permissions.isAccessibilityTrusted, let entry = historyEntry(at: 0) else { return }
-            _ = try? await insertionService.insert(entry.text, dictionary: wordDictionary, mayWriteClipboard: {
+            _ = try? await insertionService.insert(entry.text, dictionary: wordDictionary, mayPaste: {
                 self.permissions.isAccessibilityTrusted && self.containsHistoryEntry(entry)
             })
         }
@@ -1442,7 +1347,7 @@ final class AppController {
 
         recordingDuration = 0
         lastTranscript = ""
-        if expandAccessibility { insertionService.enableExpandedAccessibilityTree() }
+        if expandAccessibility { insertionService.wakeFrontmostApp() }
         waveformLevels = [0]
         let recorder = try await startRecorderWithRecovery(until: stop)
 

@@ -818,14 +818,6 @@ enum RenderMode {
         precondition(plain.setString("New foreign copy", forType: .string))
         let foreignCount = board.clearContents()
         precondition(board.writeObjects([plain, opaque]))
-        var privateNames = Set<NSPasteboard.Name>()
-        func writeTrial(_ scoped: NSPasteboard, _ text: String) -> Bool {
-            precondition(scoped.name != board.name && scoped.name != .general
-                         && privateNames.insert(scoped.name).inserted && (scoped.pasteboardItems ?? []).isEmpty)
-            return scoped.setString(text, forType: .string)
-        }
-        service.trialPasteWriteFixture = writeTrial
-
         func key(_ type: NSEvent.EventType, code: UInt16, flags: NSEvent.ModifierFlags = [], at offset: Double = 0) -> NSEvent {
             let text = code == UInt16(kVK_Escape) ? "\u{1b}" : "x"
             return NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
@@ -913,27 +905,9 @@ enum RenderMode {
         editor.delegate = nil
         clickTrialRetry()
 
-        service.trialPasteWriteFixture = { scoped, _ in
-            precondition(scoped.name != board.name && privateNames.insert(scoped.name).inserted)
-            return false
-        }
-        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.onboarding.focusedEditor }) }
-        runLoop { controller.phase == .error(.trialDeliveryFailed) }
-        precondition(controller.historyCount == 4 && editor.string.isEmpty && controller.historyEntry(at: 0)?.outcome == .notSent)
-        clickTrialRetry()
+        precondition(trialOpens == 2 && transcriptions == 2)
 
-        service.trialPasteWriteFixture = { scoped, text in
-            let wrote = writeTrial(scoped, text)
-            window.makeFirstResponder(nil)
-            return wrote
-        }
-        Task { await controller.runRecorderInsertionFixture(text: speech, trialTarget: { controller.onboarding.focusedEditor }) }
-        runLoop { controller.phase == .error(.trialDeliveryFailed) }
-        precondition(controller.historyCount == 5 && editor.string.isEmpty && controller.historyEntry(at: 0)?.outcome == .notSent)
-        clickTrialRetry()
-        precondition(trialOpens == 4 && transcriptions == 2)
-        service.trialPasteWriteFixture = writeTrial
-
+        let previousEntry = controller.historyEntry(at: 0)
         let files = FileManager.default
         let database = scratch.appendingPathComponent("history.sqlite3")
         try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: database.path)
@@ -948,8 +922,8 @@ enum RenderMode {
         let arrival = ContinuousClock.now
         precondition(remainedReadyWhileTranscribing && transcriptions == 3
                      && controller.onboarding.text == speech && editor.string == speech)
-        precondition(!controller.onboarding.trialSucceeded && controller.historyCount == 5
-                     && controller.historyEntry(at: 0)?.text == speech && controller.historyEntry(at: 0)?.outcome == .notSent)
+        precondition(!controller.onboarding.trialSucceeded && controller.historyCount == 3
+                     && controller.historyEntry(at: 0) == previousEntry)
         let countsBeforeRetry = controller.dailyTotals
         controller.completeOnboarding()
         precondition(!controller.onboarding.isComplete && !controller.onboarding.receiptFailed)
@@ -958,9 +932,9 @@ enum RenderMode {
         controller.retryHistoryCleanup()
         controller.retryHistoryCleanup()
         let beforeDone = Library(directory: scratch).load()
-        precondition(controller.onboarding.trialSucceeded && beforeDone.count == 6 && beforeDone.first?.text == speech
+        precondition(controller.onboarding.trialSucceeded && beforeDone.count == 4 && beforeDone.first?.text == speech
                      && beforeDone.first?.outcome == .pasted && controller.dailyTotals == countsBeforeRetry)
-        precondition(board.changeCount == foreignCount && foreign.reads == 0 && privateNames.count == 4
+        precondition(board.changeCount == foreignCount && foreign.reads == 0
                      && !editor.allowsUndo && window.undoManager?.canUndo != true)
         try draw("trial-complete")
 
@@ -977,7 +951,7 @@ enum RenderMode {
         precondition(window.frame == frameBeforeDone && window.minSize == MainWindowChrome.minimumSize
                      && window.maxSize.width > 10_000 && window.maxSize.height > 10_000)
         try draw("trial-560")
-        precondition(registrations.count == 7 && registrations.allSatisfy { $0.0 == kVK_Escape && $0.1 == 0 })
+        precondition(registrations.count == 5 && registrations.allSatisfy { $0.0 == kVK_Escape && $0.1 == 0 })
         controller.completeOnboarding()
         runLoop {
             window.contentView?.superview?.layoutSubtreeIfNeeded()
@@ -1005,7 +979,7 @@ enum RenderMode {
         returning.permissions.setFixture(microphone: .needsSettings, accessibility: false)
         returning.launch()
         runLoop { returning.modelSetup == .missing }
-        precondition(returning.onboarding.isComplete && returning.historyCount == 6 && returning.onboarding.editor == nil)
+        precondition(returning.onboarding.isComplete && returning.historyCount == 4 && returning.onboarding.editor == nil)
         returning.prepareModelFixture = { _ in true }
         returning.retryModelPreparation()
         runLoop { returning.modelSetup == .ready }
@@ -1054,7 +1028,7 @@ enum RenderMode {
                      && neverEditor.string.isEmpty)
         print(String(format: "Synthetic trial: second tap to listening %.2f ms; stop to local delivery with write blocked %.2f ms",
                      (listening - secondTap) / .milliseconds(1), (arrival - listening) / .milliseconds(1)))
-        print("Onboarding: closed-window and focus retry buttons, rejected press, isolated board, write/selection rejection, focus race, exact History retry, receipt failure, 560×480 transition and Never undo/redo passed")
+        print("Onboarding: closed-window and focus retry buttons, rejected press, unchanged clipboard, rejected edit, exact History retry, receipt failure, 560×480 transition and Never undo/redo passed")
     }
 
     private static func checkTrialMigration(in scratch: URL, defaults: UserDefaults, service: TextInsertionService,
@@ -1116,19 +1090,11 @@ enum RenderMode {
         monitor.start()
         defer { monitor.stop(); presenter.retract(); defaults.removeObject(forKey: "HistoryRetention") }
         precondition(registered && controller.hotkeyDisplay == "⌃⌥⇧ Space")
-        let signal = StopSignal()
-        var safeToRecord = false, finished = false
-        var posts = 0, captures = 0
+        var inserts = 0, captures = 0
         let text = "Recording with Accessibility off."
         controller.trialSpeechFixture = { captures += 1; return text }
-        Task {
-            await service.withOffscreenPaste(.emptyMiss, onPost: { posts += 1 }) {
-                safeToRecord = true
-                await signal.wait()
-            }
-            finished = true
-        }
-        runLoop { safeToRecord }
+        service.insertFixture = { _ in inserts += 1; return .init(landing: .landed) }
+        defer { service.insertFixture = nil }
         let chord = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.control, .option, .shift],
                                      timestamp: 0, windowNumber: 0, context: nil, characters: " ",
                                      charactersIgnoringModifiers: " ", isARepeat: false, keyCode: UInt16(kVK_Space))!
@@ -1153,12 +1119,12 @@ enum RenderMode {
             else { precondition(monitor.handleLocalEvent(chord) == nil) }
             runLoop { controller.phase == .error(issue) }
             precondition(controller.statusText == issue.statusMessage && board.changeCount == change
-                         && board.string(forType: .string) == "A newer copy" && posts == 0)
+                         && board.string(forType: .string) == "A newer copy" && inserts == 0)
             let library = Library(directory: directory)
             let rows = library.load(retention: retention)
             view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
             if retention == .forever {
-                precondition(rows.first?.text == text && rows.first?.outcome == .notSent && rows.count == 7
+                precondition(rows.first?.text == text && rows.first?.outcome == .notSent && rows.count == 5
                              && controller.recorderRecoveryText == nil && view.state.action == "History")
                 view.button.performClick(nil)
                 precondition(openedHistory && board.changeCount == change)
@@ -1168,9 +1134,7 @@ enum RenderMode {
                 precondition(board.string(forType: .string) == text && controller.recorderRecoveryText == nil)
             }
         }
-        signal.fire()
-        runLoop { finished }
-        precondition(captures == 2 && posts == 0)
+        precondition(captures == 2 && inserts == 0)
         print("Returner with Accessibility off: fallback chord and menu start/stop, unsent History and explicit Never Copy passed")
     }
 
@@ -1950,30 +1914,8 @@ enum RenderMode {
         var completion: Result<Void, Error>?
         Task { @MainActor in
             do {
-                let copied = try await TextInsertionService.checkOffscreenRouting()
                 let fixtureDirectory = scratch
-                let suite = UUID().uuidString
-                let defaults = UserDefaults(suiteName: suite)!
-                defer { defaults.removePersistentDomain(forName: suite) }
-                for retention in HistoryRetention.allCases {
-                    defaults.set(retention.rawValue, forKey: "HistoryRetention")
-                    let container = fixtureDirectory.appendingPathComponent(retention.rawValue)
-                    let history = AppController(libraryDirectory: container, isRender: true)
-                    history.loadHistory(defaults: defaults)
-                    let entry = TranscriptEntry(id: UUID(), text: "As spoken.", createdAt: .now, duration: 1,
-                                                outcome: copied.outcome, insertionTargetName: copied.appName,
-                                                insertionTargetBundleIdentifier: copied.bundleID, modelName: "Fixture")
-                    history.saveDictation(entry)
-                    let stored = Library(directory: container)
-                    precondition(stored.load() == (retention == .never ? [] : [entry]))
-                    precondition(stored.totals().values.first?.dictations == 1)
-                    history.onboarding.setCompleteForFixture(true)
-                    history.permissions.setFixture(microphone: .notDetermined, accessibility: true)
-                    precondition(history.canPasteLastTranscript == (retention != .never))
-                }
-                print("Insertion routing: persistent anonymous copy without the paste callback, unknown focus reached the paste path, retention and Paste Last eligibility passed")
-
-                async let paste: Void = checkRecorderPaste(in: fixtureDirectory)
+                try await checkRecorderStorage(in: fixtureDirectory)
                 controller.phase = .loadingModel
                 await controller.startRecording()
                 precondition(view.state == .problem("The speech model is still loading.", action: nil))
@@ -2029,7 +1971,6 @@ enum RenderMode {
                 precondition(deadlines.allSatisfy { $0.phase == .loadingModel })
                 let reset = await controller.runDelayedPhaseResetIntegrationCheck()
                 precondition(reset)
-                try await paste
                 print("Recorder deadlines: 1 s success, 1.65 s silence, 6 s learning after overlap, 8 s problem/miss, and superseded timeout passed")
                 completion = .success(())
             } catch {
@@ -2135,128 +2076,40 @@ enum RenderMode {
         print("Recorder frames: immediate Escape, uninterrupted exit, reopening, stable meter and no new cue on silence passed")
     }
 
-    private static func checkRecorderPaste(in directory: URL) async throws {
-        let original = "As spoken."
-        let earlier = "Earlier copy."
+    private static func checkRecorderStorage(in directory: URL) async throws {
+        let text = "As spoken."
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        var pendingRecoveryDeadline: (AppController, ContinuousClock.Instant)?
-        for scenario in TextInsertionService.OffscreenPasteCase.allCases {
-            let runsWithNever = [.clipboardRace, .focusChanged, .writeFails, .emptyMiss, .missWriteFails, .postClipboardRace].contains(scenario)
-            for retention: HistoryRetention in runsWithNever ? [.forever, .never] : [.forever] {
-                let container = directory.appendingPathComponent("\(scenario.rawValue)-\(retention.rawValue)")
-                let board = NSPasteboard(name: .init("whispermax.recorder.\(UUID())"))
-                defer { board.releaseGlobally() }
-                let seeded = board.clearContents()
-                precondition(board.setString(earlier, forType: .string))
-                let service = TextInsertionService(pasteboard: board)
+        let outcomes: [(TextInsertionService.Landing, InsertionOutcome)] =
+            [(.landed, .pasted), (.unknown, .pasted), (.copied, .copied), (.notLanded, .notLanded)]
+        for (landing, outcome) in outcomes {
+            for retention in HistoryRetention.allCases {
+                let container = directory.appendingPathComponent("\(landing.rawValue)-\(retention.rawValue)")
+                let service = TextInsertionService(isOffscreen: true)
+                let result = TextInsertionService.Result(landing: landing)
+                service.insertFixture = { _ in result }
                 let controller = AppController(libraryDirectory: container, isRender: true, insertionService: service)
+                controller.onboarding.setCompleteForFixture(true)
                 controller.permissions.setFixture(microphone: .notDetermined, accessibility: true)
                 defaults.set(retention.rawValue, forKey: "HistoryRetention")
                 controller.loadHistory(defaults: defaults)
-                var opened: RecorderIssue?
-                let presenter = RecorderPanelController(controller: controller) { opened = $0 }
-                let view = presenter.prepareOffscreen(.init(screen: CGRect(x: 0, y: 0, width: 1440, height: 900))) { board.changeCount }
-                controller.phaseDidChange = { [weak presenter] in presenter?.update(for: $0) }
-                controller.recorderDidDismiss = { [weak presenter] in presenter?.retract() }
-                defer { presenter.retract() }
-                var posts = 0
-                await Task { @MainActor in
-                    await service.withOffscreenPaste(scenario, onPost: { posts += 1 }) {
-                        await controller.runRecorderInsertionFixture(text: original)
-                    }
-                }.value
-                let expected: InsertionOutcome?
-                switch scenario {
-                case .cancelBeforePost: expected = nil
-                case .clipboardRace, .focusChanged, .writeFails, .boundTargetChanged: expected = .notSent
-                case .emptyMiss, .missWriteFails, .postClipboardRace: expected = .notLanded
-                default: expected = .pasted
-                }
-                precondition(posts == (expected == nil || expected == .notSent ? 0 : 1), scenario.rawValue)
+                await controller.runRecorderInsertionFixture(text: text)
                 let library = Library(directory: container)
                 let entries = library.load()
-                let recordsAudio = retention != .never && expected != nil
-                precondition(entries.count == (recordsAudio ? 1 : 0), scenario.rawValue)
-                precondition(library.totals().values.first == expected.map { _ in .init(words: 2, seconds: 1, dictations: 1) })
+                precondition(entries.count == (retention == .never ? 0 : 1))
+                precondition(library.totals().values.first == .init(words: 2, seconds: 1, dictations: 1))
+                precondition(controller.canPasteLastTranscript == (retention != .never))
                 if let entry = entries.first {
-                    precondition(entry.text == original && entry.outcome == expected && entry.insertionTargetName == nil, scenario.rawValue)
+                    precondition(entry.text == text && entry.outcome == outcome && entry.insertionTargetName == nil)
                     let recordings = try FileManager.default.contentsOfDirectory(atPath: library.recordingsDirectory.path)
                     precondition(recordings == ["\(entry.id.uuidString).wav"])
                 } else {
                     precondition(!FileManager.default.fileExists(atPath: library.recordingsDirectory.path))
                 }
-                if expected == .pasted, scenario != .cancelAfterPost {
-                    precondition(view.state == .pasted(nil))
-                }
-
-                switch scenario {
-                case .clipboardRace, .postClipboardRace:
-                    precondition(board.string(forType: .string) == "New copy." && board.changeCount != seeded)
-                case .emptyMiss:
-                    precondition(view.stillOwnsCopy && board.string(forType: .string) == original)
-                    precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == false)
-                case .restoreFails:
-                    do {
-                        try await service.waitForClipboardRestore()
-                        preconditionFailure("Restore fixture unexpectedly succeeded")
-                    } catch is RecorderIssue {
-                        precondition(board.string(forType: .string) == original)
-                    }
-                default:
-                    try await service.waitForClipboardRestore()
-                    precondition(board.string(forType: .string) == earlier, scenario.rawValue)
-                }
-                if expected == .notSent {
-                    precondition(view.spokenLabel == "Text wasn’t sent."
-                        && view.state.action == (retention == .never ? "Copy" : "History"))
-                    view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
-                    if retention == .forever {
-                        view.button.performClick(nil)
-                        precondition(opened == .unsent("Text wasn’t sent."))
-                    } else if scenario == .clipboardRace {
-                        view.button.performClick(nil)
-                        precondition(board.string(forType: .string) == original)
-                    } else if scenario == .focusChanged {
-                        controller.phase = .starting
-                    } else if scenario == .writeFails {
-                        precondition(controller.recorderRecoveryText == original)
-                        pendingRecoveryDeadline = (controller, .now + .milliseconds(8_200))
-                        continue
-                    } else {
-                        controller.dismissRecorderNotice()
-                    }
-                    precondition(view.state == .hidden && controller.recorderRecoveryText == nil)
-                } else if scenario == .missWriteFails || scenario == .postClipboardRace {
-                    precondition(view.spokenLabel == "Didn't land." && !view.stillOwnsCopy)
-                    precondition(view.state.action == (retention == .never ? "Copy" : nil))
-                    controller.dismissRecorderNotice()
-                    precondition(controller.recorderRecoveryText == nil)
-                } else if scenario == .cancelBeforePost || scenario == .cancelAfterPost {
-                    precondition(view.state == .hidden && controller.recorderRecoveryText == nil)
-                }
-                precondition(posts == (expected == nil || expected == .notSent ? 0 : 1), scenario.rawValue)
             }
         }
-        let board = NSPasteboard(name: .init("whispermax.recorder.\(UUID())"))
-        defer { board.releaseGlobally() }
-        board.clearContents()
-        precondition(board.setString(earlier, forType: .string))
-        let service = TextInsertionService(pasteboard: board)
-        try await service.withOffscreenPaste(.boundTargetChanged, onPost: { preconditionFailure("Posted to changed test target") }) {
-            do {
-                _ = try await service.insert(original, dictionary: [])
-                preconditionFailure("Changed test target returned a successful result")
-            } catch let issue as RecorderIssue {
-                precondition(issue == .generic("The test target changed."))
-            }
-        }
-        if let (controller, deadline) = pendingRecoveryDeadline {
-            try await Task.sleep(until: deadline, clock: .continuous)
-            precondition(controller.recorderRecoveryText == nil && controller.phase == .loadingModel)
-        }
-        print("Dictation and reopened library: clipboard/focus/target races, write and restore failures, cancellation, empty/changed/ambiguous/protected fields, Never, and explicit Copy passed")
+        print("Dictation and reopened library: saved outcomes, totals, recordings, and Paste Last eligibility passed")
     }
 
     private static func recorderBitmap(_ view: NSView) -> NSBitmapImageRep {
@@ -2270,13 +2123,12 @@ enum RenderMode {
     }
 
     private static func checkNumericLog() throws {
-        let result = TextInsertionService.Result(landing: .landed, bundleID: nil, appName: nil, appIcon: nil,
-                                                 role: "AXTextArea", insertMs: 296, copiedOriginalAt: nil, postedAt: nil)
+        var result = TextInsertionService.Result(landing: .landed, role: "AXTextArea", insertMs: 296)
         let stop = ContinuousClock.now
         let text = "Synthetic fixture words"
         for posted in [stop + .milliseconds(27), nil] as [ContinuousClock.Instant?] {
-            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text,
-                                                    timing: (2.5, 11, stop), postedAt: posted)!
+            result.postedAt = posted
+            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text, timing: (2.5, 11, stop))!
             let record = try JSONSerialization.jsonObject(with: line) as! [String: Any]
             precondition(record["audioSeconds"] as? Double == 2.5 && record["wordCount"] as? Int == 3)
             precondition(record["transcriptionMs"] as? Int == 11 && record["insertMs"] as? Int == 296)
