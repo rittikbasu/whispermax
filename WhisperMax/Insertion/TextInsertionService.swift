@@ -48,19 +48,9 @@ final class TextInsertionService {
         Task.detached {
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            var value: CFTypeRef?
-            AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
-            guard value == nil, AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
-                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return }
-            var queue = [unsafeDowncast(value, to: AXUIElement.self)]
-            for index in 0..<300 {
-                guard index < queue.count else { break }
-                let element = queue[index]
-                var children: CFTypeRef?
-                AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &children)
-                if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
-                   let children = children as? [AXUIElement] { queue.append(contentsOf: children.prefix(300 - queue.count)) }
-            }
+            // Chromium turns accessibility on when something asks for the application's role.
+            var role: CFTypeRef?
+            AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role)
         }
     }
     func insert(
