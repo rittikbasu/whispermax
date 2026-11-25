@@ -460,7 +460,7 @@ final class AppController {
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
-        if let transcriptionEngine { Task { try? await transcriptionEngine.warmUpIfIdle() } }
+        if let transcriptionEngine { Task { await transcriptionEngine.warmUpIfIdle() } }
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {

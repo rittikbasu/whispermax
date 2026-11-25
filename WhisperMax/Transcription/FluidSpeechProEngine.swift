@@ -14,6 +14,7 @@ actor FluidSpeechProEngine {
     private let modelURL: URL
     private var manager: AsrManager?
     private var lastInferenceFinished = ContinuousClock.now
+    private var warmUp: Task<Void, Never>?
 
     init(modelURL: URL) {
         self.modelURL = modelURL
@@ -48,13 +49,14 @@ actor FluidSpeechProEngine {
         manager = asrManager
     }
 
-    func warmUpIfIdle() async throws {
+    func warmUpIfIdle() {
         guard let manager, ContinuousClock.now - lastInferenceFinished > .seconds(30) else { return }
-        defer { lastInferenceFinished = .now }
-        _ = try await manager.transcribe(Self.warmUpSamples, source: .microphone)
+        lastInferenceFinished = .now
+        warmUp = Task { _ = try? await manager.transcribe(Self.warmUpSamples, source: .microphone) }
     }
 
     func transcribe(samples: [Float]) async throws -> (text: String, inferenceDuration: TimeInterval) {
+        await warmUp?.value // Both use the same decoder state.
         try Task.checkCancellation()
         guard let manager else { throw EngineError.notPrepared }
 
