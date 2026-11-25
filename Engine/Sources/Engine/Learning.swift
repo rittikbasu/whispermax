@@ -46,59 +46,57 @@ public struct Correction: Codable, Equatable {
     }
 }
 
-private let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#)
+public struct CorrectionCandidate: Equatable {
+    public let pair: Correction
+    public let widened: Correction?
+}
+private func wordRanges(_ text: String) -> [Range<String.Index>] {
+    wordPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text) }
+}
 
-public func correction(from pasted: String, to edited: String) -> Correction? {
-    func words(in text: String) -> [(key: String, range: Range<String.Index>)] {
-        wordPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
-            guard let range = Range(match.range, in: text) else { return nil }
-            return (String(text[range].filter { $0.isLetter || $0.isNumber }), range)
+public func corrections(from pasted: String, to edited: String) -> [CorrectionCandidate] {
+    let old = wordRanges(pasted), new = wordRanges(edited)
+    // Words retained by the shortest edit script form a longest common subsequence.
+    let diff = new.map { String(edited[$0]) }.difference(from: old.map { String(pasted[$0]) })
+    var removed = Set<Int>(), inserted = Set<Int>()
+    for case .remove(let offset, _, _) in diff.removals { removed.insert(offset) }
+    for case .insert(let offset, _, _) in diff.insertions { inserted.insert(offset) }
+    guard removed.count < old.count else { return [] }
+    let matches = Array(zip(old.indices.filter { !removed.contains($0) }, new.indices.filter { !inserted.contains($0) }))
+    func phrase(_ text: String, _ ranges: ArraySlice<Range<String.Index>>) -> String {
+        collapseWhitespace(in: String(text[ranges.first!.lowerBound..<ranges.last!.upperBound]))
+    }
+    var i = 0, j = 0, hunks = 0, changed = 0
+    var result: [CorrectionCandidate] = [], conflicts = Set<String>()
+    for (a, b) in matches + [(old.count, new.count)] {
+        defer { i = a + 1; j = b + 1 }
+        guard a > i, b > j else { continue }
+        changed += a - i
+        guard changed <= old.count / 2 else { return [] }
+        guard a - i <= 3, b - j <= 3 else { continue }
+        hunks += 1
+        guard hunks <= 3 else { return [] }
+        let heard = phrase(pasted, old[i..<a]), preferred = phrase(edited, new[j..<b])
+        if similarityKey(heard) != similarityKey(preferred) {
+            guard correctionsSoundSimilar(heard, preferred) else { continue }
+            let (text, ranges, other) = a - i > b - j ? (pasted, old[i..<a], preferred) : (edited, new[j..<b], heard)
+            if a - i != b - j, (1..<ranges.count).contains(where: {
+                correctionsSoundSimilar(phrase(text, ranges.prefix($0)), other)
+                    || correctionsSoundSimilar(phrase(text, ranges.suffix($0)), other)
+            }) { continue }
         }
-    }
-
-    let old = words(in: pasted), new = words(in: edited)
-    var i = 0, j = 0, hasNeighbour = false
-    var result: Correction?
-    func phrase(_ text: String, _ ranges: [Range<String.Index>]) -> String {
-        text[ranges.first!.lowerBound..<ranges.last!.upperBound].split(whereSeparator: \.isWhitespace).joined(separator: " ")
-    }
-
-    while i < old.count || j < new.count {
-        if i < old.count, j < new.count, old[i].key == new[j].key {
-            i += 1; j += 1; hasNeighbour = true
+        if let existing = result.first(where: { $0.pair.heard.caseInsensitiveCompare(heard) == .orderedSame }) {
+            if existing.pair.preferred != preferred { conflicts.insert(existing.pair.heard) }
             continue
         }
-        guard i < old.count, j < new.count else { return nil }
-        var end: (Int, Int)?
-        for a in (i + 1)...min(i + 3, old.count) {
-            for b in (j + 1)...min(j + 3, new.count) {
-                guard (a == old.count && b == new.count)
-                    || (a < old.count && b < new.count && old[a].key == new[b].key),
-                    !old[i..<a].contains(where: { word in new[j..<b].contains { $0.key == word.key } })
-                else { continue }
-                guard end == nil else { return nil }
-                end = (a, b)
-            }
-        }
-        guard let (a, b) = end else { return nil }
-        let heard = phrase(pasted, old[i..<a].map(\.range))
-        let preferred = phrase(edited, new[j..<b].map(\.range))
-        defer { i = a; j = b }
-        if similarityKey(heard) == similarityKey(preferred) { continue }
-        guard correctionsSoundSimilar(heard, preferred) else { return nil }
-        if a - i != b - j {
-            let ranges = a - i > b - j ? old[i..<a].map(\.range) : new[j..<b].map(\.range)
-            let (text, other) = a - i > b - j ? (pasted, preferred) : (edited, heard)
-            for cut in 1..<ranges.count {
-                if correctionsSoundSimilar(phrase(text, Array(ranges.prefix(cut))), other)
-                    || correctionsSoundSimilar(phrase(text, Array(ranges.suffix(cut))), other) { return nil }
-            }
-        }
-        let pair = Correction(heard: heard, preferred: preferred)
-        if let result, !result.matches(pair) { return nil }
-        result = pair
+        let neighbour = pasted[old[a < old.count ? a : i - 1]]
+        let widened: Correction? = if a - i != 1 || functionWords.contains(heard.lowercased())
+            || functionWords.contains(neighbour.lowercased()) { nil }
+            else if a < old.count { Correction(heard: "\(heard) \(neighbour)", preferred: "\(preferred) \(neighbour)") }
+            else { Correction(heard: "\(neighbour) \(heard)", preferred: "\(neighbour) \(preferred)") }
+        result.append(CorrectionCandidate(pair: Correction(heard: heard, preferred: preferred), widened: widened))
     }
-    return hasNeighbour ? result : nil
+    return result.filter { !conflicts.contains($0.pair.heard) }
 }
 
 private func similarityKey(_ form: String) -> String {
@@ -160,15 +158,11 @@ public struct CorrectionLearning: Codable, Equatable {
     }
 
     public struct Learned {
-        public let pair: Correction
-        fileprivate let entryID: UUID
-        fileprivate let createdEntry: Bool
-        fileprivate let previousLearnedAt: Date?
+        public var pairs: [Correction] { changes.map(\.pair) }
+        fileprivate let changes: [(pair: Correction, id: UUID, created: Bool, previousLearnedAt: Date?)]
     }
-
     private var pending: [Evidence] = []
     private var blocked: [Correction] = []
-
     public init() {}
 
     public mutating func discardExpired(at date: Date) {
@@ -176,52 +170,68 @@ public struct CorrectionLearning: Codable, Equatable {
     }
 
     public mutating func observe(
-        _ pair: Correction, dictation: UUID, at date: Date, isRealWord: (String) -> Bool,
+        _ candidates: [CorrectionCandidate], dictation: UUID, at date: Date, isKnown: (String) -> Bool,
         dictionary: inout [WordDictionaryEntry]
     ) -> Learned? {
         discardExpired(at: date)
-        guard !blocked.contains(where: { $0.matches(pair) }),
-              !dictionary.contains(where: { entry in
-                  entry.heardAs?.contains { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                      .caseInsensitiveCompare(pair.heard) == .orderedSame } == true
-              }) else { return nil }
-
-        let oldWords = wordPattern.matches(in: pair.heard, range: NSRange(pair.heard.startIndex..., in: pair.heard))
-        if oldWords.allSatisfy({ isRealWord((pair.heard as NSString).substring(with: $0.range)) }) {
-            if let evidence = pending.first(where: { $0.pair.matches(pair) }) {
+        let dictionaryWords = Set(dictionary.flatMap { entry in wordRanges(entry.text).map { entry.text[$0].lowercased() } })
+        let changes: [(Correction, UUID, Bool, Date?)] = candidates.compactMap { candidate in
+            let heard = candidate.pair.heard, preferred = candidate.pair.preferred
+            let words = wordRanges(heard).map { String(heard[$0]) }
+            let ordinary = words.allSatisfy { isKnown($0) || isKnown($0.lowercased()) || dictionaryWords.contains($0.lowercased()) }
+            // The spell checker also knows many names, so a capital is enough when what was heard is not a word.
+            guard wordRanges(preferred).contains(where: {
+                let word = preferred[$0], lower = word.lowercased()
+                return !calendarNames.contains(lower) && (word.dropFirst().contains(where: \.isUppercase) || !isKnown(lower)
+                    || !ordinary && word.first?.isUppercase == true)
+            }) else { return nil }
+            guard let pair = ordinary && words.count == 1 ? candidate.widened : candidate.pair,
+                  !blocked.contains(where: { $0.matches(pair) }),
+                  !dictionary.contains(where: { $0.heardAs?.contains { collapseWhitespace(in: $0).caseInsensitiveCompare(pair.heard) == .orderedSame } == true })
+            else { return nil }
+            if ordinary {
+                guard let evidence = pending.first(where: { $0.pair.matches(pair) }) else {
+                    pending.append(Evidence(pair: pair, dictation: dictation, firstSeen: date))
+                    return nil
+                }
                 guard evidence.dictation != dictation else { return nil }
-            } else {
-                pending.append(Evidence(pair: pair, dictation: dictation, firstSeen: date))
-                return nil
             }
+            pending.removeAll { $0.pair.matches(pair) }
+            let index = dictionary.firstIndex { $0.text.caseInsensitiveCompare(pair.preferred) == .orderedSame }
+            let previous = index.map { dictionary[$0] }
+            let entry = WordDictionaryEntry(id: previous?.id ?? UUID(), text: previous?.text ?? pair.preferred,
+                createdAt: previous?.createdAt ?? date, heardAs: (previous?.heardAs ?? []) + [pair.heard], learnedAt: date)
+            if let index { dictionary[index] = entry } else { dictionary.append(entry) }
+            return (pair, entry.id, previous == nil, previous?.learnedAt)
         }
-        pending.removeAll { $0.pair.matches(pair) }
-
-        if let index = dictionary.firstIndex(where: { $0.text.caseInsensitiveCompare(pair.preferred) == .orderedSame }) {
-            let entry = dictionary[index]
-            dictionary[index] = WordDictionaryEntry(
-                id: entry.id, text: entry.text, createdAt: entry.createdAt,
-                heardAs: (entry.heardAs ?? []) + [pair.heard], learnedAt: date
-            )
-            return Learned(pair: pair, entryID: entry.id, createdEntry: false, previousLearnedAt: entry.learnedAt)
-        }
-        let id = UUID()
-        dictionary.append(WordDictionaryEntry(id: id, text: pair.preferred, createdAt: date, heardAs: [pair.heard], learnedAt: date))
-        return Learned(pair: pair, entryID: id, createdEntry: true, previousLearnedAt: nil)
+        return changes.isEmpty ? nil : Learned(changes: changes)
     }
 
     public mutating func undo(_ learned: Learned, dictionary: inout [WordDictionaryEntry]) {
-        if !blocked.contains(where: { $0.matches(learned.pair) }) { blocked.append(learned.pair) }
-        guard let index = dictionary.firstIndex(where: { $0.id == learned.entryID }) else { return }
-        let entry = dictionary[index]
-        let forms = (entry.heardAs ?? []).filter { $0.caseInsensitiveCompare(learned.pair.heard) != .orderedSame }
-        if learned.createdEntry, forms.isEmpty, entry.text == learned.pair.preferred {
-            dictionary.remove(at: index)
-        } else {
-            dictionary[index] = WordDictionaryEntry(
-                id: entry.id, text: entry.text, createdAt: entry.createdAt,
-                heardAs: forms, learnedAt: learned.previousLearnedAt
-            )
+        for (pair, id, created, previousLearnedAt) in learned.changes.reversed() {
+            setBlocked(true, heard: pair.heard, preferred: pair.preferred)
+            guard let index = dictionary.firstIndex(where: { $0.id == id }) else { continue }
+            dictionary[index].heardAs?.removeAll { $0.caseInsensitiveCompare(pair.heard) == .orderedSame }
+            if created, dictionary[index].heardAs?.isEmpty != false, dictionary[index].text == pair.preferred {
+                dictionary.remove(at: index)
+            } else { dictionary[index].learnedAt = previousLearnedAt }
         }
     }
+
+    public mutating func setBlocked(_ shouldBlock: Bool, heard: String, preferred: String) {
+        let pair = Correction(heard: collapseWhitespace(in: heard), preferred: preferred)
+        blocked.removeAll { $0.matches(pair) }
+        if shouldBlock { blocked.append(pair) }
+        pending.removeAll { $0.pair.matches(pair) }
+    }
 }
+
+private let functionWords: Set<String> = [
+    "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "as", "from", "by", "about", "into", "over", "under", "after", "before",
+    "i", "me", "you", "he", "him", "she", "her", "it", "we", "us", "they", "them", "my", "your", "his", "its", "our", "their",
+    "this", "that", "these", "those", "who", "which", "what", "am", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "and", "but", "or", "so", "if", "then", "than", "because", "while", "although", "whether", "unless", "nor",
+]
+private let calendarNames: Set<String> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]

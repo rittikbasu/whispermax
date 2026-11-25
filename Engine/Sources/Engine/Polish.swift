@@ -5,7 +5,7 @@ public struct WordDictionaryEntry: Identifiable, Codable, Hashable {
     public let text: String
     public let createdAt: Date
     public var heardAs: [String]?
-    public let learnedAt: Date?
+    public internal(set) var learnedAt: Date?
 
     public init(id: UUID, text: String, createdAt: Date, heardAs: [String]? = nil, learnedAt: Date? = nil) {
         self.id = id
@@ -56,6 +56,8 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     return result
 }
 
+let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#)
+
 public func adjustForInsertion(_ text: String, before: String?, after: String?, dictionary: [WordDictionaryEntry]) -> String {
     guard let before, let after, !text.isEmpty else { return text }
     let functionWords: Set<String> = [
@@ -65,7 +67,8 @@ public func adjustForInsertion(_ text: String, before: String?, after: String?, 
     var adjusted = text
     if let last = before.reversed().first(where: { !$0.isWhitespace || $0.isNewline }),
        !last.isNewline, !".!?".contains(last),
-       let range = text.range(of: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#, options: .regularExpression) {
+       let match = wordPattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+       let range = Range(match.range, in: text) {
         let word = text[range].lowercased()
         if functionWords.contains(word), !dictionary.contains(where: { $0.text.caseInsensitiveCompare(word) == .orderedSame }) {
             adjusted.replaceSubrange(range, with: word)
@@ -118,7 +121,7 @@ private func wholeWordPattern(_ escaped: String) -> String {
     #"(?<![\p{L}\p{M}\p{N}])\#(escaped)(?![\p{L}\p{M}\p{N}])"#
 }
 
-private func collapseWhitespace(in text: String) -> String {
+func collapseWhitespace(in text: String) -> String {
     text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }

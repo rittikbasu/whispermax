@@ -54,7 +54,10 @@ final class RecorderPanelController: NSObject {
         switch phase {
         case .starting, .cancellingStart: next = .hidden
         case .ready:
-            next = controller.learnedNotice.map { .learned($0.pair.preferred) } ?? .hidden
+            next = controller.learnedNotice.map {
+                let words = $0.pairs.map(\.preferred)
+                return .learned(words.count <= 2 ? words.joined(separator: " and ") : "\(words.count) words")
+            } ?? .hidden
         case .recording: next = .listening
         case .transcribing: next = controller.waitingForModel ? .gettingReady : .transcribing
         case .inserted(.pasted): next = .pasted(controller.insertionTargetIcon)

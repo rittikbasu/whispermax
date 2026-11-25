@@ -67,7 +67,7 @@ final class TextInsertionService {
         _ text: String, dictionary: [WordDictionaryEntry], log: Bool = false,
         timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)? = nil,
         mayPaste: (() -> Bool)? = nil, localEditor: (() -> NSTextView?)? = nil,
-        onPasteDispatched: (() -> Void)? = nil, onCorrection: ((Correction) -> Void)? = nil
+        onPasteDispatched: (() -> Void)? = nil, onCorrection: (([CorrectionCandidate]) -> Void)? = nil
     ) async throws -> Result {
         while inserting, !shuttingDown { try await Task.sleep(for: .milliseconds(10)) }
         guard !shuttingDown else { throw CancellationError() }

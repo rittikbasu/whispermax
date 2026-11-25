@@ -13,7 +13,7 @@ final class CorrectionWatch {
         let observer: AXObserver?
         let activation: NSObjectProtocol
         let poll: Task<Void, Never>
-        let complete: (Correction) -> Void
+        let complete: ([CorrectionCandidate]) -> Void
     }
 
     private var watch: Watch?
@@ -22,7 +22,7 @@ final class CorrectionWatch {
         return defaults.object(forKey: "LearnFromCorrections") == nil || defaults.bool(forKey: "LearnFromCorrections")
     }
 
-    func watchCorrection(in field: AXUIElement, app: NSRunningApplication, span: PastedSpan, complete: @escaping (Correction) -> Void) {
+    func watchCorrection(in field: AXUIElement, app: NSRunningApplication, span: PastedSpan, complete: @escaping ([CorrectionCandidate]) -> Void) {
         let deadline = ContinuousClock.now + .seconds(60)
         var observer: AXObserver?
         if AXObserverCreate(app.processIdentifier, { _, _, _, context in
@@ -69,6 +69,8 @@ final class CorrectionWatch {
         watch.poll.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(watch.activation)
         if let observer = watch.observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
-        if Self.enabled, let pair = correction(from: watch.span.text, to: watch.latest) { watch.complete(pair) }
+        guard Self.enabled else { return }
+        let candidates = corrections(from: watch.span.text, to: watch.latest)
+        if !candidates.isEmpty { watch.complete(candidates) }
     }
 }

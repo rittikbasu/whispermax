@@ -2,45 +2,83 @@ import Engine
 import Foundation
 import Testing
 
-@Test
-func learnsANonWordOnTheFirstCorrection() throws {
-    let pair = try #require(correction(from: "Please call Brinlow today.", to: "Please call Brynlow today."))
+private let known: Set<String> = [
+    "Claude", "cloud", "code", "data", "app", "Tuesday", "Thursday", "want", "wanted", "button", "buttons",
+    "there", "their", "hear", "here", "cash", "cache", "john", "opened", "login", "a", "p", "i", "api", "us", "Jon", "marisol", "123", "124",
+]
+
+@Test(arguments: [
+    ("Please call Kworra today.", "Please call Quorra today.", 1, "Kworra", "Quorra"),
+    ("Use quillnote for this.", "Use Quill Note for this.", 1, "quillnote", "Quill Note"),
+    ("Open github now.", "Open GitHub now.", 1, "github", "GitHub"),
+    ("Please open cloud code now.", "Please open Claude Code now.", 2, "cloud code", "Claude Code"),
+    ("Please call the a p i.", "Please call the API.", 2, "a p i", "API"),
+    ("Open the data app.", "Open the Dayta app.", 2, "data app", "Dayta app"),
+    ("opened login", "OpenEd login", 2, "opened login", "OpenEd login"),
+    ("Use the data.", "Use the Dayta.", 0, "", ""),
+    ("Meet on Tuesday.", "Meet on Thursday.", 0, "", ""),
+    ("Meet Tuesday morning.", "Meet Thursday morning.", 0, "", ""),
+    ("I want the report.", "I wanted the report.", 0, "", ""),
+    ("Click the button again.", "Click the buttons again.", 0, "", ""),
+    ("Put it there now.", "Put it their now.", 0, "", ""),
+    ("I hear the news.", "I here the news.", 0, "", ""),
+    ("Please check the cash today.", "Please check the cache today.", 0, "", ""),
+    ("Please call Jon today.", "Please call John today.", 0, "", ""),
+    ("Tell us the plan.", "Tell US the plan.", 0, "", ""),
+    ("Choose a big box.", "Choose a large box.", 0, "", ""),
+    ("Open item 123 again.", "Open item 124 again.", 0, "", ""),
+    ("The wind shall blow away the rain.", "The sun will shine through every cloud.", 0, "", ""),
+    ("Kworra", "Quorra", 0, "", ""),
+    ("Please call Kworra today.", "Please call Quorra today too.", 1, "Kworra", "Quorra"),
+    ("Please and kindly call Kworra today before lunch.", "Please call Quorra today.", 1, "Kworra", "Quorra"),
+    ("Tell us now.", "Tell US now.", 0, "", ""),
+    ("Ask Marisole today.", "Ask Marisol today.", 1, "Marisole", "Marisol"),
+])
+func learnsOnTheExpectedDictation(pasted: String, edited: String, expected: Int, heard: String, preferred: String) {
+    let candidates = corrections(from: pasted, to: edited)
     let now = Date()
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
-
-    #expect(learning.observe(pair, dictation: UUID(), at: now, isRealWord: { _ in false }, dictionary: &dictionary) != nil)
-    #expect(dictionary.count == 1)
-    #expect(dictionary.first?.text == "Brynlow")
-    #expect(dictionary.first?.heardAs == ["Brinlow"])
-    #expect(dictionary.first?.learnedAt == now)
-    #expect(polish("Call brinlow again.", dictionary: dictionary) == "Call Brynlow again.")
+    for count in 1...2 {
+        let learned = learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary)
+        #expect((learned != nil) == (count == expected))
+        #expect(dictionary.map(\.text) == (expected > 0 && count >= expected ? [preferred] : []))
+        if let learned {
+            #expect(learned.pairs.map(\.heard) == [heard])
+            #expect(learned.pairs.map(\.preferred) == [preferred])
+            #expect(dictionary.first?.heardAs == [heard])
+            #expect(dictionary.first?.learnedAt == now)
+        }
+    }
 }
 
 @Test
-func realWordCorrectionNeedsTwoDistinctDictationsWithinThirtyDays() throws {
-    let pair = try #require(correction(from: "Please check the cash today.", to: "Please check the cache today."))
-    let now = Date()
-    let first = UUID(), second = UUID()
+func evidenceCountsDistinctDictationsAndExpiresAfterThirtyDays() throws {
+    let candidates = corrections(from: "Open the data app.", to: "Open the Dayta app.")
+    let now = Date(), first = UUID(), second = UUID()
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
 
-    #expect(learning.observe(pair, dictation: first, at: now, isRealWord: { _ in true }, dictionary: &dictionary) == nil)
-    #expect(learning.observe(pair, dictation: first, at: now, isRealWord: { _ in true }, dictionary: &dictionary) == nil)
-    #expect(dictionary.isEmpty)
-
+    for _ in 0..<2 {
+        #expect(learning.observe(candidates, dictation: first, at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
+    }
     learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
     let expired = now.addingTimeInterval(30 * 24 * 60 * 60)
-    #expect(learning.observe(pair, dictation: second, at: expired, isRealWord: { _ in true }, dictionary: &dictionary) == nil)
-    #expect(learning.observe(pair, dictation: UUID(), at: expired, isRealWord: { _ in true }, dictionary: &dictionary) != nil)
-    #expect(dictionary.first?.heardAs == ["cash"])
+    #expect(learning.observe(candidates, dictation: second, at: expired, isKnown: known.contains, dictionary: &dictionary) == nil)
+    #expect(learning.observe(candidates, dictation: UUID(), at: expired, isKnown: known.contains, dictionary: &dictionary) != nil)
+    #expect(dictionary.first?.heardAs == ["data app"])
 }
 
 @Test
-func ignoresRewritesAndCapitalizationOrPunctuationChanges() {
-    #expect(correction(from: "The wind shall blow away the rain.", to: "The sun will shine through every cloud.") == nil)
-    #expect(correction(from: "Call me Ishmael.", to: "Call me ISHMAEL!") == nil)
-    #expect(correction(from: "Call me Ishmael.", to: "Call me Ish-mael.") == nil)
+func dictionaryWordsAreOrdinaryAndHeardFormsCannotBeReassigned() {
+    let candidates = corrections(from: "Use dayta app.", to: "Use Daytah app.")
+    let entry = WordDictionaryEntry(id: UUID(), text: "Dayta Tools", createdAt: .now, heardAs: ["dayta  app"])
+    var learning = CorrectionLearning()
+    var dictionary = [entry]
+    for _ in 0..<2 {
+        #expect(learning.observe(candidates, dictation: UUID(), at: .now, isKnown: known.contains, dictionary: &dictionary) == nil)
+    }
+    #expect(dictionary == [entry])
 }
 
 @Test
@@ -50,27 +88,61 @@ func ignoresEditsOutsideTheVerifiedSpan() throws {
     let after = " The final sentence stays in place."
     let span = try #require(PastedSpan(text: pasted, in: before + pasted + after, at: before.utf16.count))
     let edit = try #require(span.edit(in: "An edited sentence appears in the same document. " + pasted + after))
-    #expect(correction(from: pasted, to: edit) == nil)
+    #expect(corrections(from: pasted, to: edit).isEmpty)
     #expect(span.edit(in: before + "Please call Brynlow today." + after) == "Please call Brynlow today.")
     #expect(span.edit(in: before + pasted) == nil)
 }
 
 @Test
-func undoRemovesOnlyTheLearnedVariantAndBlocksThePair() throws {
-    let pair = try #require(correction(from: "Please call Brinlow today.", to: "Please call Brynlow today."))
+func learnsAndUndoesTheBatchTogether() throws {
+    let candidates = corrections(from: "Call Kworra and then Daytah today.", to: "Call Quorra and then Dayta today.")
     let now = Date()
-    let existing = WordDictionaryEntry(id: UUID(), text: "Brynlow", createdAt: now, heardAs: ["Breenlo"])
-    for startingDictionary in [[], [existing]] {
-        var learning = CorrectionLearning()
-        var dictionary = startingDictionary
-        let learned = try #require(learning.observe(pair, dictation: UUID(), at: now, isRealWord: { _ in false }, dictionary: &dictionary))
+    let existing = WordDictionaryEntry(id: UUID(), text: "Quorra", createdAt: now, heardAs: ["Korra"])
+    var learning = CorrectionLearning()
+    var dictionary = [existing]
+    let learned = try #require(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary))
+    #expect(learned.pairs.map(\.preferred) == ["Quorra", "Dayta"])
+    #expect(dictionary.map(\.heardAs) == [["Korra", "Kworra"], ["Daytah"]])
 
-        learning.undo(learned, dictionary: &dictionary)
-        #expect(dictionary == startingDictionary)
-        learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
-        #expect(learning.observe(pair, dictation: UUID(), at: now, isRealWord: { _ in false }, dictionary: &dictionary) == nil)
-        #expect(dictionary == startingDictionary)
+    learning.undo(learned, dictionary: &dictionary)
+    #expect(dictionary == [existing])
+    learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
+    #expect(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
+    #expect(dictionary == [existing])
+}
+
+@Test
+func removalBlocksThePairUntilItIsManuallyAddedAgain() throws {
+    let candidates = corrections(from: "Please call Kworra today.", to: "Please call Quorra today.")
+    let now = Date()
+    var learning = CorrectionLearning()
+    var dictionary: [WordDictionaryEntry] = []
+    _ = try #require(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary))
+    let entry = dictionary.removeFirst()
+    let heard = try #require(entry.heardAs?.first)
+    learning.setBlocked(true, heard: heard, preferred: entry.text)
+    learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
+    #expect(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
+    #expect(dictionary.isEmpty)
+
+    recordCorrection(entry.text, for: heard, in: &dictionary, at: now)
+    learning.setBlocked(false, heard: heard, preferred: entry.text)
+    #expect(dictionary.first?.heardAs == ["Kworra"])
+    #expect(learning == CorrectionLearning())
+}
+
+@Test(arguments: [
+    ("open the data app", "open the Dayta app"),
+    ("the data is wrong", "the data is wrong"),
+])
+func polishAppliesTheWidenedCorrectionOnlyInContext(input: String, expected: String) {
+    let candidates = corrections(from: "Open the data app.", to: "Open the Dayta app.")
+    var learning = CorrectionLearning()
+    var dictionary: [WordDictionaryEntry] = []
+    for _ in 0..<2 {
+        _ = learning.observe(candidates, dictation: UUID(), at: .now, isKnown: known.contains, dictionary: &dictionary)
     }
+    #expect(polish(input, dictionary: dictionary) == expected)
 }
 
 @Test(arguments: [
@@ -90,26 +162,12 @@ func similarity(heard: String, preferred: String, expected: Bool) {
 }
 
 @Test
-func preservesThePhraseAndLeavesOrdinaryCloudAlone() throws {
-    let pair = try #require(correction(from: "Use cloud garden today.", to: "Use Claude Garden today."))
-    #expect(pair.heard == "cloud garden")
-    #expect(pair.preferred == "Claude Garden")
-    var learning = CorrectionLearning()
-    var dictionary: [WordDictionaryEntry] = []
-    #expect(learning.observe(pair, dictation: UUID(), at: .now, isRealWord: { _ in true }, dictionary: &dictionary) == nil)
-    #expect(learning.observe(pair, dictation: UUID(), at: .now, isRealWord: { _ in true }, dictionary: &dictionary) != nil)
-    #expect(polish("The cloud blocks the sun. Use cloud garden here.", dictionary: dictionary)
-            == "The cloud blocks the sun. Use Claude Garden here.")
-}
-
-@Test
-func coalescesRepeatedCorrectionsAndRejectsMixedOrAmbiguousEdits() throws {
-    let repeated = try #require(correction(from: "Check the cash and then the cash again.",
-                                           to: "Check the cache and then the cache again."))
-    #expect(repeated == correction(from: "Check the cash again.", to: "Check the cache again."))
-    #expect(correction(from: "Call Brinlow and then Kordel.", to: "Call Brynlow and then Kerdel.") == nil)
-    #expect(correction(from: "Let's visit Brinlow", to: "Let's visit Brynlow at") == nil)
-    let joined = try #require(correction(from: "Let's visit Brin Lowe today.", to: "Let's visit Brynlow today."))
-    #expect(joined.heard == "Brin Lowe")
-    #expect(joined.preferred == "Brynlow")
+func coalescesRepeatedPairsAndDropsConflictsAndRewrites() {
+    let repeated = corrections(from: "Call Kworra and then Kworra again.", to: "Call Quorra and then Quorra again.")
+    #expect(repeated.map(\.pair.preferred) == ["Quorra"])
+    #expect(corrections(from: "Call Kworra and then Kworra again.", to: "Call Quorra and then Kwarra again.").isEmpty)
+    #expect(corrections(from: "Visit Brinlow", to: "Visit Brynlow at").isEmpty)
+    #expect(corrections(from: "Call Kworra and Kworra or Kworra then Kworra again.",
+                        to: "Call Quorra and Quorra or Quorra then Quorra again.").isEmpty)
+    #expect(corrections(from: "Cloud code here.", to: "Claude Code here.").isEmpty)
 }

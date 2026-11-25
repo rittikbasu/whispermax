@@ -578,8 +578,8 @@ final class AppController {
                         mayPaste: canSend,
                         localEditor: trialTarget, onPasteDispatched: {
                         if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
-                    }, onCorrection: { [weak self] pair in
-                        self?.observeCorrection(pair, dictation: id)
+                    }, onCorrection: { [weak self] candidates in
+                        self?.observeCorrection(candidates, dictation: id)
                     })
                 } catch is RecorderIssue {
                     if trialTarget != nil { throw RecorderIssue.trialDeliveryFailed }
@@ -666,11 +666,11 @@ final class AppController {
         dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
     }
 
-    private func observeCorrection(_ pair: Correction, dictation: UUID) {
+    private func observeCorrection(_ candidates: [CorrectionCandidate], dictation: UUID) {
         guard loadDictionary() else { return }
         var learning = correctionLearning
         var entries = wordDictionary
-        let learned = learning.observe(pair, dictation: dictation, at: .now, isRealWord: { word in
+        let learned = learning.observe(candidates, dictation: dictation, at: .now, isKnown: { word in
             NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
                                                 inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
         }, dictionary: &entries)
@@ -741,10 +741,9 @@ final class AppController {
     }
 
     func showRecorderLearningFixture() {
-        let pair = correction(from: "Please call Brynloe today.", to: "Please call Brynlow today.")!
-        observeCorrection(pair, dictation: UUID())
-        observeCorrection(pair, dictation: UUID())
-        precondition(learnedNotice?.pair == pair && wordDictionary.contains { $0.text == pair.preferred })
+        let candidates = corrections(from: "Please call Brynloe today.", to: "Please call Brynlow today.")
+        observeCorrection(candidates, dictation: UUID())
+        precondition(learnedNotice?.pairs == candidates.map(\.pair) && wordDictionary.contains { $0.text == "Brynlow" })
     }
 
     func showRecorderMissFixture(clipboardCount: Int) {
@@ -1083,7 +1082,16 @@ final class AppController {
             id: id, text: word, createdAt: entry.createdAt,
             heardAs: forms ?? entry.heardAs, learnedAt: entry.learnedAt
         )
-        return saveDictionary(entries)
+        var learning = correctionLearning
+        if let forms {
+            for form in entry.heardAs ?? [] where !forms.contains(form) {
+                learning.setBlocked(true, heard: form, preferred: entry.text)
+            }
+            for form in forms where entry.heardAs?.contains(form) != true {
+                learning.setBlocked(false, heard: form, preferred: word)
+            }
+        }
+        return saveDictionary(entries, learning: learning)
     }
 
     func fixWord(in entry: TranscriptEntry, range: NSRange, replacement: String) -> String? {
@@ -1095,8 +1103,11 @@ final class AppController {
         var corrected = entry.text
         corrected.replaceSubrange(range, with: word)
         var entries = wordDictionary
-        recordCorrection(word, for: String(entry.text[range]), in: &entries, at: Date())
-        guard saveDictionary(entries) else { return "Could not save to Dictionary. The transcript was not changed." }
+        let heard = String(entry.text[range])
+        recordCorrection(word, for: heard, in: &entries, at: Date())
+        var learning = correctionLearning
+        learning.setBlocked(false, heard: heard, preferred: word)
+        guard saveDictionary(entries, learning: learning) else { return "Could not save to Dictionary. The transcript was not changed." }
         guard library.change(entry, text: corrected) else {
             return "Saved to Dictionary. Could not update this transcript. Try again."
         }
@@ -1246,8 +1257,10 @@ final class AppController {
     }
 
     func deleteWordDictionaryEntry(_ entry: WordDictionaryEntry) {
-        guard loadDictionary() else { return }
-        _ = saveDictionary(wordDictionary.filter { $0.id != entry.id })
+        guard loadDictionary(), let current = wordDictionary.first(where: { $0.id == entry.id }) else { return }
+        var learning = correctionLearning
+        for form in current.heardAs ?? [] { learning.setBlocked(true, heard: form, preferred: current.text) }
+        _ = saveDictionary(wordDictionary.filter { $0.id != entry.id }, learning: learning)
     }
 
     func deleteEntry(_ entry: TranscriptEntry) {
