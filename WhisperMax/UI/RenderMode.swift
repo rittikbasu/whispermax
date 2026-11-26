@@ -2058,6 +2058,9 @@ enum RenderMode {
         let firstNotice = controller.learnedNotice
         settle(edited)
         precondition(firstNotice != nil && controller.learnedNotice === firstNotice)
+        field = "Ask for follow-up changes" // A sent message leaves only the composer's placeholder.
+        watch.readWatchedField()
+        precondition(controller.learnedNotice === firstNotice && controller.wordDictionary.map(\.text) == ["Quorra"])
         watch.stop()
         controller.undoLearnedCorrection()
         startWatch(with: pasted)
@@ -2080,10 +2083,11 @@ enum RenderMode {
         precondition(rows[0]["end"] as? String == "lost" && rows[0]["loss"] as? String == "spanLost" && rows[0]["settles"] as? Int == 4)
         precondition(rows[0]["failedReads"] as? Int == 2 && rows[0]["lastFailedStep"] as? String == "value")
         precondition(rows[1]["watch"] as? String == "spanMissing" && rows[1]["step"] as? String == "span" && rows[1]["foundAt"] is Int)
-        precondition(rows.compactMap { $0["learned"] as? Int } == [1, 0, 0, 0] && rows[2]["known"] as? Int == 1)
+        precondition(rows.compactMap { $0["learned"] as? Int } == [1, 0, 0, 0] && rows[2]["known"] as? Int == 1
+            && rows[2]["end"] as? String == "rewritten")
         precondition(rows[3]["end"] as? String == "undone" && rows[4]["blocked"] as? Int == 1)
         precondition([pasted, edited, "Qworra", "Quorra", "Quor"].allSatisfy { !data.contains($0) })
-        print("Learning: remount, read retries, empty composer, settle, revert, Undo and text-free log passed")
+        print("Learning: remount, read retries, empty composer, sent message, settle, revert, Undo and text-free log passed")
     }
 
     private static func seedHistory(_ entries: AnyRandomAccessCollection<TranscriptEntry>, totals: [String: DailyTotal],

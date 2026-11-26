@@ -5,7 +5,7 @@ import Engine
 @MainActor
 final class CorrectionWatch {
     typealias Completion = ([CorrectionCandidate], CorrectionLearning.Learned?) -> (CorrectionLearning.Learned?, CorrectionLearning.Counts)?
-    private enum End: String { case deadline, lost, stopped, disabled, undone }
+    private enum End: String { case deadline, lost, rewritten, stopped, disabled, undone }
     enum Trigger { case poll, notification, activation, stop }
 
     private struct Watch {
@@ -118,6 +118,8 @@ final class CorrectionWatch {
         } else {
             self.watch?.reads += 1
             guard let edited = edit else { finish(.lost); return }
+            // A change this large isn't a fix (a sent message, a placeholder, a rewrite), so keep what was learned.
+            if correctionDiff(from: watch.span.text, to: edited).tooMuch { finish(.rewritten); return }
             if edited != watch.latest {
                 self.watch?.latest = edited
                 self.watch?.settleAt = edited == watch.applied ? nil : now + .seconds(2)
