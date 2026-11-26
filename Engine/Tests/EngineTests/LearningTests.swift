@@ -14,7 +14,7 @@ private let known: Set<String> = [
     ("Use quilnote for this.", "Use Quill Note for this.", 1, "quilnote", "Quill Note"),
     ("Open github now.", "Open GitHub now.", 1, "github", "GitHub"),
     ("Please open cloud code now.", "Please open Claude Code now.", 0, "", ""),
-    ("Please call the a p i.", "Please call the API.", 0, "", ""),
+    ("Please call the a p i.", "Please call the API.", 1, "a p i", "API"),
     ("Open the data app.", "Open the Dayta app.", 0, "", ""),
     ("opened login", "OpenEd login", 0, "", ""),
     ("Use the data.", "Use the Dayta.", 0, "", ""),
@@ -129,7 +129,7 @@ func polishAppliesALearnedWordEverywhere() {
     #expect(polish("ask kworra about it", dictionary: dictionary) == "ask Quorra about it")
 }
 
-@Test(arguments: [("Kevin", "Kevyn"), ("data", "Dayta"), ("us", "US"), ("cloud code", "Claude Code"), ("a p i", "API")])
+@Test(arguments: [("Kevin", "Kevyn"), ("data", "Dayta"), ("us", "US"), ("cloud code", "Claude Code")])
 func logsRealWordRejections(heard: String, preferred: String) {
     var learning = CorrectionLearning(), dictionary: [WordDictionaryEntry] = []
     let candidates = corrections(from: "Please check the \(heard) again today.", to: "Please check the \(preferred) again today.")
@@ -178,4 +178,18 @@ func countsChangedGroupsEvenWhenDiffRejectsTheEdit(pasted: String, edited: Strin
     #expect(diff.changes == changes)
     #expect(diff.tooMuch == tooMuch)
     if tooMuch { #expect(diff.candidates.isEmpty) }
+}
+
+@Test(arguments: [
+    ("Can it get T3 Core right?", "Can it get T3Code right?", ["T3Code"]),
+    ("Book it on Rail One today.", "Book it on RailOne today.", ["RailOne"]),
+    ("Book it on rail one today.", "Book it on Rail One today.", []),
+    ("I want the rail one day.", "I want the railone day.", []),
+])
+func digitsAreNotWordsAndJoinedNamesAreSafe(pasted: String, edited: String, learned: [String]) {
+    var learning = CorrectionLearning()
+    var dictionary: [WordDictionaryEntry] = []
+    let isKnown: (String) -> Bool = { ["can", "it", "get", "core", "right", "book", "on", "rail", "one", "today", "i", "want", "the", "day", "t3"].contains($0.lowercased()) }
+    _ = learning.observe(corrections(from: pasted, to: edited), at: .now, isKnown: isKnown, dictionary: &dictionary)
+    #expect(dictionary.map(\.text) == learned)
 }

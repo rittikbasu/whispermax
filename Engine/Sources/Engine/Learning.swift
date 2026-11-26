@@ -176,10 +176,14 @@ public struct CorrectionLearning: Codable, Equatable {
         let dictionaryWords = Set(dictionary.flatMap { entry in wordRanges(entry.text).map { entry.text[$0].lowercased() } })
         let changes: [(Correction, UUID, Bool, Date?)] = candidates.compactMap { candidate in
             let heard = candidate.pair.heard, preferred = candidate.pair.preferred
+            // The spell checker skips words with digits, so "T3" would pass as English.
             let ordinary = wordRanges(heard).map { String(heard[$0]) }.allSatisfy {
-                isKnown($0) || isKnown($0.lowercased()) || dictionaryWords.contains($0.lowercased())
+                !$0.contains(where: \.isNumber) && (isKnown($0) || isKnown($0.lowercased()) || dictionaryWords.contains($0.lowercased()))
             }
-            guard !ordinary else { reject(.realWord); return nil }
+            // Joining real words into one capitalised name ("Rail One" -> "RailOne") is still safe to replace.
+            let joined = wordRanges(heard).count > 1 && !preferred.contains(where: \.isWhitespace)
+                && similarityKey(heard) == similarityKey(preferred) && preferred.dropFirst().contains(where: \.isUppercase)
+            guard !ordinary || joined else { reject(.realWord); return nil }
             // The spell checker also knows many names, so a capital is enough when what was heard is not a word.
             guard wordRanges(preferred).contains(where: {
                 let word = preferred[$0], lower = word.lowercased()

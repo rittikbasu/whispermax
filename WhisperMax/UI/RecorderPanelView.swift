@@ -494,7 +494,17 @@ final class RecorderPanelView: NSView {
                 let line = Self.textLine("Learned ", font: font)
                 let prefix = Self.lineWidth(line) + 4
                 Self.drawLine(line, at: left, midY: mid, font: font)
-                drawText(learnedRow(words).text, at: left + prefix, midY: mid, font: Self.learnedFont)
+                // Names in bold, separated by a plain grey "and", so each name reads as its own.
+                let row = learnedRow(words), names = row.text == words.joined(separator: " and ") ? words : [row.text]
+                var x = left + prefix
+                for (index, name) in names.enumerated() {
+                    let part = Self.textLine((index > 0 ? " and " : ""), font: font, color: Self.secondaryGray)
+                    Self.drawLine(part, at: x, midY: mid, font: font)
+                    x += Self.lineWidth(part)
+                    let word = Self.textLine(name, font: Self.learnedFont)
+                    Self.drawLine(word, at: x, midY: mid, font: Self.learnedFont)
+                    x += Self.lineWidth(word)
+                }
             } else if case .noSound(let name) = item {
                 let lead = Self.textLine("No sound ", font: Self.rowFont)
                 let prefix = Self.lineWidth(lead)
