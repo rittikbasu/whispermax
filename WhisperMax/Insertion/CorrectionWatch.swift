@@ -44,7 +44,13 @@ final class CorrectionWatch {
                 || caret == NSRange(location: start, length: pasted.utf16.count) else { fail(.selection, "selection"); return }
         func pastedSpan(_ text: String) -> PastedSpan? { PastedSpan(text: pasted, in: text, at: start) }
         guard let text = value(read, focused, { pastedSpan($0) != nil }) else { fail(.unreadable, read.step); return }
-        guard let span = pastedSpan(text) else { fail(.spanMissing, "span"); return }
+        guard let span = pastedSpan(text) else {
+            // Numbers only: where the pasted text actually is, to tell a moved paste from a changed one.
+            let found = text.range(of: pasted).map { NSRange($0, in: text).location } ?? -1
+            log.append(.spanMissing, details: ["step": "span", "length": text.utf16.count, "start": start,
+                "pasted": pasted.utf16.count, "foundAt": found, "copies": text.components(separatedBy: pasted).count - 1])
+            return
+        }
 
         stop()
         let target = observation?(focused)

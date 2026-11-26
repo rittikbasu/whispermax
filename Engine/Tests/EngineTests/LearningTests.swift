@@ -184,12 +184,14 @@ func countsChangedGroupsEvenWhenDiffRejectsTheEdit(pasted: String, edited: Strin
     ("Can it get T3 Core right?", "Can it get T3Code right?", ["T3Code"]),
     ("Book it on Rail One today.", "Book it on RailOne today.", ["RailOne"]),
     ("Book it on rail one today.", "Book it on Rail One today.", []),
-    ("I want the rail one day.", "I want the railone day.", []),
+    ("I want the rail one day.", "I want the railone day.", ["railone"]),
+    ("I want the rail one day.", "I want the railroad day.", []),
+    ("Can it get sun bloom right?", "Can it get sharedwhisper right?", ["sharedwhisper"]),
 ])
 func digitsAreNotWordsAndJoinedNamesAreSafe(pasted: String, edited: String, learned: [String]) {
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
-    let isKnown: (String) -> Bool = { ["can", "it", "get", "core", "right", "book", "on", "rail", "one", "today", "i", "want", "the", "day", "t3"].contains($0.lowercased()) }
+    let isKnown: (String) -> Bool = { ["can", "it", "get", "core", "right", "book", "on", "rail", "one", "today", "i", "want", "the", "day", "t3", "railroad", "super", "whisper"].contains($0.lowercased()) }
     _ = learning.observe(corrections(from: pasted, to: edited), at: .now, isKnown: isKnown, dictionary: &dictionary)
     #expect(dictionary.map(\.text) == learned)
 }
