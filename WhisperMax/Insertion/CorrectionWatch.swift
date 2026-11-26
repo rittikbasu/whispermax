@@ -101,16 +101,16 @@ final class CorrectionWatch {
         let read = AccessibilityRead(until: min(watch.deadline, .now + .milliseconds(300)))
         let (edit, failure) = watch.read(read, watch.latest)
         if let failure {
+            // A fix seen before the field stopped reading (a sent message) still settles on time.
             self.watch?.failedReads += 1
             self.watch?.lastFailedStep = failure
-            if trigger == .stop { finish(.stopped) }
-            return
-        }
-        self.watch?.reads += 1
-        guard let edited = edit else { finish(.lost); return }
-        if edited != watch.latest {
-            self.watch?.latest = edited
-            self.watch?.settleAt = edited == watch.applied ? nil : now + .seconds(2)
+        } else {
+            self.watch?.reads += 1
+            guard let edited = edit else { finish(.lost); return }
+            if edited != watch.latest {
+                self.watch?.latest = edited
+                self.watch?.settleAt = edited == watch.applied ? nil : now + .seconds(2)
+            }
         }
         if trigger == .stop { finish(.stopped) }
         else if let deadline = self.watch?.settleAt, now >= deadline { self.watch?.settles += 1; apply() }
