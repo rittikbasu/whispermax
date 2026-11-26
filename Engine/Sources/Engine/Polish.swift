@@ -6,13 +6,16 @@ public struct WordDictionaryEntry: Identifiable, Codable, Hashable {
     public let createdAt: Date
     public var heardAs: [String]?
     public internal(set) var learnedAt: Date?
+    var automaticallyAdded: Bool?
+    var wasLearned: Bool { automaticallyAdded ?? (createdAt == learnedAt) }
 
-    public init(id: UUID, text: String, createdAt: Date, heardAs: [String]? = nil, learnedAt: Date? = nil) {
+    public init(id: UUID, text: String, createdAt: Date, heardAs: [String]? = nil, learnedAt: Date? = nil, automaticallyAdded: Bool? = nil) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
         self.heardAs = heardAs
         self.learnedAt = learnedAt
+        self.automaticallyAdded = automaticallyAdded
     }
 }
 
@@ -31,10 +34,10 @@ public func recordCorrection(
         let entry = dictionary[index]
         dictionary[index] = WordDictionaryEntry(
             id: entry.id, text: word, createdAt: entry.createdAt,
-            heardAs: (entry.heardAs ?? []) + forms, learnedAt: entry.learnedAt ?? date
+            heardAs: (entry.heardAs ?? []) + forms, learnedAt: entry.learnedAt ?? date, automaticallyAdded: false
         )
     } else {
-        dictionary.append(WordDictionaryEntry(id: UUID(), text: word, createdAt: date, heardAs: forms, learnedAt: date))
+        dictionary.append(WordDictionaryEntry(id: UUID(), text: word, createdAt: date, heardAs: forms, learnedAt: date, automaticallyAdded: false))
     }
 }
 

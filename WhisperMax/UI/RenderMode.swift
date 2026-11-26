@@ -2014,33 +2014,45 @@ enum RenderMode {
         let watch = service.corrections
         let log = LearningLog(directory: scratch, bundleID: "test.whispermax.editor", role: "AXTextArea")
         let pasted = "Please call Qworra today.", partial = "Please call Quor today.", edited = "Please call Quorra today."
-        let prefix = "Private field context. "
-        let start = prefix.utf16.count
-        let caret = NSRange(location: start + pasted.utf16.count, length: 0)
-        var field = ""
+        let caret = NSRange(location: pasted.utf16.count, length: 0)
+        var field = "", focused: Int? = 0, readable = true, walks = 0
         func startWatch(with text: String) {
-            field = prefix + text
-            watch.start(pasted: pasted, selection: NSRange(location: start, length: 0), log: log,
-                        fingerprint: { _ in .init(count: field.utf16.count, selection: caret) },
-                        value: { _, _ in field }, complete: controller.observeCorrection)
+            field = text
+            watch.start(pasted: pasted, selection: NSRange(location: 0, length: 0), log: log,
+                        focus: { _ in focused }, permits: { _, _ in walks += 1; return true }, selected: { _, _ in caret },
+                        value: { _, target, verify in
+                precondition(target == focused)
+                return readable ? AccessibilityRead.fullText(field, count: field.utf16.count + (verify != nil && field == pasted ? 1 : 0),
+                                                             verify: verify, range: { nil }) : nil
+            }, complete: controller.observeCorrection)
         }
         var now = ContinuousClock.now
         func settle(_ text: String) {
-            field = prefix + text
+            field = text
             watch.readWatchedField(at: now + .milliseconds(1))
             now += .seconds(2) + .milliseconds(1)
             watch.readWatchedField(at: now)
         }
 
+        focused = 1 // The pre-paste selection belonged to the editor before it remounted.
         startWatch(with: pasted)
+        focused = nil
+        watch.readWatchedField()
+        focused = 2
+        watch.readWatchedField() // Adopt the remounted field while its pasted span is still present.
+        readable = false
+        watch.readWatchedField()
+        readable = true
         settle(partial)
         precondition(controller.learnedNotice?.pairs.map(\.preferred) == ["Quor"] && controller.wordDictionary.map(\.text) == ["Quor"])
         settle(edited)
         precondition(controller.learnedNotice?.pairs.map(\.preferred) == ["Quorra"] && controller.wordDictionary.map(\.text) == ["Quorra"])
         settle(pasted)
         precondition(controller.learnedNotice == nil && controller.wordDictionary.isEmpty)
-        field = prefix + edited
-        watch.stop() // Apply a new edit before its settle deadline.
+        settle(edited)
+        field = ""
+        watch.readWatchedField()
+        precondition(controller.wordDictionary.map(\.text) == ["Quorra"] && walks == 2)
         startWatch(with: edited) // The app already changed the paste before the watch could verify it.
         startWatch(with: pasted)
         let firstNotice = controller.learnedNotice
@@ -2065,12 +2077,13 @@ enum RenderMode {
         precondition(rows.count == 5 && data.hasSuffix("\n"))
         precondition(rows.allSatisfy { $0["time"] is String && $0["role"] as? String == "AXTextArea"
             && $0["bundleID"] as? String == "test.whispermax.editor" })
-        precondition(rows[0]["end"] as? String == "stopped" && rows[0]["changes"] as? Int == 1 && rows[0]["settles"] as? Int == 3)
-        precondition(rows[1]["watch"] as? String == "spanMissing" && rows[1]["end"] == nil)
+        precondition(rows[0]["end"] as? String == "lost" && rows[0]["loss"] as? String == "spanLost" && rows[0]["settles"] as? Int == 4)
+        precondition(rows[0]["failedReads"] as? Int == 2 && rows[0]["lastFailedStep"] as? String == "value")
+        precondition(rows[1]["watch"] as? String == "spanMissing" && rows[1]["step"] as? String == "span" && rows[1]["axError"] as? Int == 0)
         precondition(rows.compactMap { $0["learned"] as? Int } == [1, 0, 0, 0] && rows[2]["known"] as? Int == 1)
         precondition(rows[3]["end"] as? String == "undone" && rows[4]["blocked"] as? Int == 1)
-        precondition([pasted, edited, "Qworra", "Quorra", "Quor", prefix].allSatisfy { !data.contains($0) })
-        print("Learning: early settle, replacement, revert, final edit, known rule, Undo and text-free log passed")
+        precondition([pasted, edited, "Qworra", "Quorra", "Quor"].allSatisfy { !data.contains($0) })
+        print("Learning: remount, read retries, empty composer, settle, revert, Undo and text-free log passed")
     }
 
     private static func seedHistory(_ entries: AnyRandomAccessCollection<TranscriptEntry>, totals: [String: DailyTotal],

@@ -6,7 +6,6 @@ import Engine
 final class CorrectionWatch {
     typealias Completion = ([CorrectionCandidate], CorrectionLearning.Learned?) -> (CorrectionLearning.Learned?, CorrectionLearning.Counts)?
     private enum End: String { case deadline, lost, stopped, disabled, undone }
-    private enum Loss: String { case unreadable, spanLost }
     enum Trigger { case poll, notification, activation, stop }
 
     private struct Watch {
@@ -17,7 +16,8 @@ final class CorrectionWatch {
         var settleAt: ContinuousClock.Instant?, learned: CorrectionLearning.Learned?
         var details: [String: Any] = ["changes": 0, "candidates": 0]
         var reads = 0, failedReads = 0, notifications = 0, activations = 0, settles = 0
-        let read: (AccessibilityRead) -> String?
+        var lastFailedStep: String?
+        let read: (AccessibilityRead, String) -> (edit: String?, failure: String?)
         let observer: AXObserver?
         let activation: NSObjectProtocol?
         let poll: Task<Void, Never>
@@ -32,29 +32,32 @@ final class CorrectionWatch {
         return defaults.object(forKey: "LearnFromCorrections") == nil || defaults.bool(forKey: "LearnFromCorrections")
     }
 
-    func start(pasted: String, selection: NSRange?, log: LearningLog, target: (field: AXUIElement, pid: pid_t)? = nil,
-               fingerprint: @escaping (AccessibilityRead) -> AccessibilityRead.Fingerprint?,
-               value: @escaping (AccessibilityRead, Int) -> String?, complete: @escaping Completion) {
+    func start<Field: Equatable>(pasted: String, selection: NSRange?, log: LearningLog, observation: ((Field) -> (AXUIElement, pid_t))? = nil,
+               focus: @escaping (AccessibilityRead) -> Field?, permits: @escaping (AccessibilityRead, Field) -> Bool,
+               selected: (AccessibilityRead, Field) -> NSRange?,
+               value: @escaping (AccessibilityRead, Field, ((String) -> Bool)?) -> String?, complete: @escaping Completion) {
         let read = AccessibilityRead()
-        guard let after = fingerprint(read) else { log.append(.unreadable); return }
-        guard let start = selection?.location, pasted.utf16.count <= after.count - start else { log.append(.selection); return }
-        let end = start + pasted.utf16.count
-        guard after.selection == NSRange(location: end, length: 0) || after.selection == NSRange(location: start, length: end - start)
-        else { log.append(.selection); return }
-        guard let text = value(read, after.count) else { log.append(.unreadable); return }
-        guard let span = PastedSpan(text: pasted, in: text, at: start) else { log.append(.spanMissing); return }
+        func fail(_ watch: LearningLog.Watch, _ step: String) { log.append(watch, details: ["step": step, "axError": read.error.rawValue]) }
+        guard let focused = focus(read), permits(read, focused) else { fail(.unreadable, "walk"); return }
+        guard let start = selection?.location, let caret = selected(read, focused),
+              caret == NSRange(location: start + pasted.utf16.count, length: 0)
+                || caret == NSRange(location: start, length: pasted.utf16.count) else { fail(.selection, "selection"); return }
+        func pastedSpan(_ text: String) -> PastedSpan? { PastedSpan(text: pasted, in: text, at: start) }
+        guard let text = value(read, focused, { pastedSpan($0) != nil }) else { fail(.unreadable, read.step); return }
+        guard let span = pastedSpan(text) else { fail(.spanMissing, "span"); return }
 
         stop()
+        let target = observation?(focused)
         let started = ContinuousClock.now
         let deadline = started + .seconds(60)
         var observer: AXObserver?
-        if let target, AXObserverCreate(target.pid, { _, _, _, context in
+        if let (field, pid) = target, AXObserverCreate(pid, { _, _, _, context in
             guard let context else { return }
             MainActor.assumeIsolated { Unmanaged<CorrectionWatch>.fromOpaque(context).takeUnretainedValue().readWatchedField(.notification) }
         }, &observer) == .success, let observer {
             let context = Unmanaged.passUnretained(self).toOpaque()
-            AXObserverAddNotification(observer, target.field, kAXValueChangedNotification as CFString, context)
-            AXObserverAddNotification(observer, AXUIElementCreateApplication(target.pid),
+            AXObserverAddNotification(observer, field, kAXValueChangedNotification as CFString, context)
+            AXObserverAddNotification(observer, AXUIElementCreateApplication(pid),
                                       kAXFocusedUIElementChangedNotification as CFString, context)
             CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
@@ -65,16 +68,24 @@ final class CorrectionWatch {
         }
         let poll = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(until: min(deadline, .now + .seconds(1), self?.watch?.settleAt ?? deadline), clock: .continuous) }
+                let now = ContinuousClock.now, settle = self?.watch?.settleAt ?? deadline
+                do { try await Task.sleep(until: min(deadline, now + .seconds(1), settle > now ? settle : deadline), clock: .continuous) }
                 catch { return }
                 guard let self else { return }
                 readWatchedField(.poll)
                 if watch == nil { return }
             }
         }
-        watch = Watch(started: started, deadline: deadline, span: span, latest: span.text, applied: span.text, read: { read in
-            guard let count = fingerprint(read)?.count else { return nil }
-            return value(read, count)
+        var tracked = focused, checked = focused
+        watch = Watch(started: started, deadline: deadline, span: span, latest: span.text, applied: span.text, read: { read, latest in
+            guard let field = focus(read) else { return (nil, "walk") }
+            if field != tracked, field != checked, permits(read, field) { checked = field }
+            guard field == tracked || field == checked else { return (nil, "walk") }
+            guard let text = value(read, field, nil) else { return (nil, read.step) }
+            let edit = span.edit(in: text)
+            guard field == tracked || edit == span.text || edit == latest else { return (nil, "span") }
+            tracked = field
+            return (edit, nil)
         }, observer: observer, activation: activation, poll: poll, log: log, complete: complete)
     }
 
@@ -88,13 +99,15 @@ final class CorrectionWatch {
         guard enabled else { finish(.disabled); return }
         guard now < watch.deadline else { finish(.deadline); return }
         let read = AccessibilityRead(until: min(watch.deadline, .now + .milliseconds(300)))
-        guard let value = watch.read(read) else {
+        let (edit, failure) = watch.read(read, watch.latest)
+        if let failure {
             self.watch?.failedReads += 1
-            if ContinuousClock.now >= watch.deadline { finish(.deadline) } else { finish(.lost, loss: .unreadable) }
+            self.watch?.lastFailedStep = failure
+            if trigger == .stop { finish(.stopped) }
             return
         }
         self.watch?.reads += 1
-        guard let edited = watch.span.edit(in: value) else { finish(.lost, loss: .spanLost); return }
+        guard let edited = edit else { finish(.lost); return }
         if edited != watch.latest {
             self.watch?.latest = edited
             self.watch?.settleAt = edited == watch.applied ? nil : now + .seconds(2)
@@ -113,10 +126,11 @@ final class CorrectionWatch {
         self.watch?.details = ["changes": diff.changes, "candidates": diff.candidates.count]
         if diff.tooMuch { self.watch?.details["tooMuch"] = true }
         self.watch?.details["rejected"] = result?.1.rejected
+        self.watch?.details["healed"] = result?.1.healed
         result?.1.rejections.forEach { self.watch?.details[$0.key.rawValue] = $0.value }
     }
 
-    private func finish(_ end: End, loss: Loss? = nil) {
+    private func finish(_ end: End) {
         if end != .disabled && end != .undone { apply() }
         guard let watch else { return }
         self.watch = nil
@@ -130,7 +144,8 @@ final class CorrectionWatch {
             "activations": watch.activations, "edited": watch.latest != watch.span.text, "end": end.rawValue,
             "settles": watch.settles, "learned": end == .undone ? 0 : watch.learned?.pairs.count ?? 0,
         ]) { _, new in new }
-        details["loss"] = loss?.rawValue
+        if end == .lost { details["loss"] = "spanLost" }
+        details["lastFailedStep"] = watch.lastFailedStep
         watch.log.append(.started, details: details)
     }
 }

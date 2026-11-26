@@ -589,9 +589,9 @@ final class AppController {
             NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
                                                 inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
         }, dictionary: &entries, report: { counts = $0 })
-        if previous != nil || learned != nil {
+        if previous != nil || learned != nil || (counts?.healed ?? 0) > 0 {
             guard saveDictionary(entries, learning: learning) else { return nil }
-            setLearnedNotice(learned)
+            if previous != nil || learned != nil { setLearnedNotice(learned) }
         }
         return counts.map { (learned, $0) }
     }
@@ -888,7 +888,7 @@ final class AppController {
         var entries = wordDictionary
         entries[index] = WordDictionaryEntry(
             id: id, text: word, createdAt: entry.createdAt,
-            heardAs: forms ?? entry.heardAs, learnedAt: entry.learnedAt
+            heardAs: forms ?? entry.heardAs, learnedAt: entry.learnedAt, automaticallyAdded: false
         )
         var learning = correctionLearning
         if let forms {

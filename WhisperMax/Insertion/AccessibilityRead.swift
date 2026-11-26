@@ -2,23 +2,19 @@ import ApplicationServices
 import AppKit
 import Carbon.HIToolbox
 
-struct AccessibilityRead {
-    struct Fingerprint {
-        let count: Int
-        let selection: NSRange?
-        func differs(from before: Self) -> Bool {
-            count != before.count || (selection != nil && before.selection != nil && selection != before.selection)
-        }
-    }
-
+final class AccessibilityRead {
+    typealias Fingerprint = (count: Int?, selection: NSRange?)
     static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
     private let deadline: ContinuousClock.Instant
+    private(set) var error: AXError = .success
+    private(set) var step = "value"
     init(until deadline: ContinuousClock.Instant = .now + .milliseconds(300)) { self.deadline = deadline }
 
     func attribute(_ name: String, on element: AXUIElement) -> CFTypeRef? {
-        guard ContinuousClock.now < deadline else { return nil }
+        guard ContinuousClock.now < deadline else { error = .cannotComplete; return nil }
         var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+        error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        return error == .success ? value : nil
     }
     func element(_ name: String, on element: AXUIElement) -> AXUIElement? {
         guard let value = attribute(name, on: element), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
@@ -31,10 +27,11 @@ struct AccessibilityRead {
         var fieldPID: pid_t = 0
         return AXUIElementGetPid(field, &fieldPID) == .success && fieldPID == pid ? field : nil
     }
-    func isFocused(_ field: AXUIElement, in app: NSRunningApplication) -> Bool {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-            && focused(pid: app.processIdentifier).map { CFEqual($0, field) } == true
+    func focused(in app: NSRunningApplication) -> AXUIElement? {
+        guard !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return nil }
+        return focused(pid: app.processIdentifier)
     }
+    func isFocused(_ field: AXUIElement, in app: NSRunningApplication) -> Bool { focused(in: app) == field }
 
     func textLike(_ field: AXUIElement, role: String?) -> Bool {
         var current = field, role = role, textAncestor = false
@@ -60,17 +57,36 @@ struct AccessibilityRead {
     }
 
     func fingerprint(_ field: AXUIElement, in app: NSRunningApplication) -> Fingerprint? {
-        guard permitsTextRead(field, in: app), isFocused(field, in: app),
-              let count = attribute(kAXNumberOfCharactersAttribute, on: field) as? Int,
-              (0...20_000).contains(count) else { return nil }
+        guard isFocused(field, in: app) else { return nil }
+        let count = (attribute(kAXNumberOfCharactersAttribute, on: field) as? Int).flatMap { (0...20_000).contains($0) ? $0 : nil }
+        let selection = selection(in: field)
+        guard ContinuousClock.now < deadline, !IsSecureEventInputEnabled(), count != nil || selection != nil else { return nil }
+        return (count, selection)
+    }
+
+    func selection(in field: AXUIElement) -> NSRange? {
         var selection = CFRange()
-        let valid = attribute(kAXSelectedTextRangeAttribute, on: field).map {
-            CFGetTypeID($0) == AXValueGetTypeID()
-                && AXValueGetValue(unsafeDowncast($0, to: AXValue.self), .cfRange, &selection)
-                && (0...count).contains(selection.location) && (0...(count - selection.location)).contains(selection.length)
-        } ?? false
-        guard ContinuousClock.now < deadline, !IsSecureEventInputEnabled() else { return nil }
-        return Fingerprint(count: count, selection: valid ? NSRange(location: selection.location, length: selection.length) : nil)
+        guard let value = attribute(kAXSelectedTextRangeAttribute, on: field), CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cfRange, &selection),
+              (0...20_000).contains(selection.location), (0...(20_000 - selection.location)).contains(selection.length) else { return nil }
+        return NSRange(location: selection.location, length: selection.length)
+    }
+
+    static func fullText(_ value: String?, count: Int?, verify: ((String) -> Bool)?, range: () -> String?) -> String? {
+        if let value, value.utf16.count <= 20_000, count == nil || value.utf16.count == count || verify?(value) == true { return value }
+        return range()
+    }
+
+    func value(in field: AXUIElement, app: NSRunningApplication, verify: ((String) -> Bool)?) -> String? {
+        guard isFocused(field, in: app) else { step = "walk"; return nil }
+        let value = attribute(kAXValueAttribute, on: field) as? String
+        let count = attribute(kAXNumberOfCharactersAttribute, on: field) as? Int
+        step = value == nil && count == nil ? "count" : "value"
+        guard let text = Self.fullText(value, count: count, verify: verify, range: {
+            guard let count, (0...20_000).contains(count), count != 0 || value?.isEmpty != false else { return nil }
+            return self.text(in: field, app: app, range: NSRange(location: 0, length: count))
+        }), isFocused(field, in: app), ContinuousClock.now < deadline else { return nil }
+        return text
     }
 
     func text(in field: AXUIElement, app: NSRunningApplication, range: NSRange) -> String? {
@@ -78,15 +94,14 @@ struct AccessibilityRead {
         if range.length == 0 { return "" }
         var range = CFRange(location: range.location, length: range.length)
         var value: CFTypeRef?
-        guard let parameter = AXValueCreate(.cfRange, &range),
-              AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString,
-                                                        parameter, &value) == .success,
-              isFocused(field, in: app), ContinuousClock.now < deadline, !IsSecureEventInputEnabled(),
-              let text = value as? String, text.utf16.count == range.length else { return nil }
+        guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
+        error = AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString, parameter, &value)
+        guard error == .success, let text = value as? String, text.utf16.count == range.length,
+              isFocused(field, in: app), ContinuousClock.now < deadline else { return nil }
         return text
     }
 
-    private func permitsTextRead(_ field: AXUIElement, in app: NSRunningApplication) -> Bool {
+    func permitsTextRead(_ field: AXUIElement, in app: NSRunningApplication) -> Bool {
         let identity = ((app.bundleIdentifier ?? "") + " " + (app.localizedName ?? "")).lowercased()
         guard !IsSecureEventInputEnabled(), ![
             "terminal", "iterm", "ghostty", "warp", "hyper", "kitty", "wezterm", "alacritty", "tabby", "rioterm", " rio",
@@ -112,18 +127,13 @@ struct AccessibilityRead {
     }
 
     private func editingAttributes(_ role: String?) -> [String] {
-        switch role {
-        case "AXSlider", "AXIncrementor", "AXScrollBar", "AXCheckBox", "AXRadioButton": [kAXSelectedTextAttribute]
-        default: [kAXSelectedTextAttribute, kAXValueAttribute]
-        }
+        ["AXSlider", "AXIncrementor", "AXScrollBar", "AXCheckBox", "AXRadioButton"].contains(role ?? "")
+            ? [kAXSelectedTextAttribute] : [kAXSelectedTextAttribute, kAXValueAttribute]
     }
     private func settable(_ name: String, on field: AXUIElement) -> Bool? {
-        guard ContinuousClock.now < deadline else { return nil }
+        guard ContinuousClock.now < deadline else { error = .cannotComplete; return nil }
         var writable = DarwinBoolean(false)
-        switch AXUIElementIsAttributeSettable(field, name as CFString, &writable) {
-        case .success: return writable.boolValue
-        case .attributeUnsupported: return false
-        default: return nil
-        }
+        error = AXUIElementIsAttributeSettable(field, name as CFString, &writable)
+        return error == .success ? writable.boolValue : (error == .attributeUnsupported ? false : nil)
     }
 }

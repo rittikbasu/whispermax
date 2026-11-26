@@ -193,3 +193,33 @@ func digitsAreNotWordsAndJoinedNamesAreSafe(pasted: String, edited: String, lear
     _ = learning.observe(corrections(from: pasted, to: edited), at: .now, isKnown: isKnown, dictionary: &dictionary)
     #expect(dictionary.map(\.text) == learned)
 }
+
+@Test(arguments: [false, true])
+func protectsAndHealsDictionarySpellings(manual: Bool) throws {
+    func candidates(_ heard: String, _ preferred: String) -> [CorrectionCandidate] {
+        corrections(from: "Can it get \(heard) right?", to: "Can it get \(preferred) right?")
+    }
+    let now = Date()
+    var learning = CorrectionLearning(), dictionary: [WordDictionaryEntry] = []
+    if manual {
+        dictionary.append(.init(id: UUID(), text: "T3Code", createdAt: now))
+    }
+    let forward = candidates("T3 code", "T3Code")
+    _ = try #require(learning.observe(forward, at: now, isKnown: known.contains, dictionary: &dictionary))
+    let ownSpelling = learning.observe(candidates("t3code", "T3 core"), at: now, isKnown: known.contains, dictionary: &dictionary) {
+        #expect($0.rejections == [.ownSpelling: 1])
+    }
+    #expect(ownSpelling == nil)
+    #expect(dictionary.first?.heardAs == ["T3 code"])
+    let healed = learning.observe(candidates("T3Code", "T3 code"), at: now, isKnown: known.contains, dictionary: &dictionary) {
+        #expect($0.healed == 1 && $0.rejected == 0)
+    }
+    #expect(healed == nil)
+    #expect(dictionary.map(\.text) == (manual ? ["T3Code"] : []))
+    #expect(dictionary.first?.heardAs?.isEmpty ?? true)
+    learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
+    let blocked = learning.observe(forward, at: now, isKnown: known.contains, dictionary: &dictionary) {
+        #expect($0.rejections == [.blocked: 1])
+    }
+    #expect(blocked == nil)
+}

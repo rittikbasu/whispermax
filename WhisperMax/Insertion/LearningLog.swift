@@ -19,18 +19,9 @@ struct LearningLog {
         line.append(0x0A)
 
         let url = directory.appendingPathComponent("learning-log.jsonl")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            try? line.write(to: url, options: .atomic)
-        } else if let contents = try? Data(contentsOf: url) {
-            let lines = contents.split(separator: 0x0A)
-            if lines.count >= 2_000 {
-                var capped = Data(contents[lines[lines.count - 1_999].startIndex...])
-                capped.append(line)
-                try? capped.write(to: url, options: .atomic)
-            } else if let file = try? FileHandle(forWritingTo: url) {
-                defer { try? file.close() }
-                if (try? file.seekToEnd()) != nil { try? file.write(contentsOf: line) }
-            }
-        }
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        guard let contents = exists ? try? Data(contentsOf: url) : Data() else { return }
+        let start = contents.split(separator: 0x0A).suffix(1_999).first?.startIndex ?? contents.startIndex
+        try? (contents[start...] + line).write(to: url, options: .atomic)
     }
 }

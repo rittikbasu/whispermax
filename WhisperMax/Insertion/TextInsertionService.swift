@@ -88,10 +88,10 @@ final class TextInsertionService {
             guard mayPaste?() != false, let count = clipboard.copy(text) else { throw RecorderIssue.generic("Could not copy the transcript.") }
             result = Result(landing: .copied, insertMs: Int(started.duration(to: .now) / .milliseconds(1)), copiedOriginalAt: count)
         } else {
-            let before = if let field, let app { read.fingerprint(field, in: app) } else { nil as AccessibilityRead.Fingerprint? }
+            let before = if let field, let app, read.permitsTextRead(field, in: app) { read.fingerprint(field, in: app) } else { nil as AccessibilityRead.Fingerprint? }
             var payload = text
-            if let field, let app, let before, let selection = before.selection {
-                let (left, right) = Self.contextRanges(around: selection, count: before.count)
+            if let field, let app, let count = before?.count, let selection = before?.selection, NSMaxRange(selection) <= count {
+                let (left, right) = Self.contextRanges(around: selection, count: count)
                 if let prefix = read.text(in: field, app: app, range: left), let suffix = read.text(in: field, app: app, range: right) {
                     payload = adjustForInsertion(text, before: prefix, after: suffix, dictionary: dictionary)
                 }
@@ -122,24 +122,17 @@ final class TextInsertionService {
             if landing != .notLanded {
                 let restoreAt = clipboard.wasRead.map { $0 + .milliseconds(500) } ?? postedAt + .seconds(1)
                 clipboard.finish(restoreAfter: ContinuousClock.now.duration(to: restoreAt))
-            }
-            if landing != .notLanded {
                 let learningLog = LearningLog(directory: log ? ModelLocator.appSupportDirectory : nil,
                                               bundleID: app?.bundleIdentifier, role: role)
                 if shuttingDown || !corrections.enabled || onCorrection == nil {
                     learningLog.append(.disabled)
-                } else if let field, let app, let onCorrection {
-                    // An app can read the clipboard without exposing a verifiable paste through AX.
-                    if landing == .landed, let before {
-                        corrections.start(pasted: payload, selection: before.selection, log: learningLog,
-                            target: (field, app.processIdentifier), fingerprint: { $0.fingerprint(field, in: app) },
-                            value: { $0.text(in: field, app: app, range: NSRange(location: 0, length: $1)) },
-                            complete: onCorrection)
-                    } else {
-                        learningLog.append(.unreadable)
-                    }
+                } else if field != nil, let app, let onCorrection {
+                    corrections.start(pasted: payload, selection: before?.selection, log: learningLog,
+                        observation: { ($0, app.processIdentifier) }, focus: { $0.focused(in: app) },
+                        permits: { $0.permitsTextRead($1, in: app) }, selected: { $0.selection(in: $1) },
+                        value: { $0.value(in: $1, app: app, verify: $2) }, complete: onCorrection)
                 } else {
-                    learningLog.append(.noField)
+                    learningLog.append(.noField, details: ["step": "walk", "axError": read.error.rawValue])
                 }
             }
             result = Result(landing: landing, bundleID: app?.bundleIdentifier,
@@ -160,9 +153,9 @@ final class TextInsertionService {
             let after = if clipboard.wasRead != nil, before != nil, let field, let app {
                 AccessibilityRead(until: min(deadline, .now + .milliseconds(300))).fingerprint(field, in: app)
             } else { nil as AccessibilityRead.Fingerprint? }
-            let changed = before.flatMap { before in after.map { $0.differs(from: before) } } ?? false
+            func changed<T: Equatable>(_ a: T?, _ b: T?) -> Bool { a != nil && b != nil && a != b }
             let now = ContinuousClock.now
-            switch PasteWatch.decision(changed: changed, readable: before != nil,
+            switch PasteWatch.decision(changed: changed(before?.count, after?.count) || changed(before?.selection, after?.selection), readable: before != nil,
                                        sinceRead: clipboard.wasRead.map { $0.duration(to: now) }, elapsed: postedAt.duration(to: now)) {
             case .landed: return .landed
             case .unknown: return .unknown
