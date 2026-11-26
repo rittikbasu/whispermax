@@ -505,7 +505,7 @@ final class AppController {
                         localEditor: trialTarget, onPasteDispatched: {
                         if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
                     }, onCorrection: { [weak self] candidates in
-                        self?.observeCorrection(candidates, dictation: id)
+                        self?.observeCorrection(candidates)
                     })
                 } catch is RecorderIssue {
                     if trialTarget != nil { throw RecorderIssue.trialDeliveryFailed }
@@ -552,13 +552,11 @@ final class AppController {
         guard storageReady else { return false }
         if dictionaryLoaded { return true }
         do {
-            var state = try wordDictionaryStore.load()
+            let state = try wordDictionaryStore.load()
             wordDictionary = state.entries
             correctionLearning = state.learning
             dictionaryLoaded = true
             dictionaryStorageMessage = nil
-            state.learning.discardExpired(at: .now)
-            if state.learning != correctionLearning { _ = saveDictionary(state.entries, learning: state.learning) }
             return true
         } catch {
             dictionaryStorageMessage = "Could not load the dictionary. Changes were not saved."
@@ -580,12 +578,12 @@ final class AppController {
         }
     }
 
-    func observeCorrection(_ candidates: [CorrectionCandidate], dictation: UUID) -> CorrectionLearning.Counts? {
+    func observeCorrection(_ candidates: [CorrectionCandidate]) -> CorrectionLearning.Counts? {
         guard loadDictionary() else { return nil }
         var learning = correctionLearning
         var entries = wordDictionary
         var counts: CorrectionLearning.Counts?
-        let learned = learning.observe(candidates, dictation: dictation, at: .now, isKnown: { word in
+        let learned = learning.observe(candidates, at: .now, isKnown: { word in
             NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
                                                 inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
         }, dictionary: &entries, report: { counts = $0 })
@@ -662,7 +660,7 @@ final class AppController {
 
     func showRecorderLearningFixture() {
         let candidates = corrections(from: "Please call Brynloe today.", to: "Please call Brynlow today.")
-        observeCorrection(candidates, dictation: UUID())
+        observeCorrection(candidates)
         precondition(learnedNotice?.pairs == candidates.map(\.pair) && wordDictionary.contains { $0.text == "Brynlow" })
     }
 

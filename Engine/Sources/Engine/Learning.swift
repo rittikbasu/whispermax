@@ -48,7 +48,6 @@ public struct Correction: Codable, Equatable {
 
 public struct CorrectionCandidate: Equatable {
     public let pair: Correction
-    public let widened: Correction?
 }
 private func wordRanges(_ text: String) -> [Range<String.Index>] {
     wordPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text) }
@@ -83,7 +82,6 @@ public func correctionDiff(from pasted: String, to edited: String) -> (candidate
     }
     var result: [CorrectionCandidate] = [], conflicts = Set<String>()
     for (before, after) in hunks {
-        let i = before.lowerBound, a = before.upperBound
         let heard = phrase(pasted, old[before]), preferred = phrase(edited, new[after])
         if similarityKey(heard) != similarityKey(preferred) {
             guard correctionsSoundSimilar(heard, preferred) else { continue }
@@ -97,12 +95,7 @@ public func correctionDiff(from pasted: String, to edited: String) -> (candidate
             if existing.pair.preferred != preferred { conflicts.insert(existing.pair.heard) }
             continue
         }
-        let neighbour = pasted[old[a < old.count ? a : i - 1]]
-        let widened: Correction? = if before.count != 1 || functionWords.contains(heard.lowercased())
-            || functionWords.contains(neighbour.lowercased()) { nil }
-            else if a < old.count { Correction(heard: "\(heard) \(neighbour)", preferred: "\(preferred) \(neighbour)") }
-            else { Correction(heard: "\(neighbour) \(heard)", preferred: "\(neighbour) \(preferred)") }
-        result.append(CorrectionCandidate(pair: Correction(heard: heard, preferred: preferred), widened: widened))
+        result.append(CorrectionCandidate(pair: Correction(heard: heard, preferred: preferred)))
     }
     let candidates = result.filter { !conflicts.contains($0.pair.heard) }
     return (candidates, groups.count, candidates.isEmpty && hunks.count < replacements.count)
@@ -160,37 +153,24 @@ public func correctionsSoundSimilar(_ heard: String, _ preferred: String) -> Boo
 }
 
 public struct CorrectionLearning: Codable, Equatable {
-    private struct Evidence: Codable, Equatable {
-        let pair: Correction
-        let dictation: UUID
-        let firstSeen: Date
-    }
-
     public struct Learned {
         public var pairs: [Correction] { changes.map(\.pair) }
         fileprivate let changes: [(pair: Correction, id: UUID, created: Bool, previousLearnedAt: Date?)]
     }
 
     public struct Counts {
-        public enum Rejection: String { case notName, noContext, blocked, known, sameDictation }
+        public enum Rejection: String { case notName, functionWord, blocked, known }
         public fileprivate(set) var learned = 0
-        public fileprivate(set) var pending = 0
         public fileprivate(set) var rejections: [Rejection: Int] = [:]
         public var rejected: Int { rejections.values.reduce(0, +) }
     }
-    private var pending: [Evidence] = []
     private var blocked: [Correction] = []
     public init() {}
 
-    public mutating func discardExpired(at date: Date) {
-        pending.removeAll { date.timeIntervalSince($0.firstSeen) >= 30 * 24 * 60 * 60 }
-    }
-
     public mutating func observe(
-        _ candidates: [CorrectionCandidate], dictation: UUID, at date: Date, isKnown: (String) -> Bool,
+        _ candidates: [CorrectionCandidate], at date: Date, isKnown: (String) -> Bool,
         dictionary: inout [WordDictionaryEntry], report: (Counts) -> Void = { _ in }
     ) -> Learned? {
-        discardExpired(at: date)
         var counts = Counts()
         func reject(_ reason: Counts.Rejection) { counts.rejections[reason, default: 0] += 1 }
         let dictionaryWords = Set(dictionary.flatMap { entry in wordRanges(entry.text).map { entry.text[$0].lowercased() } })
@@ -204,20 +184,13 @@ public struct CorrectionLearning: Codable, Equatable {
                 return !calendarNames.contains(lower) && (word.dropFirst().contains(where: \.isUppercase) || !isKnown(lower)
                     || !ordinary && word.first?.isUppercase == true)
             }) else { reject(.notName); return nil }
-            guard let pair = ordinary && words.count == 1 ? candidate.widened : candidate.pair else { reject(.noContext); return nil }
+            // A lone function word ("us" -> "US") is too common to replace everywhere.
+            guard words.count != 1 || !functionWords.contains(heard.lowercased()) else { reject(.functionWord); return nil }
+            let pair = candidate.pair
             guard !blocked.contains(where: { $0.matches(pair) }) else { reject(.blocked); return nil }
             guard !dictionary.contains(where: {
                 $0.heardAs?.contains { collapseWhitespace(in: $0).caseInsensitiveCompare(pair.heard) == .orderedSame } == true
             }) else { reject(.known); return nil }
-            if ordinary {
-                guard let evidence = pending.first(where: { $0.pair.matches(pair) }) else {
-                    pending.append(Evidence(pair: pair, dictation: dictation, firstSeen: date))
-                    counts.pending += 1
-                    return nil
-                }
-                guard evidence.dictation != dictation else { reject(.sameDictation); return nil }
-            }
-            pending.removeAll { $0.pair.matches(pair) }
             let index = dictionary.firstIndex { $0.text.caseInsensitiveCompare(pair.preferred) == .orderedSame }
             let previous = index.map { dictionary[$0] }
             let entry = WordDictionaryEntry(id: previous?.id ?? UUID(), text: previous?.text ?? pair.preferred,
@@ -245,7 +218,6 @@ public struct CorrectionLearning: Codable, Equatable {
         let pair = Correction(heard: collapseWhitespace(in: heard), preferred: preferred)
         blocked.removeAll { $0.matches(pair) }
         if shouldBlock { blocked.append(pair) }
-        pending.removeAll { $0.pair.matches(pair) }
     }
 }
 

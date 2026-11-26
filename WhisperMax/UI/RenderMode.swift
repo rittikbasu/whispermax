@@ -2013,10 +2013,9 @@ enum RenderMode {
         var field = ""
         func startWatch(with text: String) {
             field = prefix + text
-            let dictation = UUID()
             watch.start(pasted: pasted, selection: NSRange(location: start, length: 0), log: log,
                         fingerprint: { _ in .init(count: field.utf16.count, selection: caret) },
-                        value: { _, _ in field }, complete: { controller.observeCorrection($0, dictation: dictation) })
+                        value: { _, _ in field }, complete: { controller.observeCorrection($0) })
         }
 
         startWatch(with: pasted)

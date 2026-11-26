@@ -115,7 +115,6 @@ final class CorrectionWatch {
             if diff.tooMuch { details["tooMuch"] = true }
             if !diff.candidates.isEmpty, let counts = watch.complete(diff.candidates) {
                 details["learned"] = counts.learned
-                details["pending"] = counts.pending
                 details["rejected"] = counts.rejected
                 for (reason, count) in counts.rejections { details[reason.rawValue] = count }
             }

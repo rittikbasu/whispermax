@@ -11,11 +11,11 @@ private let known: Set<String> = [
     ("Please call Kworra today.", "Please call Quorra today.", 1, "Kworra", "Quorra"),
     ("Use quillnote for this.", "Use Quill Note for this.", 1, "quillnote", "Quill Note"),
     ("Open github now.", "Open GitHub now.", 1, "github", "GitHub"),
-    ("Please open cloud code now.", "Please open Claude Code now.", 2, "cloud code", "Claude Code"),
-    ("Please call the a p i.", "Please call the API.", 2, "a p i", "API"),
-    ("Open the data app.", "Open the Dayta app.", 2, "data app", "Dayta app"),
-    ("opened login", "OpenEd login", 2, "opened login", "OpenEd login"),
-    ("Use the data.", "Use the Dayta.", 0, "", ""),
+    ("Please open cloud code now.", "Please open Claude Code now.", 1, "cloud code", "Claude Code"),
+    ("Please call the a p i.", "Please call the API.", 1, "a p i", "API"),
+    ("Open the data app.", "Open the Dayta app.", 1, "data", "Dayta"),
+    ("opened login", "OpenEd login", 1, "opened", "OpenEd"),
+    ("Use the data.", "Use the Dayta.", 1, "data", "Dayta"),
     ("Meet on Tuesday.", "Meet on Thursday.", 0, "", ""),
     ("Meet Tuesday morning.", "Meet Thursday morning.", 0, "", ""),
     ("I want the report.", "I wanted the report.", 0, "", ""),
@@ -34,13 +34,13 @@ private let known: Set<String> = [
     ("Tell us now.", "Tell US now.", 0, "", ""),
     ("Ask Marisole today.", "Ask Marisol today.", 1, "Marisole", "Marisol"),
 ])
-func learnsOnTheExpectedDictation(pasted: String, edited: String, expected: Int, heard: String, preferred: String) {
+func learnsAfterOneFix(pasted: String, edited: String, expected: Int, heard: String, preferred: String) {
     let candidates = corrections(from: pasted, to: edited)
     let now = Date()
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
     for count in 1...2 {
-        let learned = learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary)
+        let learned = learning.observe(candidates, at: now, isKnown: known.contains, dictionary: &dictionary)
         #expect((learned != nil) == (count == expected))
         #expect(dictionary.map(\.text) == (expected > 0 && count >= expected ? [preferred] : []))
         if let learned {
@@ -53,36 +53,13 @@ func learnsOnTheExpectedDictation(pasted: String, edited: String, expected: Int,
 }
 
 @Test
-func evidenceCountsDistinctDictationsAndExpiresAfterThirtyDays() throws {
-    let candidates = corrections(from: "Open the data app.", to: "Open the Dayta app.")
-    let now = Date(), first = UUID(), second = UUID()
-    var learning = CorrectionLearning()
-    var dictionary: [WordDictionaryEntry] = []
-
-    for attempt in 0..<2 {
-        let learned = learning.observe(candidates, dictation: first, at: now, isKnown: known.contains, dictionary: &dictionary) { counts in
-            #expect(counts.learned == 0)
-            #expect(counts.pending == (attempt == 0 ? 1 : 0))
-            #expect(counts.rejected == attempt)
-            #expect(counts.rejections[.sameDictation, default: 0] == attempt)
-        }
-        #expect(learned == nil)
-    }
-    learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
-    let expired = now.addingTimeInterval(30 * 24 * 60 * 60)
-    #expect(learning.observe(candidates, dictation: second, at: expired, isKnown: known.contains, dictionary: &dictionary) == nil)
-    #expect(learning.observe(candidates, dictation: UUID(), at: expired, isKnown: known.contains, dictionary: &dictionary) != nil)
-    #expect(dictionary.first?.heardAs == ["data app"])
-}
-
-@Test
 func dictionaryWordsAreOrdinaryAndHeardFormsCannotBeReassigned() {
     let candidates = corrections(from: "Use dayta app.", to: "Use Daytah app.")
-    let entry = WordDictionaryEntry(id: UUID(), text: "Dayta Tools", createdAt: .now, heardAs: ["dayta  app"])
+    let entry = WordDictionaryEntry(id: UUID(), text: "Dayta Tools", createdAt: .now, heardAs: ["dayta"])
     var learning = CorrectionLearning()
     var dictionary = [entry]
     for _ in 0..<2 {
-        #expect(learning.observe(candidates, dictation: UUID(), at: .now, isKnown: known.contains, dictionary: &dictionary) == nil)
+        #expect(learning.observe(candidates, at: .now, isKnown: known.contains, dictionary: &dictionary) == nil)
     }
     #expect(dictionary == [entry])
 }
@@ -106,14 +83,14 @@ func learnsAndUndoesTheBatchTogether() throws {
     let existing = WordDictionaryEntry(id: UUID(), text: "Quorra", createdAt: now, heardAs: ["Korra"])
     var learning = CorrectionLearning()
     var dictionary = [existing]
-    let learned = try #require(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary))
+    let learned = try #require(learning.observe(candidates, at: now, isKnown: known.contains, dictionary: &dictionary))
     #expect(learned.pairs.map(\.preferred) == ["Quorra", "Dayta"])
     #expect(dictionary.map(\.heardAs) == [["Korra", "Kworra"], ["Daytah"]])
 
     learning.undo(learned, dictionary: &dictionary)
     #expect(dictionary == [existing])
     learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
-    #expect(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
+    #expect(learning.observe(candidates, at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
     #expect(dictionary == [existing])
 }
 
@@ -123,12 +100,12 @@ func removalBlocksThePairUntilItIsManuallyAddedAgain() throws {
     let now = Date()
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
-    _ = try #require(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary))
+    _ = try #require(learning.observe(candidates, at: now, isKnown: known.contains, dictionary: &dictionary))
     let entry = dictionary.removeFirst()
     let heard = try #require(entry.heardAs?.first)
     learning.setBlocked(true, heard: heard, preferred: entry.text)
     learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
-    #expect(learning.observe(candidates, dictation: UUID(), at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
+    #expect(learning.observe(candidates, at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
     #expect(dictionary.isEmpty)
 
     recordCorrection(entry.text, for: heard, in: &dictionary, at: now)
@@ -137,18 +114,14 @@ func removalBlocksThePairUntilItIsManuallyAddedAgain() throws {
     #expect(learning == CorrectionLearning())
 }
 
-@Test(arguments: [
-    ("open the data app", "open the Dayta app"),
-    ("the data is wrong", "the data is wrong"),
-])
-func polishAppliesTheWidenedCorrectionOnlyInContext(input: String, expected: String) {
-    let candidates = corrections(from: "Open the data app.", to: "Open the Dayta app.")
+@Test
+func polishAppliesALearnedWordEverywhere() {
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
-    for _ in 0..<2 {
-        _ = learning.observe(candidates, dictation: UUID(), at: .now, isKnown: known.contains, dictionary: &dictionary)
-    }
-    #expect(polish(input, dictionary: dictionary) == expected)
+    _ = learning.observe(corrections(from: "Please send it to Kevin tomorrow.", to: "Please send it to Kevyn tomorrow."),
+                         at: .now, isKnown: { $0 != "kevyn" }, dictionary: &dictionary)
+    #expect(dictionary.map(\.text) == ["Kevyn"])
+    #expect(polish("ask kevin about it", dictionary: dictionary) == "ask Kevyn about it")
 }
 
 @Test(arguments: [
