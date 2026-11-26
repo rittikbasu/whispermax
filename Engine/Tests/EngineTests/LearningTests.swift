@@ -9,7 +9,7 @@ private let known: Set<String> = [
 
 @Test(arguments: [
     ("Please call Kworra today.", "Please call Quorra today.", 1, "Kworra", "Quorra"),
-    ("Use quillnote for this.", "Use Quill Note for this.", 1, "quillnote", "Quill Note"),
+    ("Use quilnote for this.", "Use Quill Note for this.", 1, "quilnote", "Quill Note"),
     ("Open github now.", "Open GitHub now.", 1, "github", "GitHub"),
     ("Please open cloud code now.", "Please open Claude Code now.", 1, "cloud code", "Claude Code"),
     ("Please call the a p i.", "Please call the API.", 1, "a p i", "API"),
