@@ -190,7 +190,7 @@ public struct CorrectionLearning: Codable, Equatable {
             let ordinary = wordRanges(heard).map { String(heard[$0]) }.allSatisfy {
                 !$0.contains(where: \.isNumber) && (isKnown($0) || isKnown($0.lowercased()) || dictionaryWords.contains($0.lowercased()))
             }
-            // Joining real words into one name ("Rail One" -> "RailOne", "sun bloom" -> "sharedwhisper") is still safe.
+            // Joining real words into one name ("Rail One" -> "RailOne", "sun bloom" -> "sunbloom") is still safe.
             let joined = wordRanges(heard).count > 1 && !preferred.contains(where: \.isWhitespace)
                 && similarityKey(heard) == similarityKey(preferred)
                 && (preferred.dropFirst().contains(where: \.isUppercase) || !isKnown(preferred.lowercased()))
