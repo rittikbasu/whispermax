@@ -66,10 +66,10 @@ final class HistoryStorage {
         }
     }
 
-    func transaction(_ kind: String = "IMMEDIATE", _ work: () throws -> Void) throws {
+    func transaction(_ work: () throws -> Void) throws {
         access.lock()
         defer { access.unlock() }
-        try run("BEGIN \(kind)")
+        try run("BEGIN IMMEDIATE")
         do {
             try work()
             try run("COMMIT")

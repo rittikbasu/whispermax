@@ -1,27 +1,11 @@
 import Foundation
 
-public enum InsertionOutcome: String, Codable, Equatable, Sendable {
+public enum InsertionOutcome: String, Equatable, Sendable {
     case pasted, notLanded, notSent
     case copied = "copiedWithoutTarget"
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        switch try container.decode(String.self) {
-        case "pasted", "accessibility", "clipboard", "Direct Insert", "Clipboard Fallback":
-            self = .pasted
-        case "notLanded", "copied", "Copied to Clipboard":
-            self = .notLanded
-        case Self.copied.rawValue:
-            self = .copied
-        case Self.notSent.rawValue:
-            self = .notSent
-        default:
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown insertion outcome")
-        }
-    }
 }
 
-public struct TranscriptEntry: Identifiable, Codable, Hashable, Sendable {
+public struct TranscriptEntry: Identifiable, Hashable, Sendable {
     public let id: UUID
     public let text: String
     public let createdAt: Date
@@ -30,11 +14,6 @@ public struct TranscriptEntry: Identifiable, Codable, Hashable, Sendable {
     public let insertionTargetName: String?
     public let insertionTargetBundleIdentifier: String?
     public let modelName: String
-
-    private enum CodingKeys: String, CodingKey {
-        case id, text, createdAt, duration, insertionTargetName, insertionTargetBundleIdentifier, modelName
-        case outcome = "insertionMethod"
-    }
 
     public init(
         id: UUID,
@@ -57,7 +36,7 @@ public struct TranscriptEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-public struct DailyTotal: Codable, Equatable {
+public struct DailyTotal: Equatable {
     public var words: Int
     public var seconds: Double
     public var dictations: Int

@@ -25,8 +25,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>WhisperMax Fluid Speech Pro Trial uses Accessibility access to insert transcriptions into other apps when Direct Insert is enabled.</string>
+	<string>WhisperMax Fluid Speech Pro Trial uses Accessibility to put your words into the app you're typing in.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>WhisperMax Fluid Speech Pro Trial records your voice for local Fluid Speech Pro transcription.</string>
+	<string>WhisperMax Fluid Speech Pro Trial listens only while you dictate. Your voice is transcribed on this Mac.</string>
 </dict>
 </plist>

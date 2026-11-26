@@ -151,5 +151,6 @@ struct LoginItem {
     func applyOnboardingChoice(_ enabled: Bool) {
         do { try setEnabled(enabled) }
         catch { NSLog("Could not update Open at login: %@", error.localizedDescription) }
+        if enabled { approvalAction(for: status())?() }
     }
 }

@@ -12,49 +12,38 @@ enum ModelLocator {
     static let audioInputPreferenceFileURL = appSupportDirectory.appendingPathComponent("audio-input-preference.json")
     static let onboardingCompleteFileURL = appSupportDirectory.appendingPathComponent("onboarding-complete")
     static let modelsDirectory = appSupportDirectory.appendingPathComponent("Models", isDirectory: true)
-    // Model delivery never writes to a hand-installed pack.
-    private static let legacyName = "fluid-parakeet-pro-coreml"
     private static let deliveryName = ".fluid-speech-pro-delivery"
-    static let fluidSpeechProModelURL = modelsDirectory.appendingPathComponent(legacyName, isDirectory: true)
-    static let fluidSpeechProDeliveryDirectory = modelsDirectory.appendingPathComponent(deliveryName, isDirectory: true)
 
     struct ModelPreparationFailure: LocalizedError {
         let terminal: Error
-        let localFailures: [String]
+        let localFailure: String
 
-        var errorDescription: String? { ([terminal.localizedDescription] + localFailures).joined(separator: " | ") }
+        var errorDescription: String? { "\(terminal.localizedDescription) | Verified model: \(localFailure)" }
     }
 
     @MainActor
     static func prepareModel<Model>(
-        in models: URL, isLegacy: (URL) -> Bool,
+        in models: URL,
         verify: (URL) async throws -> URL?, warm: (URL) async throws -> Model,
         downloadAndWarm: (URL) async throws -> Model
     ) async throws -> Model {
-        var localFailures: [String] = []
-        func attempt(_ source: String, find: () async throws -> URL?) async throws -> Model? {
-            try Task.checkCancellation()
-            do {
-                guard let model = try await find() else { return nil }
+        let delivery = models.appendingPathComponent(deliveryName, isDirectory: true)
+        var localFailure: String?
+        try Task.checkCancellation()
+        do {
+            if let model = try await verify(delivery) {
                 try Task.checkCancellation()
                 let result = try await warm(model)
                 try Task.checkCancellation()
                 return result
-            } catch let error as CancellationError {
-                throw error
-            } catch let error as URLError where error.code == .cancelled {
-                throw error
-            } catch {
-                try Task.checkCancellation()
-                localFailures.append("\(source): \(error.localizedDescription)")
-                return nil
             }
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as URLError where error.code == .cancelled {
+            throw error
+        } catch {
+            localFailure = error.localizedDescription
         }
-
-        let delivery = models.appendingPathComponent(deliveryName, isDirectory: true)
-        if let model = try await attempt("Verified model", find: { try await verify(delivery) }) { return model }
-        let legacy = models.appendingPathComponent(legacyName, isDirectory: true)
-        if let model = try await attempt("Legacy model", find: { isLegacy(legacy) ? legacy : nil }) { return model }
 
         try Task.checkCancellation()
         do {
@@ -67,8 +56,8 @@ enum ModelLocator {
             throw error
         } catch {
             try Task.checkCancellation()
-            if localFailures.isEmpty { throw error }
-            throw ModelPreparationFailure(terminal: error, localFailures: localFailures)
+            guard let localFailure else { throw error }
+            throw ModelPreparationFailure(terminal: error, localFailure: localFailure)
         }
     }
 

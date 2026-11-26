@@ -7,10 +7,8 @@ final class WordDictionaryStore {
         var learning = CorrectionLearning()
     }
 
-    private(set) var cleanupFailed = false
     private let directory: URL
     private var dictionaryURL: URL { directory.appendingPathComponent(ModelLocator.wordDictionaryFileURL.lastPathComponent) }
-    private var learningURL: URL { directory.appendingPathComponent("learning.json") }
 
     init(directory: URL) {
         self.directory = directory
@@ -29,17 +27,9 @@ final class WordDictionaryStore {
         return decoder
     }()
 
-    func load(writeOptions: Data.WritingOptions = .atomic) throws -> State {
-        let data = try dataIfPresent(at: dictionaryURL)
-        if let data, let state = try? decoder.decode(State.self, from: data) {
-            retryCleanup()
-            return state
-        }
-        let entries = try data.map { try decoder.decode([WordDictionaryEntry].self, from: $0) } ?? []
-        let learning = try dataIfPresent(at: learningURL).map { try decoder.decode(CorrectionLearning.self, from: $0) }
-        let state = State(entries: entries, learning: learning ?? CorrectionLearning())
-        if learning != nil { try save(state, writeOptions: writeOptions) }
-        return state
+    func load() throws -> State {
+        do { return try decoder.decode(State.self, from: Data(contentsOf: dictionaryURL)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return State() }
     }
 
     func save(_ state: State, writeOptions: Data.WritingOptions = .atomic) throws {
@@ -47,22 +37,5 @@ final class WordDictionaryStore {
         let data = try encoder.encode(state)
         _ = try decoder.decode(State.self, from: data)
         try data.write(to: dictionaryURL, options: writeOptions)
-        retryCleanup()
-    }
-
-    func retryCleanup() {
-        do {
-            try FileManager.default.removeItem(at: learningURL)
-            cleanupFailed = false
-        } catch let error as CocoaError where error.code == .fileNoSuchFile {
-            cleanupFailed = false
-        } catch {
-            cleanupFailed = true
-        }
-    }
-
-    private func dataIfPresent(at url: URL) throws -> Data? {
-        do { return try Data(contentsOf: url) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 }

@@ -90,7 +90,7 @@ enum RenderMode {
             .init(name: "search-results", search: "pipeline", compact: true),
             .init(name: "search-deletion", search: "pipeline"),
             .init(name: "search-empty", search: "not in any transcript"),
-            .init(name: "dictionary-search", page: .dictionary, dictionary: true, search: "quo")
+            .init(name: "dictionary-search", page: .dictionary, dictionary: true, search: "quo", compact: true)
         ]
         if CommandLine.arguments.contains("--whispermax-warm-history") { scenes.append(scenes.removeFirst()) }
         do {
@@ -154,7 +154,7 @@ enum RenderMode {
         controller.onboarding.setCompleteForFixture(!scene.onboarding)
         controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         controller.sidebarSelection = scene.page
-        let checkSearchScroll = scene.name == "search-results"
+        let checkSearchScroll = scene.name == "search-results" || scene.name == "dictionary-search"
         controller.isSearchingHistory = scene.search != nil && !checkSearchScroll
         controller.phase = .ready
         controller.modelSetup = .ready
@@ -172,39 +172,22 @@ enum RenderMode {
             controller.audioInput.setFixtureDevices(devices, defaultDeviceID: scene.bluetooth ? 2 : 1)
         }
         let fixture = entries(for: scene, now: now)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(totals(scene.days, now: now, mockHistory: scene.mockHistory)).write(to: scratch.appendingPathComponent("daily-totals.json"))
-        let source = scratch.appendingPathComponent("history.jsonl")
-        FileManager.default.createFile(atPath: source.path, contents: nil)
-        let lines = try FileHandle(forWritingTo: source)
-        for entry in fixture.reversed() {
-            var line = try encoder.encode(entry)
-            line.append(0x0A)
-            try lines.write(contentsOf: line)
-        }
-        try lines.close()
+        try seedHistory(fixture, totals: totals(scene.days, now: now, mockHistory: scene.mockHistory), in: scratch)
         if scene.recognitionRecoveries {
             let library = Library(directory: scratch)
             for index in 0..<2 {
                 precondition(library.keepRecognitionRecording([0.25], id: id(500 + index), at: now - Double(index * 3600)))
             }
         }
-        if scene.entryCount == 50_000 {
-            let start = ContinuousClock.now
-            let migration = Library(directory: scratch)
-            precondition(migration.load().first == fixture.first && migration.count == 50_000 && !migration.cleanupFailed)
-            print(String(format: "50,000 entries: %.1f ms for first migration through first page",
-                         (ContinuousClock.now - start) / .milliseconds(1)))
-        }
         let start = ContinuousClock.now
         controller.loadHistory(defaults: defaults)
         precondition(controller.historyEntry(at: 0) == fixture.first)
         if scene.name == "never-purge-retry" {
             let files = FileManager.default
-            let backup = scratch.appendingPathComponent("history-corrupt-20261122-120000.json")
-            try Data("Synthetic old transcript".utf8).write(to: backup)
+            let recordings = Library(directory: scratch).recordingsDirectory
+            try files.createDirectory(at: recordings, withIntermediateDirectories: true)
+            let backup = recordings.appendingPathComponent("immutable.wav")
+            try Data().write(to: backup)
             let original = controller.dailyTotals
             try files.setAttributes([.immutable: true], ofItemAtPath: backup.path)
             controller.setHistoryRetention(.never, defaults: defaults)
@@ -226,7 +209,9 @@ enum RenderMode {
         window.isReleasedWhenClosed = false
         var completed: SearchResults?
         var chooseDay: ((Date) -> Void)?
+        var focusSearch: (() -> Void)?, closeSearch: (() -> Void)?
         var history = scene.history
+        history.connectSearchButtons = { focusSearch = $0; closeSearch = $1 }
         history.searchCompleted = { completed = $0 }
         history.connectDayPicker = { chooseDay = $0 }
         func content(_ history: HistoryScene) -> some View {
@@ -265,7 +250,7 @@ enum RenderMode {
         }
         var searchScroll: NSScrollView?
         var previousOffset: NSPoint?
-        let offset = checkSearchScroll ? 240 : scene.scroll
+        let offset = checkSearchScroll ? (scene.page == .dictionary ? 160 : 240) : scene.scroll
         if offset > 0 {
             let scroll = scrollView(in: frame)!
             scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
@@ -289,6 +274,12 @@ enum RenderMode {
             frame.layoutSubtreeIfNeeded()
         }
         if checkSearchScroll {
+            if scene.page == .dictionary {
+                runLoop {
+                    frame.layoutSubtreeIfNeeded()
+                    return searchScroll!.contentView.bounds.minY < 20
+                }
+            }
             RunLoop.main.run(until: Date().addingTimeInterval(0.22))
             frame.layoutSubtreeIfNeeded()
         }
@@ -419,29 +410,40 @@ enum RenderMode {
             func searchField(in view: NSView) -> NSTextField? {
                 (view as? NSTextField) ?? view.subviews.lazy.compactMap { searchField(in: $0) }.first
             }
-            func checkHistoryPosition() {
+            func checkPosition() {
                 runLoop {
                     frame.layoutSubtreeIfNeeded()
                     return scrollViews(in: frame) == [searchScroll] && !searchScroll.isHidden
+                        && abs(searchScroll.contentView.bounds.minY - previousOffset.y) < 1
                 }
-                precondition(searchScroll.contentView.bounds.origin == previousOffset,
-                             "History moved after search: \(previousOffset) to \(searchScroll.contentView.bounds.origin)")
             }
             let field = searchField(in: window.toolbar!.items.last!.view!)!
             runLoop { field.currentEditor() != nil && field.currentEditor() === window.firstResponder }
             let editor = field.currentEditor() as! NSTextView
             editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-            checkHistoryPosition()
+            checkPosition()
             completed = nil
             editor.insertText(query, replacementRange: NSRange(location: 0, length: 0))
-            runLoop {
-                frame.layoutSubtreeIfNeeded()
-                return completed?.request.query == query && searchScroll.isHidden
+            if scene.page == .dictionary {
+                runLoop {
+                    frame.layoutSubtreeIfNeeded()
+                    return searchScroll.contentView.bounds.minY < 20
+                }
+                window.makeFirstResponder(nil)
+                precondition(field.currentEditor() == nil)
+                focusSearch!()
+                runLoop { field.currentEditor() != nil && field.currentEditor() === window.firstResponder }
+                closeSearch!()
+            } else {
+                runLoop {
+                    frame.layoutSubtreeIfNeeded()
+                    return completed?.request.query == query && searchScroll.isHidden
+                }
+                controller.isSearchingHistory = false
             }
-            controller.isSearchingHistory = false
-            checkHistoryPosition()
+            checkPosition()
             window.resignKey()
-            print("History search: opening focused the field; clearing and closing preserved the scroll position")
+            print("\(scene.page == .dictionary ? "Dictionary" : "History") search: focus, clear, close and scroll restoration passed")
         }
         window.close()
     }
@@ -804,6 +806,12 @@ enum RenderMode {
         precondition(board.changeCount == foreignCount && foreign.reads == 0
                      && !editor.allowsUndo && window.undoManager?.canUndo != true)
         precondition(controller.onboarding.openAtLogin && controller.onboarding.focusedEditor === editor)
+        editor.selectAll(nil)
+        editor.insertText("", replacementRange: editor.selectedRange())
+        let paste = key(.keyDown, code: UInt16(kVK_ANSI_V), flags: [.control, .command])
+        precondition(monitor.handleLocalEvent(paste) == nil)
+        runLoop { editor.string == speech }
+        precondition(!controller.onboarding.isComplete && board.changeCount == foreignCount)
         try draw("trial-complete-custom-shortcut", settle: true)
         controller.shortcutModifier = .option
         try draw("trial-complete")
@@ -983,11 +991,11 @@ enum RenderMode {
             unregisters += 1
             status = .notRegistered
         }, openSettings: { openedSettings += 1 })
+        item.applyOnboardingChoice(true)
         try item.setEnabled(true)
-        try item.setEnabled(true)
-        item.approvalAction(for: item.status())?()
         precondition(registers == 1 && openedSettings == 1 && status == .requiresApproval)
-        try item.setEnabled(false)
+        item.applyOnboardingChoice(false)
+        precondition(openedSettings == 1)
         precondition(unregisters == 1 && status == .notRegistered && item.approvalAction(for: status) == nil)
         print("Open at login: explicit setting and approval passed with fake service")
     }
@@ -1070,11 +1078,23 @@ enum RenderMode {
         controller.retryModelPreparation()
         runLoop { controller.modelSetup == .ready }
         precondition(controller.storageReady && loaded == 1 && controller.historyRetention == .never)
-        controller.saveDictation(entry, samples: [0.25])
+        controller.saveDictation(entry)
         let reopened = Library(directory: scratch)
         precondition(reopened.load().isEmpty && reopened.totals().values.first?.dictations == 1)
         precondition(!files.fileExists(atPath: reopened.recordingsDirectory.path))
-        print("Launch storage: blocked writes, Retry and the saved Never preference passed")
+        reopened.append(entry)
+        let failed = UUID()
+        precondition(reopened.keepRecognitionRecording([0.25], id: failed, at: .now))
+        let orphan = reopened.recordingsDirectory.appendingPathComponent("\(entry.id.uuidString).wav")
+        try Data().write(to: orphan)
+        defaults.removeObject(forKey: "HistoryRetention")
+        let relaunched = AppController(libraryDirectory: scratch, isRender: true, defaults: defaults, prepareLaunchStorage: {})
+        relaunched.prepareModelFixture = { _ in true }
+        relaunched.launch()
+        runLoop { relaunched.modelSetup == .ready }
+        precondition(relaunched.historyEntry(at: 0) == entry && relaunched.recognitionRecordings.map(\.id) == [failed])
+        precondition(!files.fileExists(atPath: orphan.path))
+        print("Launch storage: blocked writes, Retry, saved Never preference and orphan WAV pruning passed")
     }
 
     private static func checkRetention(in output: URL, now: Date, defaults: UserDefaults) throws {
@@ -1087,7 +1107,7 @@ enum RenderMode {
         for entry in history.dropFirst().reversed() { controller.saveDictation(entry, now: now) }
         precondition(controller.historyRetention == .forever && controller.historyCount == 103)
         let unlock = lockHistory(in: scratch)
-        controller.saveDictation(history[0], samples: [0.25], now: now)
+        controller.saveDictation(history[0], now: now)
         precondition(controller.historyRetryMessage?.contains("save the transcript") == true && controller.historyCount == 103)
         unlock()
         controller.retryHistoryCleanup()
@@ -1130,8 +1150,9 @@ enum RenderMode {
             let live = storageFixture("Synthetic expiry match", date: cutoff + 0.35)
             let deleted = storageFixture("Synthetic expiry undo", date: cutoff + 0.35)
             let initial = Library(directory: scratch)
-            initial.append(live, samples: [0.5])
+            initial.append(live)
             initial.append(deleted)
+            precondition(initial.keepRecognitionRecording([0.5], id: UUID(), at: live.createdAt))
             let totals = initial.totals()
             defaults.set("oneMonth", forKey: "HistoryRetention")
             let controller = AppController(libraryDirectory: scratch, isRender: true, historyClock: { clock.withLock { $0 } })
@@ -1737,8 +1758,8 @@ enum RenderMode {
         for outcome in Outcome.allCases {
             let service = TextInsertionService(isOffscreen: true)
             service.insertFixture = { _ in .init(landing: .landed) }
-            let controller = AppController(libraryDirectory: directory.appendingPathComponent(outcome.rawValue),
-                                           isRender: true, insertionService: service)
+            let container = directory.appendingPathComponent(outcome.rawValue)
+            let controller = AppController(libraryDirectory: container, isRender: true, insertionService: service)
             controller.onboarding.setCompleteForFixture(true)
             controller.permissions.setFixture(microphone: .authorized, accessibility: true)
             let presenter = RecorderPanelController(controller: controller) { _ in preconditionFailure("Unexpected action") }
@@ -1777,13 +1798,23 @@ enum RenderMode {
             case .failure:
                 runLoop { controller.phase == .error(.recognitionFailed(saved: true)) }
                 precondition(transcriptions == 0 && controller.recognitionRecordings.count == 1 && view.state.action == "History")
+                let failed = controller.recognitionRecordings[0]
+                let wav = Library(directory: container).recordingsDirectory.appendingPathComponent("\(failed.id.uuidString).wav")
+                precondition(FileManager.default.fileExists(atPath: wav.path))
+                let recovered = "Recovered the failed dictation."
+                controller.retryRecognitionFixture = { _ in recovered }
+                runLoop { controller.canRetryRecognition }
+                controller.retryRecognition(failed)
+                runLoop { controller.retryingRecording == nil }
+                precondition(controller.historyEntry(at: 0)?.text == recovered && controller.recognitionRecordings.isEmpty)
+                precondition(!FileManager.default.fileExists(atPath: wav.path))
             case .cancelled:
                 runLoop { controller.modelSetup == .ready }
                 precondition(controller.phase == .ready && transcriptions == 0
                              && controller.historyCount == 0 && controller.recognitionRecordings.isEmpty)
             }
         }
-        print("Recording during model preparation: delayed hint, transcription, saved audio on failure, and prompt Escape passed")
+        print("Recording during model preparation: delayed hint, transcription, audio kept on failure and removed on successful retry, and prompt Escape passed")
     }
 
     private static func panelIgnoresMouse(_ view: RecorderPanelView) -> Bool {
@@ -1928,20 +1959,17 @@ enum RenderMode {
                 controller.loadHistory(defaults: defaults)
                 await controller.runRecorderInsertionFixture(text: text)
                 let library = Library(directory: container)
+                precondition(!FileManager.default.fileExists(atPath: library.recordingsDirectory.path))
                 let entries = library.load()
                 precondition(entries.count == (retention == .never ? 0 : 1))
                 precondition(library.totals().values.first == .init(words: 2, seconds: 1, dictations: 1))
                 precondition(controller.canPasteLastTranscript == (retention != .never))
                 if let entry = entries.first {
                     precondition(entry.text == text && entry.outcome == outcome && entry.insertionTargetName == nil)
-                    let recordings = try FileManager.default.contentsOfDirectory(atPath: library.recordingsDirectory.path)
-                    precondition(recordings == ["\(entry.id.uuidString).wav"])
-                } else {
-                    precondition(!FileManager.default.fileExists(atPath: library.recordingsDirectory.path))
                 }
             }
         }
-        print("Dictation and reopened library: saved outcomes, totals, recordings, and Paste Last eligibility passed")
+        print("Dictation and reopened library: saved outcomes, totals, no WAVs, and Paste Last eligibility passed")
     }
 
     private static func recorderBitmap(_ view: NSView) -> NSBitmapImageRep {
@@ -1968,6 +1996,32 @@ enum RenderMode {
             precondition(!String(decoding: line, as: UTF8.self).contains(text))
         }
         print("Insertion log: numeric additions and paste-post boundary passed without using the clipboard")
+    }
+
+    private static func seedHistory(_ entries: AnyRandomAccessCollection<TranscriptEntry>, totals: [String: DailyTotal],
+                                    in directory: URL) throws {
+        let library = Library(directory: directory)
+        library.load()
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(directory.appendingPathComponent("history.sqlite3").path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { sqlite3_close(db) }
+        func text(_ value: String?) -> String {
+            value.map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" } ?? "NULL"
+        }
+        var sql = "BEGIN;"
+        for entry in entries.reversed() {
+            sql += "INSERT INTO history(id,body,created,duration,outcome,app,bundle,model) VALUES ("
+            sql += [text(entry.id.uuidString), text(entry.text), String(entry.createdAt.timeIntervalSinceReferenceDate),
+                    String(entry.duration), text(entry.outcome.rawValue), text(entry.insertionTargetName),
+                    text(entry.insertionTargetBundleIdentifier), text(entry.modelName)].joined(separator: ",") + ");"
+        }
+        for (day, total) in totals {
+            sql += "INSERT INTO totals VALUES (\(text(day)),\(total.words),\(total.seconds),\(total.dictations));"
+        }
+        guard sqlite3_exec(db, sql + "COMMIT;", nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
     }
 
     private static func allHistory(in directory: URL) -> [TranscriptEntry] {

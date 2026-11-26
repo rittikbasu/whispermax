@@ -36,7 +36,7 @@ whispermax is my attempt at the sharper version of this product:
 - records locally on macos with a global hotkey
 - transcribes English on-device with Fluid Speech Pro on Apple's Neural Engine
 - inserts text into the focused app
-- falls back to clipboard when insertion cannot be trusted
+- copies to the clipboard when there is no text field to paste into
 - keeps a simple local transcript history
 - includes a local dictionary that preserves preferred capitalization for recognized terms
 - stays lightweight and focused instead of trying to be an everything app
@@ -62,9 +62,9 @@ WhisperMax requires **macOS 26 or later on Apple silicon**.
 
 Download the latest DMG, open it, drag `whispermax.app` into `Applications`, and open it.
 
-The ZIP is also available on the release page. If your installed version offers **Check for updates…**, use it from Settings. For v0.1.0 and older, or if your copy cannot update in place, quit it and replace `whispermax.app` in Applications with the new app. Leave Application Support alone: the release uses the same history, dictionary, preferences and onboarding data.
+The ZIP is also available on the release page. If your installed version offers **Check for updates…**, use it from Settings. If your copy cannot update in place, quit it and replace `whispermax.app` in Applications with the new app.
 
-The Fluid Speech Pro Trial uses its own storage and preferences. If you have never used the release, quit the trial before opening the release so it can import its saved data once. If you have used both, WhisperMax keeps the release data and leaves the trial as a separate copy.
+The Fluid Speech Pro Trial uses its own storage and preferences.
 
 ### build from source
 
@@ -107,7 +107,7 @@ on first launch, whispermax walks you through three things:
 2. permissions
 3. hotkey setup
 
-After an update, WhisperMax may need to download the new model. It can reuse a working Fluid Speech Pro trial pack in place. It leaves any old Whisper model on disk. Core ML prepares the model locally; the initial download needs an internet connection, and dictation works offline after setup.
+After an update, WhisperMax may need to download the new model. It leaves any old Whisper model on disk. Core ML prepares the model locally; the initial download needs an internet connection, and dictation works offline after setup.
 
 [Fluid Speech Pro Core ML](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml) is by [FluidVoice Labs](https://huggingface.co/FluidVoice-Labs) and is used under [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). WhisperMax downloads the upstream model files without modifying them.
 
@@ -115,10 +115,8 @@ After an update, WhisperMax may need to download the new model. It can reuse a w
 
 - Fluid Speech Pro performs local speech recognition on the Neural Engine through Core ML
 - the audio and transcript stay on your Mac
-- insertion tries the most reliable path for the current app surface
-- browser-family apps use a paste-first path
-- native text fields use a stricter direct insertion path when possible
-- when whispermax cannot confidently insert text, it falls back to **copied to clipboard** instead of pretending it pasted successfully
+- whispermax pastes into the focused app and checks whether the text landed
+- if there is no text field to paste into, whispermax copies the text to your clipboard
 
 ## privacy
 
@@ -128,7 +126,7 @@ whispermax is designed to keep the core workflow local:
 - transcription is local
 - word dictionary is local
 - transcript history is local
-- WhisperMax keeps up to 20 recent recordings locally unless history retention is set to **Never**
+- WhisperMax keeps audio only when a dictation couldn't be transcribed, so you can retry it. With **Never**, nothing is kept.
 
 the core product does **not** depend on a subscription or a cloud api.
 

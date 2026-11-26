@@ -277,8 +277,11 @@ struct OnboardingView: View {
     }
 
     private func finish() {
-        LoginItem.main.applyOnboardingChoice(controller.onboarding.openAtLogin)
+        guard !controller.onboarding.isComplete else { return }
         controller.completeOnboarding()
+        if controller.onboarding.isComplete {
+            LoginItem.main.applyOnboardingChoice(controller.onboarding.openAtLogin)
+        }
     }
 }
 

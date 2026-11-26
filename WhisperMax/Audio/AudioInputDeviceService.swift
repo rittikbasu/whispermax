@@ -82,9 +82,6 @@ final class AudioInputDeviceService {
     func refresh() {
         guard !isOffscreen else { return }
         snapshot = (try? readSnapshot()) ?? AudioInputDeviceSnapshot(devices: [], defaultDeviceID: kAudioObjectUnknown)
-        if let pinned = preferredPinnedInput, pinned.needsUIDMigration, let resolvedPinnedInput {
-            setPreference(.pinned(pinned.migrated(using: resolvedPinnedInput)))
-        }
     }
 
     func prepareForRecording() -> AudioObjectID? {

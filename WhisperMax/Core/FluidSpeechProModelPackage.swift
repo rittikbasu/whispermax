@@ -267,39 +267,6 @@ actor FluidSpeechProModelPackage {
         return (error.userInfo[NSUnderlyingErrorKey] as? Error).map(isOutOfSpace) ?? false
     }
 
-    // Recognize the Pro 1.0 pack from the original trial as an offline fallback.
-    private static let legacyManifestSHA256 = "94651862cdad19f1ba0a2bed8ec205d664fd2ecd5c031098b347fff77fd79f1d"
-    private static let requiredModelBundles = [
-        "Preprocessor.mlmodelc",
-        "Encoder.mlmodelc",
-        "Decoder.mlmodelc",
-        "JointDecision.mlmodelc",
-    ]
-
-    static func isValidLegacyInstallation(at directory: URL) -> Bool {
-        let manager = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard manager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            return false
-        }
-
-        for bundleName in requiredModelBundles {
-            let bundleURL = directory.appendingPathComponent(bundleName, isDirectory: true)
-            guard manager.fileExists(atPath: bundleURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                return false
-            }
-        }
-
-        let vocabularyURL = directory.appendingPathComponent("parakeet_vocab.json")
-        guard manager.fileExists(atPath: vocabularyURL.path),
-              let manifest = try? Data(contentsOf: directory.appendingPathComponent("manifest.json")),
-              SHA256.hash(data: manifest).map({ String(format: "%02x", $0) }).joined() == legacyManifestSHA256
-        else {
-            return false
-        }
-
-        return true
-    }
 }
 
 // Each session uses its own serial delegate queue. All response and file state lives there

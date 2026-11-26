@@ -14,7 +14,7 @@ public final class Library {
     private var pages: [Int: [TranscriptEntry]] = [:]
     private var pending: [Save] = []
     private enum Save {
-        case dictation(TranscriptEntry, [Float], retry: Bool)
+        case dictation(TranscriptEntry, retry: Bool)
         case totals(String, DailyTotal)
         case failed(RecognitionRecording, [Float])
     }
@@ -42,99 +42,25 @@ public final class Library {
     }
 
     private func listing(_ url: URL) throws -> [URL] {
-        do { return try files.contentsOfDirectory(at: url, includingPropertiesForKeys: [.contentModificationDateKey]) }
+        do { return try files.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return [] }
-    }
-
-    private struct LegacyDailyTotals: Decodable {
-        let pending: [String: DailyTotal]?
-        let commit: [String: DailyTotal]?
-    }
-
-    private struct LegacyEntry: Decodable {
-        let value: TranscriptEntry?
-        init(from decoder: Decoder) { value = try? TranscriptEntry(from: decoder) }
     }
 
     private func open() throws -> HistoryStorage {
         if let db { return db }
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         let db = try HistoryStorage(databaseURL)
-        let version = try db.integer("PRAGMA user_version")
-        guard version == 0 || version == 1 || version == 2 else { throw CocoaError(.fileReadUnknown) }
-        if version < 2 {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            func read(_ name: String) -> Data? { try? Data(contentsOf: file(name)) }
-            let main = read("daily-totals.json").flatMap { try? decoder.decode([String: DailyTotal].self, from: $0) }
-            let retry = version == 1 ? read("daily-totals-retry.json")
-                .flatMap { try? decoder.decode(LegacyDailyTotals.self, from: $0) } : nil
-            func history(_ name: String) throws -> Data? {
-                do { return try Data(contentsOf: file(name)) }
-                catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-            }
-            var source: URL?
-            // A reader must block the upgrade before it renames any recording.
-            try db.transaction("EXCLUSIVE") {
+        switch try db.integer("PRAGMA user_version") {
+        case 0:
+            try db.transaction {
                 try db.create()
-                if version == 0 {
-                    if let lines = try history("history.jsonl") {
-                        source = file("history.jsonl")
-                        for line in lines.split(separator: 0x0A) {
-                            if let row = try? decoder.decode(TranscriptEntry.self, from: line) { try db.insert(row) }
-                        }
-                    } else if let json = try history("history.json") {
-                        source = file("history.json")
-                        for row in (try? decoder.decode([LegacyEntry].self, from: json))?.reversed() ?? [] {
-                            if let entry = row.value { try db.insert(entry) }
-                        }
-                    }
-                }
-                if let main {
-                    // An old commit is an absolute snapshot and may already match the main file.
-                    let totals = retry?.commit ?? main
-                    for (day, total) in totals { try db.add(total, day: day) }
-                } else {
-                    var totals: [String: DailyTotal] = [:]
-                    try db.run("SELECT \(HistoryStorage.columns) FROM history") {
-                        let (day, total) = contribution(try HistoryStorage.entry($0))
-                        var prior = totals[day, default: .init(words: 0, seconds: 0, dictations: 0)]
-                        prior.words += total.words
-                        prior.seconds += total.seconds
-                        prior.dictations += total.dictations
-                        totals[day] = prior
-                        return true
-                    }
-                    for (day, total) in totals { try db.add(total, day: day) }
-                }
-                for (day, total) in retry?.pending ?? [:] { try db.add(total, day: day) }
-                if version == 1 {
-                    for url in try listing(recordingsDirectory) {
-                        guard let recording = Self.legacyRecording(url.lastPathComponent) else { continue }
-                        if files.fileExists(atPath: wav(recording.id).path) { try remove(url) }
-                        else { try files.moveItem(at: url, to: wav(recording.id)) }
-                        try db.run("INSERT OR IGNORE INTO failed SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM history WHERE id=?)",
-                                   [recording.id.uuidString, recording.createdAt.timeIntervalSinceReferenceDate, recording.id.uuidString])
-                    }
-                    try db.run("DROP TABLE IF EXISTS history_source")
-                    try db.run("DROP TABLE IF EXISTS history_erasure")
-                }
                 try db.run("PRAGMA user_version=2")
             }
-            if let source { _ = rename(source.path, file("history-migrated.json").path) }
-            try? remove(file("daily-totals.json"))
-            try? remove(file("daily-totals-retry.json"))
+        case 2: break
+        default: throw CocoaError(.fileReadUnknown)
         }
         self.db = db
         return db
-    }
-
-    private static func legacyRecording(_ filename: String) -> RecognitionRecording? {
-        guard filename.hasPrefix("recovery-"), filename.hasSuffix(".wav") else { return nil }
-        let tail = filename.dropFirst("recovery-".count).dropLast(4)
-        guard let id = UUID(uuidString: String(tail.prefix(36))), tail.dropFirst(36).first == "-",
-              let time = Double(tail.dropFirst(37)), time.isFinite else { return nil }
-        return .init(id: id, createdAt: Date(timeIntervalSinceReferenceDate: time))
     }
 
     private func contribution(_ row: TranscriptEntry) -> (String, DailyTotal) {
@@ -254,9 +180,9 @@ public final class Library {
     }
 
     @discardableResult
-    public func append(_ entry: TranscriptEntry, samples: [Float] = [], retention: HistoryRetention = .forever,
+    public func append(_ entry: TranscriptEntry, retention: HistoryRetention = .forever,
                        now: Date? = nil, retainingText: Bool = true) -> Bool {
-        save(retainingText ? .dictation(entry, samples, retry: false) : totalsOnly(entry), retention: retention, now: now)
+        save(retainingText ? .dictation(entry, retry: false) : totalsOnly(entry), retention: retention, now: now)
     }
 
     private func totalsOnly(_ row: TranscriptEntry) -> Save {
@@ -275,10 +201,9 @@ public final class Library {
             do {
                 try db.transaction {
                     switch item {
-                    case let .dictation(entry, samples, retry):
+                    case let .dictation(entry, retry):
                         if retry { try db.run("DELETE FROM failed WHERE id=?", [entry.id.uuidString]) }
                         if entry.createdAt.timeIntervalSinceReferenceDate >= cutoff {
-                            if !samples.isEmpty { try? writeRecording(samples, id: entry.id) }
                             try db.insert(entry)
                         }
                         let (day, total) = contribution(entry)
@@ -304,24 +229,12 @@ public final class Library {
         let cutoff = cutoff
         cleanupFailed = !mutate { db in
             flush(db, before: cutoff)
-            if retention != .forever { try remove(file("history-migrated.json")) }
             try db.transaction {
                 try db.run("DELETE FROM history WHERE created < ?", [cutoff])
                 try db.run("DELETE FROM failed WHERE created < ?", [cutoff])
-                var kept: [(URL, Date)] = []
                 for url in try listing(recordingsDirectory) where url.pathExtension.lowercased() == "wav" {
                     let id = url.deletingPathExtension().lastPathComponent
-                    if try db.integer("SELECT EXISTS(SELECT 1 FROM history WHERE id=? UNION ALL SELECT 1 FROM failed WHERE id=?)", [id, id]) == 0 {
-                        try remove(url)
-                    } else {
-                        let date = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast
-                        kept.append((url, date))
-                    }
-                }
-                let excess = kept.sorted { $0.1 == $1.1 ? $0.0.lastPathComponent > $1.0.lastPathComponent : $0.1 > $1.1 }.dropFirst(20)
-                for (url, _) in excess {
-                    try db.run("DELETE FROM failed WHERE id=?", [url.deletingPathExtension().lastPathComponent])
-                    try remove(url)
+                    if try db.integer("SELECT EXISTS(SELECT 1 FROM failed WHERE id=?)", [id]) == 0 { try remove(url) }
                 }
             }
         }
@@ -331,7 +244,7 @@ public final class Library {
     public func clearHistory() -> Bool {
         pending = pending.compactMap {
             switch $0 {
-            case let .dictation(row, _, _): totalsOnly(row)
+            case let .dictation(row, _): totalsOnly(row)
             case .failed: nil
             case .totals: $0
             }
@@ -343,11 +256,6 @@ public final class Library {
                 try db.run("DELETE FROM failed")
             }
             try remove(recordingsDirectory)
-            for url in try listing(directory) {
-                let name = url.lastPathComponent
-                if ["history-migrated.json", "history.json", "history.jsonl"].contains(name)
-                    || (name.hasPrefix("history-corrupt-") && url.pathExtension == "json") { try remove(url) }
-            }
         }
         return !cleanupFailed
     }
@@ -415,7 +323,7 @@ public final class Library {
         return mutate { db in
             try db.transaction { try db.run("DELETE FROM failed WHERE id=?", [recording.id.uuidString]) }
             pending.removeAll { item in
-                if case let .dictation(row, _, true) = item { return row.id == recording.id }
+                if case let .dictation(row, true) = item { return row.id == recording.id }
                 return false
             }
             do { try remove(url) }
@@ -425,7 +333,7 @@ public final class Library {
 
     public func hasPendingRecognitionRetry(_ recording: RecognitionRecording) -> Bool {
         pending.contains { item in
-            if case let .dictation(row, _, true) = item { return row.id == recording.id }
+            if case let .dictation(row, true) = item { return row.id == recording.id }
             return false
         }
     }
@@ -438,7 +346,7 @@ public final class Library {
             let row = TranscriptEntry(id: recording.id, text: text, createdAt: clock(),
                                       duration: duration, outcome: .notSent, insertionTargetName: nil,
                                       insertionTargetBundleIdentifier: nil, modelName: modelName)
-            _ = save(.dictation(row, [], retry: true), retention: retention)
+            _ = save(.dictation(row, retry: true), retention: retention)
         }
         return entry(id: recording.id) != nil
     }

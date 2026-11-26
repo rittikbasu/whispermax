@@ -25,9 +25,9 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>whispermax uses Accessibility access to insert transcriptions into other apps when Direct Insert is enabled.</string>
+	<string>whispermax uses Accessibility to put your words into the app you're typing in.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>whispermax records your voice for local transcription.</string>
+	<string>whispermax listens only while you dictate. Your voice is transcribed on this Mac.</string>
 	<key>SUAllowsAutomaticUpdates</key>
 	<false/>
 	<key>SUEnableAutomaticChecks</key>

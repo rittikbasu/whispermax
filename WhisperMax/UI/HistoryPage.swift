@@ -11,6 +11,7 @@ struct HistoryScene {
 #if DEBUG
     var connectDayPicker: ((@escaping (Date) -> Void) -> Void)?
     var searchCompleted: ((SearchResults) -> Void)?
+    var connectSearchButtons: ((@escaping () -> Void, @escaping () -> Void) -> Void)?
 #endif
 }
 

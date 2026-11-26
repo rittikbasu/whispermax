@@ -44,7 +44,7 @@ struct SettingsPage: View {
                 row("Restore my clipboard after pasting") {
                     settingsToggle("Restore my clipboard after pasting", $restoreClipboard)
                 }
-                row("Keep what I said", "Your daily totals are kept either way. They hold numbers, not words.") {
+                row("Keep what I said", "Daily totals hold numbers, not words. Audio is kept only when a dictation couldn't be transcribed, so you can retry it.") {
                     Picker("Keep what I said", selection: Binding(
                         get: { controller.historyRetention },
                         set: { controller.setHistoryRetention($0) }
@@ -167,6 +167,7 @@ struct SettingsPage: View {
                 Text(title).font(.system(size: bodySize))
                 if let detail {
                     Text(detail).font(.system(size: smallSize)).foregroundStyle(WindowStyle.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)

@@ -239,7 +239,6 @@ final class AppController {
     private(set) var historyRetention: HistoryRetention = .forever
     private(set) var historyStorageMessage: String?
     private(set) var historyRetryMessage: String?
-    private(set) var dictionaryCleanupNeeded = false
     private(set) var dictionaryStorageMessage: String?
     var shortcutModifier: ShortcutModifier = .option {
         didSet {
@@ -298,7 +297,8 @@ final class AppController {
     }
 
     var canPasteLastTranscript: Bool {
-        onboarding.isComplete && permissions.accessibilityGranted && !phase.canCancelDictation
+        (onboarding.isComplete || (onboarding.isReady && onboarding.trialSucceeded))
+            && permissions.accessibilityGranted && !phase.canCancelDictation
             && phase != .cancellingStart && historyEntry(at: 0) != nil
     }
 
@@ -531,7 +531,7 @@ final class AppController {
                         insertionTargetBundleIdentifier: insertion?.bundleID,
                         modelName: self.modelDisplayName
                     )
-                    self.saveDictation(entry, samples: samples, retainingText: retained)
+                    self.saveDictation(entry, retainingText: retained)
                     if trialTarget != nil, insertion?.landing == .landed, !Task.isCancelled {
                         self.onboarding.recordVerifiedDelivery(id: id, retained: retained)
                     }
@@ -550,16 +550,12 @@ final class AppController {
 
     private func loadDictionary() -> Bool {
         guard storageReady else { return false }
-        if dictionaryLoaded {
-            if dictionaryCleanupNeeded { retryDictionaryCleanup() }
-            return true
-        }
+        if dictionaryLoaded { return true }
         do {
             var state = try wordDictionaryStore.load()
             wordDictionary = state.entries
             correctionLearning = state.learning
             dictionaryLoaded = true
-            dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
             dictionaryStorageMessage = nil
             state.learning.discardExpired(at: .now)
             if state.learning != correctionLearning { _ = saveDictionary(state.entries, learning: state.learning) }
@@ -574,7 +570,6 @@ final class AppController {
         let learning = learning ?? correctionLearning
         do {
             try wordDictionaryStore.save(.init(entries: entries, learning: learning))
-            dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
             wordDictionary = entries
             correctionLearning = learning
             dictionaryStorageMessage = nil
@@ -583,12 +578,6 @@ final class AppController {
             dictionaryStorageMessage = "Could not save dictionary changes. Try again."
             return false
         }
-    }
-
-    func retryDictionaryCleanup() {
-        guard storageReady else { return }
-        wordDictionaryStore.retryCleanup()
-        dictionaryCleanupNeeded = wordDictionaryStore.cleanupFailed
     }
 
     private func observeCorrection(_ candidates: [CorrectionCandidate], dictation: UUID) {
@@ -772,10 +761,10 @@ final class AppController {
         }
     }
 
-    func saveDictation(_ entry: TranscriptEntry, samples: [Float] = [], now: Date? = nil, retainingText: Bool = true) {
+    func saveDictation(_ entry: TranscriptEntry, now: Date? = nil, retainingText: Bool = true) {
         guard storageReady else { return }
         if retainingText && historyRetention != .never { lastTranscript = entry.text }
-        library.append(entry, samples: samples, retention: historyRetention, now: now, retainingText: retainingText)
+        library.append(entry, retention: historyRetention, now: now, retainingText: retainingText)
         updateHistoryStorageStatus()
     }
 
@@ -934,26 +923,15 @@ final class AppController {
         return nil
     }
 
-    func recordingURL(for entry: TranscriptEntry) -> URL? {
-        guard canReadHistory, !isRender, library.keepsText(createdAt: entry.createdAt) else { return nil }
-        let url = library.recordingsDirectory.appendingPathComponent("\(entry.id.uuidString).wav")
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
-    func playRecording(_ url: URL) {
-        guard canReadHistory else { return }
-        recordingPlayer?.stop()
-        recordingPlayer = try? AVAudioPlayer(contentsOf: url)
-        recordingPlaybackURL = recordingPlayer?.play() == true ? url : nil
-    }
-
     func playRecognitionRecording(_ recording: RecognitionRecording) {
         guard canReadHistory, let url = library.recognitionRecordingURL(recording) else {
             recognitionRecoveryMessage = "This recording is no longer available."
             updateRecognitionRecordings()
             return
         }
-        playRecording(url)
+        recordingPlayer?.stop()
+        recordingPlayer = try? AVAudioPlayer(contentsOf: url)
+        recordingPlaybackURL = recordingPlayer?.play() == true ? url : nil
         recognitionRecoveryMessage = recordingPlaybackURL == url ? nil : "Couldn’t play the recording."
     }
 
@@ -1105,10 +1083,13 @@ final class AppController {
         guard canPasteLastTranscript else { return }
         Task { @MainActor in
             refreshHistoryExpiry()
-            guard permissions.isAccessibilityTrusted, let entry = historyEntry(at: 0) else { return }
+            guard canPasteLastTranscript, permissions.isAccessibilityTrusted, let entry = historyEntry(at: 0) else { return }
+            let trialEditor: (() -> NSTextView?)? = if !onboarding.isComplete {
+                { self.containsHistoryEntry(entry) ? self.onboarding.focusedEditor : nil }
+            } else { nil }
             _ = try? await insertionService.insert(entry.text, dictionary: wordDictionary, mayPaste: {
                 self.permissions.isAccessibilityTrusted && self.containsHistoryEntry(entry)
-            })
+            }, localEditor: trialEditor)
         }
     }
 
@@ -1228,7 +1209,6 @@ final class AppController {
     private func prepareInitialModel() async throws {
         transcriptionEngine = try await ModelLocator.prepareModel(
             in: ModelLocator.modelsDirectory,
-            isLegacy: FluidSpeechProModelPackage.isValidLegacyInstallation,
             verify: { try await FluidSpeechProModelPackage.publicPack(in: $0).verifiedInstallation() },
             warm: { try await self.warmModel(at: $0) },
             downloadAndWarm: {

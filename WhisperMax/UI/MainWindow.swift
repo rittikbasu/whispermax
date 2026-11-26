@@ -49,13 +49,6 @@ struct MainWindow: View {
                     .padding(10).background(WindowStyle.raised, in: WindowStyle.row)
                 }
                 if let message = controller.dictionaryStorageMessage { Text(message).padding(10).background(WindowStyle.raised, in: WindowStyle.row) }
-                if controller.dictionaryCleanupNeeded {
-                    HStack {
-                        Text("Could not remove old dictionary learning data.")
-                        Button("Retry", action: controller.retryDictionaryCleanup)
-                    }
-                    .padding(10).background(WindowStyle.raised, in: WindowStyle.row)
-                }
             }
             .font(WindowStyle.small)
             .padding(16)
@@ -160,18 +153,20 @@ struct MainWindow: View {
     private var search: some View {
         let expanded = controller.isSearchingHistory
         let label = controller.previousPage == .dictionary ? "Search Dictionary" : "Search History"
+        let focus: () -> Void = { controller.focusSearchField?() }
+        let close = { controller.isSearchingHistory = false }
         return HStack(spacing: 8) {
             if expanded {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12))
-                    .foregroundStyle(WindowStyle.tertiary)
-                    .accessibilityHidden(true)
+                ToolbarButton(label: label, hint: "\(label) (⌘F)", hoverColor: WindowStyle.primary, action: focus) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12))
+                }
                 SearchInput(label: label, query: $query, controller: controller, onExit: handleExitCommand)
-                ToolbarButton(label: "Close search", hint: "Close search (Esc)", hoverColor: WindowStyle.primary) {
-                    controller.isSearchingHistory = false
-                } content: {
+                ToolbarButton(label: "Close search", hint: "Close search (Esc)", hoverColor: WindowStyle.primary, action: close) {
                     Image(systemName: "xmark").font(.system(size: 10))
                 }
+#if DEBUG
+                .onAppear { scene.connectSearchButtons?(focus, close) }
+#endif
             } else {
                 ToolbarButton(label: label, hint: "\(label) (⌘F)", hoverColor: WindowStyle.primary) {
                     controller.isSearchingHistory = true

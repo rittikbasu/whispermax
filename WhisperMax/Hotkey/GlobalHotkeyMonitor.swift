@@ -308,6 +308,12 @@ final class GlobalHotkeyMonitor {
     func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         observeInput(event)
         guard event.type == .keyDown else { return event }
+        if let controller, !controller.onboarding.isComplete, controller.canPasteLastTranscript,
+           event.keyCode == UInt16(kVK_ANSI_V), !event.isARepeat,
+           event.modifierFlags.intersection([.command, .control, .option, .shift, .function]) == [.control, .command] {
+            controller.pasteLastTranscript()
+            return nil
+        }
         if controller?.onboarding.isComplete == true,
            controller?.permissions.accessibilityGranted == false, hotKeyRef != nil, matchesLocalFallbackToggle(event) {
             triggerToggle()

@@ -15,6 +15,7 @@ struct DictionaryPage: View {
     @Binding var draft: Draft?
 
     @State private var position = ScrollPosition()
+    @State private var unfilteredOffset: CGFloat = 0
 
     @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
@@ -70,8 +71,12 @@ struct DictionaryPage: View {
             .background(PageScrollVisibility())
         }
         .scrollPosition($position)
-        .onChange(of: query) {
-            if !query.isEmpty { position.scrollTo(edge: .top) }
+        .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, offset in
+            if query.isEmpty { unfilteredOffset = max(0, offset) }
+        }
+        .onChange(of: query) { oldQuery, newQuery in
+            if !newQuery.isEmpty { position.scrollTo(edge: .top) }
+            else if !oldQuery.isEmpty { position.scrollTo(y: unfilteredOffset) }
         }
         .contentMargins(.top, 14, for: .scrollContent)
         .windowScrollFade()

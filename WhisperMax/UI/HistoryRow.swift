@@ -160,12 +160,8 @@ struct HistoryRow: View {
     }
 
     private func menuActions() -> [TranscriptMenuAction] {
-        var actions = [TranscriptMenuAction(title: "Copy", run: copy), .init(title: "Correct", run: beginChoosing)]
-        if let url = controller.recordingURL(for: entry) {
-            actions.append(.init(title: "Play Recording", run: { controller.playRecording(url) }))
-        }
-        actions.append(.init(title: "Delete", run: { controller.deleteEntry(entry) }))
-        return actions
+        [.init(title: "Copy", run: copy), .init(title: "Correct", run: beginChoosing),
+         .init(title: "Delete", run: { controller.deleteEntry(entry) })]
     }
 
     private var cancelButton: some View {
