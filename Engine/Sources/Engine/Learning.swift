@@ -95,7 +95,9 @@ public func correctionDiff(from pasted: String, to edited: String) -> (candidate
         result.append(CorrectionCandidate(pair: Correction(heard: heard, preferred: preferred)))
     }
     let candidates = result.filter { !conflicts.contains($0.pair.heard) }
-    return (candidates, groups.count, candidates.isEmpty && hunks.count < replacements.count)
+    // Without a fix, losing most words is a rewrite too: a sent message can leave a placeholder sharing a word.
+    let lost = groups.reduce(0) { $0 + $1.0.count }
+    return (candidates, groups.count, candidates.isEmpty && (hunks.count < replacements.count || lost > old.count / 2))
 }
 
 private func similarityKey(_ form: String) -> String {

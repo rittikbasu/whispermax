@@ -176,3 +176,19 @@ func manualAccentCorrectionAppliesWithoutChangingOtherWords() {
     #expect(dictionary == saved)
     #expect(polish("resume and resumé", dictionary: dictionary) == "résumé and résumé")
 }
+
+@Test
+func learnedNamesDoNotRecaseOrdinaryWords() {
+    let learned = WordDictionaryEntry(id: UUID(), text: "Mint", createdAt: Date(), heardAs: ["M1nt"], automaticallyAdded: true)
+    let manual = WordDictionaryEntry(id: UUID(), text: "Mint", createdAt: Date(), heardAs: ["M1nt"], automaticallyAdded: false)
+
+    #expect(polish("Open M1nt with fresh mint", dictionary: [learned]) == "Open Mint with fresh mint")
+    #expect(polish("Open M1nt with fresh mint", dictionary: [manual]) == "Open Mint with fresh Mint")
+}
+
+@Test
+func keepsWordsApartWhenInsertingBeforeAWord() {
+    #expect(adjustForInsertion("Hello.", before: "", after: "world", dictionary: []) == "Hello ")
+    #expect(adjustForInsertion("Hello", before: "Say ", after: "2 times", dictionary: []) == "Hello ")
+    #expect(adjustForInsertion("Hello.", before: "", after: " world", dictionary: []) == "Hello")
+}

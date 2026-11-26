@@ -118,9 +118,9 @@ final class CorrectionWatch {
         } else {
             self.watch?.reads += 1
             guard let edited = edit else { finish(.lost); return }
-            // A change this large isn't a fix (a sent message, a placeholder, a rewrite), so keep what was learned.
-            if correctionDiff(from: watch.span.text, to: edited).tooMuch { finish(.rewritten); return }
             if edited != watch.latest {
+                // A change this large isn't a fix (a sent message, a placeholder, a rewrite), so keep what was learned.
+                if correctionDiff(from: watch.span.text, to: edited).tooMuch { finish(.rewritten); return }
                 self.watch?.latest = edited
                 self.watch?.settleAt = edited == watch.applied ? nil : now + .seconds(2)
             }

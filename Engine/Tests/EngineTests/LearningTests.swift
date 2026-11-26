@@ -172,6 +172,7 @@ func coalescesRepeatedPairsAndDropsConflictsAndRewrites() {
     ("Cloud code here.", "Claude Code here.", 1, true),
     ("Call Kworra and Kworra or Kworra then Kworra again.", "Call Quorra and Quorra or Quorra then Quorra again.", 4, true),
     ("a b c d e f g h i", "a b c d w x y z i", 1, true),
+    ("Message Kworra tomorrow.", "Message", 1, true),
 ])
 func countsChangedGroupsEvenWhenDiffRejectsTheEdit(pasted: String, edited: String, changes: Int, tooMuch: Bool) {
     let diff = correctionDiff(from: pasted, to: edited)

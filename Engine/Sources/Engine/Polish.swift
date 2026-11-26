@@ -48,7 +48,8 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     )
     var result = collapseWhitespace(in: withoutCaptions)
 
-    for term in dictionary.map({ collapseWhitespace(in: $0.text) })
+    // Learned names are fixed through their heard forms only, so "Mint" never recases "fresh mint".
+    for term in dictionary.filter({ !$0.wasLearned }).map({ collapseWhitespace(in: $0.text) })
         .filter({ !$0.isEmpty }).sorted(by: { $0.count > $1.count }) {
         result = result.replacingOccurrences(
             of: wholeWordPattern(NSRegularExpression.escapedPattern(for: term)),
@@ -79,6 +80,9 @@ public func adjustForInsertion(_ text: String, before: String?, after: String?, 
     }
     if adjusted.last == ".", after.prefix(while: { !$0.isNewline }).contains(where: { !$0.isWhitespace }) {
         adjusted.removeLast()
+    }
+    if let next = after.first, next.isLetter || next.isNumber, let end = adjusted.last, !end.isWhitespace {
+        adjusted.append(" ")
     }
     if let last = before.last, !adjusted.isEmpty,
        last.isLetter || last.unicodeScalars.allSatisfy(CharacterSet.decimalDigits.contains) || ".,!?;:)]}\"'”’".contains(last) {

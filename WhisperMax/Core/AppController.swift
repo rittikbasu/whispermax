@@ -199,7 +199,6 @@ final class AppController {
     private(set) var previousPage: SidebarSelection = .home
     private(set) var waveformLevels: [CGFloat] = [0]
     var recordingDuration: TimeInterval = 0
-    var lastTranscript: String = ""
     private var loadedHistoryCount = 0
     private(set) var historyRevision = 0
 
@@ -536,7 +535,6 @@ final class AppController {
                         self.onboarding.recordVerifiedDelivery(id: id, retained: retained)
                     }
                 } else {
-                    self.lastTranscript = ""
                     self.retryHistoryCleanup()
                 }
             }
@@ -748,7 +746,6 @@ final class AppController {
         case .error(.unsent), .inserted(.notLanded), .error(.recognitionFailed(saved: true)): dismissRecorderNotice()
         default: break
         }
-        lastTranscript = ""
         recordingPlayer?.stop()
         recordingPlayer = nil
         recordingPlaybackURL = nil
@@ -765,7 +762,6 @@ final class AppController {
 
     func saveDictation(_ entry: TranscriptEntry, now: Date? = nil, retainingText: Bool = true) {
         guard storageReady else { return }
-        if retainingText && historyRetention != .never { lastTranscript = entry.text }
         library.append(entry, retention: historyRetention, now: now, retainingText: retainingText)
         updateHistoryStorageStatus()
     }
@@ -919,7 +915,6 @@ final class AppController {
         guard library.change(entry, text: corrected) else {
             return "Saved to Dictionary. Could not update this transcript. Try again."
         }
-        if lastTranscript == entry.text { lastTranscript = corrected }
         historyStorageMessage = nil
         updateHistoryStorageStatus()
         return nil
@@ -1050,7 +1045,6 @@ final class AppController {
             historyStorageMessage = "Could not delete the transcript. Try again."
             return
         }
-        if lastTranscript == entry.text { lastTranscript = "" }
         historyStorageMessage = nil
         pendingTranscriptDeletion = PendingTranscriptDeletion(entries: (pendingTranscriptDeletion?.entries ?? []) + [deletion])
         updateHistoryStorageStatus()
@@ -1139,7 +1133,6 @@ final class AppController {
         guard authorized else { throw RecorderIssue.microphonePermissionRequired }
 
         recordingDuration = 0
-        lastTranscript = ""
         if expandAccessibility { insertionService.wakeFrontmostApp() }
         waveformLevels = [0]
         let recorder = try await startRecorderWithRecovery(until: stop)
