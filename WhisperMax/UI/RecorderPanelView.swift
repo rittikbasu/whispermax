@@ -324,7 +324,7 @@ final class RecorderPanelView: NSView {
 
     private func learnedRow(_ words: [String]) -> (text: String, width: CGFloat) {
         let text = words.joined(separator: " and ")
-        let width = ceil(Self.lineWidth(Self.textLine("Learned ", font: Self.noticeFont)) + 4
+        let width = ceil(Self.lineWidth(Self.textLine("Learned ", font: Self.noticeFont))
             + Self.lineWidth(Self.textLine(text, font: Self.learnedFont))) + 40 + Self.actionWidth("Undo")
         if words.count <= 2, width <= geometry.width + 2 * RecorderPanelGeometry.expansion { return (text, max(geometry.width, width)) }
         return ("\(words.count) \(words.count == 1 ? "word" : "words")", geometry.width)
@@ -492,7 +492,7 @@ final class RecorderPanelView: NSView {
             let mid = geometry.earHeight + 12.5
             if case .learned(let words) = item {
                 let line = Self.textLine("Learned ", font: font)
-                let prefix = Self.lineWidth(line) + 4
+                let prefix = Self.lineWidth(line)
                 Self.drawLine(line, at: left, midY: mid, font: font)
                 // Names in bold, separated by a plain grey "and", so each name reads as its own.
                 let row = learnedRow(words), names = row.text == words.joined(separator: " and ") ? words : [row.text]
