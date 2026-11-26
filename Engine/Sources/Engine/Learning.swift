@@ -31,7 +31,7 @@ public struct PastedSpan {
         let end = right.count < 30
             ? (value.hasSuffix(right) ? value.index(value.endIndex, offsetBy: -right.count) : nil)
             : uniqueRange(of: right)?.lowerBound
-        guard let start, let end, start < end else { return nil }
+        guard let start, let end, start <= end else { return nil }
         return String(value[start..<end])
     }
 }
@@ -153,14 +153,14 @@ public func correctionsSoundSimilar(_ heard: String, _ preferred: String) -> Boo
 }
 
 public struct CorrectionLearning: Codable, Equatable {
-    public struct Learned {
+    public final class Learned {
         public var pairs: [Correction] { changes.map(\.pair) }
         fileprivate let changes: [(pair: Correction, id: UUID, created: Bool, previousLearnedAt: Date?)]
+        fileprivate init(changes: [(Correction, UUID, Bool, Date?)]) { self.changes = changes }
     }
 
     public struct Counts {
-        public enum Rejection: String { case notName, functionWord, blocked, known }
-        public fileprivate(set) var learned = 0
+        public enum Rejection: String { case notName, realWord, blocked, known }
         public fileprivate(set) var rejections: [Rejection: Int] = [:]
         public var rejected: Int { rejections.values.reduce(0, +) }
     }
@@ -176,16 +176,15 @@ public struct CorrectionLearning: Codable, Equatable {
         let dictionaryWords = Set(dictionary.flatMap { entry in wordRanges(entry.text).map { entry.text[$0].lowercased() } })
         let changes: [(Correction, UUID, Bool, Date?)] = candidates.compactMap { candidate in
             let heard = candidate.pair.heard, preferred = candidate.pair.preferred
-            let words = wordRanges(heard).map { String(heard[$0]) }
-            let ordinary = words.allSatisfy { isKnown($0) || isKnown($0.lowercased()) || dictionaryWords.contains($0.lowercased()) }
+            let ordinary = wordRanges(heard).map { String(heard[$0]) }.allSatisfy {
+                isKnown($0) || isKnown($0.lowercased()) || dictionaryWords.contains($0.lowercased())
+            }
+            guard !ordinary else { reject(.realWord); return nil }
             // The spell checker also knows many names, so a capital is enough when what was heard is not a word.
             guard wordRanges(preferred).contains(where: {
                 let word = preferred[$0], lower = word.lowercased()
-                return !calendarNames.contains(lower) && (word.dropFirst().contains(where: \.isUppercase) || !isKnown(lower)
-                    || !ordinary && word.first?.isUppercase == true)
+                return !calendarNames.contains(lower) && (word.contains(where: \.isUppercase) || !isKnown(lower))
             }) else { reject(.notName); return nil }
-            // A lone function word ("us" -> "US") is too common to replace everywhere.
-            guard words.count != 1 || !functionWords.contains(heard.lowercased()) else { reject(.functionWord); return nil }
             let pair = candidate.pair
             guard !blocked.contains(where: { $0.matches(pair) }) else { reject(.blocked); return nil }
             guard !dictionary.contains(where: {
@@ -198,14 +197,13 @@ public struct CorrectionLearning: Codable, Equatable {
             if let index { dictionary[index] = entry } else { dictionary.append(entry) }
             return (pair, entry.id, previous == nil, previous?.learnedAt)
         }
-        counts.learned = changes.count
         report(counts)
         return changes.isEmpty ? nil : Learned(changes: changes)
     }
 
-    public mutating func undo(_ learned: Learned, dictionary: inout [WordDictionaryEntry]) {
+    public mutating func undo(_ learned: Learned, dictionary: inout [WordDictionaryEntry], block: Bool = true) {
         for (pair, id, created, previousLearnedAt) in learned.changes.reversed() {
-            setBlocked(true, heard: pair.heard, preferred: pair.preferred)
+            if block { setBlocked(true, heard: pair.heard, preferred: pair.preferred) }
             guard let index = dictionary.firstIndex(where: { $0.id == id }) else { continue }
             dictionary[index].heardAs?.removeAll { $0.caseInsensitiveCompare(pair.heard) == .orderedSame }
             if created, dictionary[index].heardAs?.isEmpty != false, dictionary[index].text == pair.preferred {
@@ -221,12 +219,5 @@ public struct CorrectionLearning: Codable, Equatable {
     }
 }
 
-private let functionWords: Set<String> = [
-    "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "as", "from", "by", "about", "into", "over", "under", "after", "before",
-    "i", "me", "you", "he", "him", "she", "her", "it", "we", "us", "they", "them", "my", "your", "his", "its", "our", "their",
-    "this", "that", "these", "those", "who", "which", "what", "am", "is", "are", "was", "were", "be", "been", "being",
-    "have", "has", "had", "do", "does", "did", "can", "could", "will", "would", "shall", "should", "may", "might", "must",
-    "and", "but", "or", "so", "if", "then", "than", "because", "while", "although", "whether", "unless", "nor",
-]
 private let calendarNames: Set<String> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
     "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]

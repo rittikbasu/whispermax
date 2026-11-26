@@ -1459,12 +1459,15 @@ enum RenderMode {
                      && geometries.allSatisfy { $0.1.frame.maxY == display.maxY })
         try checkRecorderTransitions(in: recorderDirectory, geometries: geometries)
         let microphone = "Studio Display Microphone with a Very Long Name, East Wing Conference Room"
+        let longName = "AlexandriaCassandraWeatherington"
         let icon = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: nil)!
             .withSymbolConfiguration(.init(paletteColors: [.init(white: 0.94, alpha: 1)]))!
         let states: [(String, RecorderPanelState)] = [
             ("listening", .listening), ("transcribing", .transcribing), ("getting-ready", .gettingReady), ("pasted", .pasted(icon)),
             ("copied", .copied), ("missed", .missed(18)), ("clipboard-replaced", .missed(nil)),
-            ("learned", .learned("Quorra")), ("no-sound", .noSound(microphone)),
+            ("learned", .learned(["Quorra"])), ("learned-two", .learned(["Quorra", "Cloudflare"])),
+            ("learned-long", .learned([longName])), ("learned-two-long", .learned([longName, longName + "Junior"])),
+            ("learned-three", .learned(["Quorra", "Cloudflare", "GitHub"])), ("no-sound", .noSound(microphone)),
             ("problem", .problem("Couldn’t start the microphone.", action: "Settings")),
             ("permission", .problem("Allow microphone access.", action: "Settings")),
             ("disconnected", .problem(RecorderIssue.microphoneDisconnected.statusMessage, action: "Settings")),
@@ -1542,6 +1545,9 @@ enum RenderMode {
                         precondition(frame.colorAt(x: edge - Int(4 * scale), y: mid)!.redComponent > 0.7)
                     }
                     view.advance(to: 1.9)
+                    if stateName == "learned-long" { precondition(view.spokenLabel == "Learned \(longName)") }
+                    if stateName == "learned-two-long" { precondition(view.spokenLabel == "Learned 2 words") }
+                    if stateName == "learned-three" { precondition(view.spokenLabel == "Learned 3 words") }
                     let bitmap = recorderBitmap(view)
                     if geometry.cutoutWidth > 0 {
                         let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
@@ -1593,7 +1599,7 @@ enum RenderMode {
         controller.showRecorderLearningFixture()
         view.advance(to: ProcessInfo.processInfo.systemUptime + 0.4)
         let center = CGPoint(x: view.button.frame.midX, y: view.button.frame.midY)
-        precondition(view.state == .learned("Brynlow") && view.button.accessibilityLabel() == "Undo")
+        precondition(view.state == .learned(["Brynlow"]) && view.button.accessibilityLabel() == "Undo")
         precondition(!presenter.offscreenLetsPointerThrough(at: center))
         for sample in [CGPoint(x: 28, y: 14), CGPoint(x: 115, y: center.y), CGPoint(x: center.x, y: center.y + 15),
                        CGPoint(x: view.button.frame.minX + 1, y: view.button.frame.minY + 1)] {
@@ -2003,10 +2009,11 @@ enum RenderMode {
         let scratch = output.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let controller = AppController(libraryDirectory: scratch, isRender: true, defaults: defaults)
-        let watch = CorrectionWatch(defaults: defaults)
+        let service = TextInsertionService(isOffscreen: true, defaults: defaults)
+        let controller = AppController(libraryDirectory: scratch, isRender: true, insertionService: service, defaults: defaults)
+        let watch = service.corrections
         let log = LearningLog(directory: scratch, bundleID: "test.whispermax.editor", role: "AXTextArea")
-        let pasted = "Please call Qworranix today.", edited = "Please call Quorranix today."
+        let pasted = "Please call Qworra today.", partial = "Please call Quor today.", edited = "Please call Quorra today."
         let prefix = "Private field context. "
         let start = prefix.utf16.count
         let caret = NSRange(location: start + pasted.utf16.count, length: 0)
@@ -2015,14 +2022,39 @@ enum RenderMode {
             field = prefix + text
             watch.start(pasted: pasted, selection: NSRange(location: start, length: 0), log: log,
                         fingerprint: { _ in .init(count: field.utf16.count, selection: caret) },
-                        value: { _, _ in field }, complete: { controller.observeCorrection($0) })
+                        value: { _, _ in field }, complete: controller.observeCorrection)
+        }
+        var now = ContinuousClock.now
+        func settle(_ text: String) {
+            field = prefix + text
+            watch.readWatchedField(at: now + .milliseconds(1))
+            now += .seconds(2) + .milliseconds(1)
+            watch.readWatchedField(at: now)
         }
 
         startWatch(with: pasted)
+        settle(partial)
+        precondition(controller.learnedNotice?.pairs.map(\.preferred) == ["Quor"] && controller.wordDictionary.map(\.text) == ["Quor"])
+        settle(edited)
+        precondition(controller.learnedNotice?.pairs.map(\.preferred) == ["Quorra"] && controller.wordDictionary.map(\.text) == ["Quorra"])
+        settle(pasted)
+        precondition(controller.learnedNotice == nil && controller.wordDictionary.isEmpty)
         field = prefix + edited
-        watch.stop()
+        watch.stop() // Apply a new edit before its settle deadline.
         startWatch(with: edited) // The app already changed the paste before the watch could verify it.
         startWatch(with: pasted)
+        let firstNotice = controller.learnedNotice
+        settle(edited)
+        precondition(firstNotice != nil && controller.learnedNotice === firstNotice)
+        watch.stop()
+        controller.undoLearnedCorrection()
+        startWatch(with: pasted)
+        settle(partial)
+        controller.undoLearnedCorrection()
+        settle("Please call Qwora today.")
+        precondition(controller.learnedNotice == nil && controller.wordDictionary.isEmpty)
+        startWatch(with: pasted)
+        settle(partial)
         watch.stop()
 
         let url = scratch.appendingPathComponent("learning-log.jsonl")
@@ -2030,18 +2062,15 @@ enum RenderMode {
         let rows = try data.split(separator: "\n").map {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
         }
-        precondition(rows.count == 3 && data.hasSuffix("\n"))
+        precondition(rows.count == 5 && data.hasSuffix("\n"))
         precondition(rows.allSatisfy { $0["time"] is String && $0["role"] as? String == "AXTextArea"
             && $0["bundleID"] as? String == "test.whispermax.editor" })
-        precondition(rows[0]["watch"] as? String == "started" && rows[0]["end"] as? String == "stopped"
-            && rows[0]["edited"] as? Bool == true && rows[0]["reads"] as? Int == 1
-            && rows[0]["changes"] as? Int == 1 && rows[0]["candidates"] as? Int == 1
-            && rows[0]["learned"] as? Int == 1 && controller.wordDictionary.first?.text == "Quorranix")
+        precondition(rows[0]["end"] as? String == "stopped" && rows[0]["changes"] as? Int == 1 && rows[0]["settles"] as? Int == 3)
         precondition(rows[1]["watch"] as? String == "spanMissing" && rows[1]["end"] == nil)
-        precondition(rows[2]["watch"] as? String == "started" && rows[2]["end"] as? String == "stopped"
-            && rows[2]["edited"] as? Bool == false && rows[2]["candidates"] as? Int == 0)
-        precondition([pasted, edited, "Qworranix", "Quorranix", prefix].allSatisfy { !data.contains($0) })
-        print("Learning log: learned edit, missing span, unchanged watch and text-free records passed")
+        precondition(rows.compactMap { $0["learned"] as? Int } == [1, 0, 0, 0] && rows[2]["known"] as? Int == 1)
+        precondition(rows[3]["end"] as? String == "undone" && rows[4]["blocked"] as? Int == 1)
+        precondition([pasted, edited, "Qworra", "Quorra", "Quor", prefix].allSatisfy { !data.contains($0) })
+        print("Learning: early settle, replacement, revert, final edit, known rule, Undo and text-free log passed")
     }
 
     private static func seedHistory(_ entries: AnyRandomAccessCollection<TranscriptEntry>, totals: [String: DailyTotal],

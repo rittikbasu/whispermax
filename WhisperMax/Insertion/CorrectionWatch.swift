@@ -4,17 +4,19 @@ import Engine
 
 @MainActor
 final class CorrectionWatch {
-    typealias Completion = ([CorrectionCandidate]) -> CorrectionLearning.Counts?
-    private enum End: String { case deadline, lost, stopped, disabled }
+    typealias Completion = ([CorrectionCandidate], CorrectionLearning.Learned?) -> (CorrectionLearning.Learned?, CorrectionLearning.Counts)?
+    private enum End: String { case deadline, lost, stopped, disabled, undone }
     private enum Loss: String { case unreadable, spanLost }
-    private enum Trigger { case poll, notification, activation, stop }
+    enum Trigger { case poll, notification, activation, stop }
 
     private struct Watch {
         let started: ContinuousClock.Instant
         let deadline: ContinuousClock.Instant
         let span: PastedSpan
-        var latest: String
-        var reads = 0, failedReads = 0, notifications = 0, activations = 0
+        var latest: String, applied: String
+        var settleAt: ContinuousClock.Instant?, learned: CorrectionLearning.Learned?
+        var details: [String: Any] = ["changes": 0, "candidates": 0]
+        var reads = 0, failedReads = 0, notifications = 0, activations = 0, settles = 0
         let read: (AccessibilityRead) -> String?
         let observer: AXObserver?
         let activation: NSObjectProtocol?
@@ -63,26 +65,28 @@ final class CorrectionWatch {
         }
         let poll = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(until: min(deadline, .now + .seconds(1)), clock: .continuous) }
+                do { try await Task.sleep(until: min(deadline, .now + .seconds(1), self?.watch?.settleAt ?? deadline), clock: .continuous) }
                 catch { return }
                 guard let self else { return }
                 readWatchedField(.poll)
                 if watch == nil { return }
             }
         }
-        watch = Watch(started: started, deadline: deadline, span: span, latest: span.text, read: { read in
+        watch = Watch(started: started, deadline: deadline, span: span, latest: span.text, applied: span.text, read: { read in
             guard let count = fingerprint(read)?.count else { return nil }
             return value(read, count)
         }, observer: observer, activation: activation, poll: poll, log: log, complete: complete)
     }
 
     func stop() { readWatchedField(.stop) }
-    private func readWatchedField(_ trigger: Trigger) {
+    func didUndo(_ learned: CorrectionLearning.Learned) { if watch?.learned === learned { finish(.undone) } }
+
+    func readWatchedField(_ trigger: Trigger = .poll, at now: ContinuousClock.Instant = .now) {
         guard let watch else { return }
         if trigger == .notification { self.watch?.notifications += 1 }
         if trigger == .activation { self.watch?.activations += 1 }
         guard enabled else { finish(.disabled); return }
-        guard ContinuousClock.now < watch.deadline else { finish(.deadline); return }
+        guard now < watch.deadline else { finish(.deadline); return }
         let read = AccessibilityRead(until: min(watch.deadline, .now + .milliseconds(300)))
         guard let value = watch.read(read) else {
             self.watch?.failedReads += 1
@@ -91,34 +95,42 @@ final class CorrectionWatch {
         }
         self.watch?.reads += 1
         guard let edited = watch.span.edit(in: value) else { finish(.lost, loss: .spanLost); return }
-        self.watch?.latest = edited
+        if edited != watch.latest {
+            self.watch?.latest = edited
+            self.watch?.settleAt = edited == watch.applied ? nil : now + .seconds(2)
+        }
         if trigger == .stop { finish(.stopped) }
+        else if let deadline = self.watch?.settleAt, now >= deadline { self.watch?.settles += 1; apply() }
+    }
+
+    private func apply() {
+        guard let watch, watch.latest != watch.applied else { return }
+        let diff = correctionDiff(from: watch.span.text, to: watch.latest)
+        let result = watch.complete(diff.candidates, watch.learned)
+        self.watch?.applied = watch.latest
+        self.watch?.settleAt = nil
+        if let result { self.watch?.learned = result.0 }
+        self.watch?.details = ["changes": diff.changes, "candidates": diff.candidates.count]
+        if diff.tooMuch { self.watch?.details["tooMuch"] = true }
+        self.watch?.details["rejected"] = result?.1.rejected
+        result?.1.rejections.forEach { self.watch?.details[$0.key.rawValue] = $0.value }
     }
 
     private func finish(_ end: End, loss: Loss? = nil) {
+        if end != .disabled && end != .undone { apply() }
         guard let watch else { return }
         self.watch = nil
         watch.poll.cancel()
         if let activation = watch.activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
         if let observer = watch.observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
-        let edited = watch.latest != watch.span.text
-        var details: [String: Any] = [
+        var details = watch.details
+        details.merge([
             "seconds": (watch.started.duration(to: .now) / .milliseconds(1)).rounded() / 1_000,
             "reads": watch.reads, "failedReads": watch.failedReads, "notifications": watch.notifications,
-            "activations": watch.activations, "edited": edited, "end": end.rawValue,
-        ]
+            "activations": watch.activations, "edited": watch.latest != watch.span.text, "end": end.rawValue,
+            "settles": watch.settles, "learned": end == .undone ? 0 : watch.learned?.pairs.count ?? 0,
+        ]) { _, new in new }
         details["loss"] = loss?.rawValue
-        if end != .disabled {
-            let diff = edited ? correctionDiff(from: watch.span.text, to: watch.latest) : (candidates: [], changes: 0, tooMuch: false)
-            details["changes"] = diff.changes
-            details["candidates"] = diff.candidates.count
-            if diff.tooMuch { details["tooMuch"] = true }
-            if !diff.candidates.isEmpty, let counts = watch.complete(diff.candidates) {
-                details["learned"] = counts.learned
-                details["rejected"] = counts.rejected
-                for (reason, count) in counts.rejections { details[reason.rawValue] = count }
-            }
-        }
         watch.log.append(.started, details: details)
     }
 }

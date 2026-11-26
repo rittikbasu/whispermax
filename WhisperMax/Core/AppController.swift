@@ -288,7 +288,7 @@ final class AppController {
         self.storageReady = isRender && prepareLaunchStorage == nil
         self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
         self.isRender = isRender
-        self.insertionService = insertionService ?? TextInsertionService(isOffscreen: isRender)
+        self.insertionService = insertionService ?? TextInsertionService(isOffscreen: isRender, defaults: defaults)
         self.audioInput = AudioInputDeviceService(isOffscreen: isRender)
         self.permissions = PermissionsManager(isOffscreen: isRender)
         permissions.didRefresh = { [weak self] in self?.permissionsDidRefresh(hadMicrophone: $0, hadAccessibility: $1) }
@@ -373,9 +373,9 @@ final class AppController {
 
         guard permissions.microphoneGranted else { setRecorderIssue(.microphonePermissionRequired); return }
         let trialTarget = onboarding.beginTrial(at: editor)
-        if canUndoLearnedCorrection { clearLearnedNotice() }
+        if canUndoLearnedCorrection { setLearnedNotice() }
         phase = .starting
-        insertionService.stopWatchingForCorrection()
+        insertionService.corrections.stop()
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
@@ -504,8 +504,8 @@ final class AppController {
                         mayPaste: canSend,
                         localEditor: trialTarget, onPasteDispatched: {
                         if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
-                    }, onCorrection: { [weak self] candidates in
-                        self?.observeCorrection(candidates)
+                    }, onCorrection: { [weak self] candidates, previous in
+                        self?.observeCorrection(candidates, replacing: previous)
                     })
                 } catch is RecorderIssue {
                     if trialTarget != nil { throw RecorderIssue.trialDeliveryFailed }
@@ -578,38 +578,37 @@ final class AppController {
         }
     }
 
-    func observeCorrection(_ candidates: [CorrectionCandidate]) -> CorrectionLearning.Counts? {
-        guard loadDictionary() else { return nil }
-        var learning = correctionLearning
-        var entries = wordDictionary
+    @discardableResult
+    func observeCorrection(_ candidates: [CorrectionCandidate], replacing previous: CorrectionLearning.Learned? = nil)
+        -> (CorrectionLearning.Learned?, CorrectionLearning.Counts)? {
+        guard (previous != nil || !candidates.isEmpty), loadDictionary() else { return nil }
+        var learning = correctionLearning, entries = wordDictionary
         var counts: CorrectionLearning.Counts?
+        if let previous { learning.undo(previous, dictionary: &entries, block: false) }
         let learned = learning.observe(candidates, at: .now, isKnown: { word in
             NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
                                                 inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
         }, dictionary: &entries, report: { counts = $0 })
-        if learning != correctionLearning || learned != nil {
+        if previous != nil || learned != nil {
             guard saveDictionary(entries, learning: learning) else { return nil }
+            setLearnedNotice(learned)
         }
-        guard let learned else { return counts }
-        learnedNoticeTask?.cancel()
-        learnedNoticeTask = nil
-        learnedNotice = learned
-        showLearnedNoticeIfReady()
-        return counts
+        return counts.map { (learned, $0) }
     }
 
     private func showLearnedNoticeIfReady() {
         guard canUndoLearnedCorrection, learnedNoticeTask == nil else { return }
         learnedNoticeTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(6)) } catch { return }
-            self?.clearLearnedNotice()
+            self?.setLearnedNotice()
         }
     }
 
-    private func clearLearnedNotice() {
+    private func setLearnedNotice(_ learned: CorrectionLearning.Learned? = nil) {
         learnedNoticeTask?.cancel()
         learnedNoticeTask = nil
-        if learnedNotice != nil { learnedNotice = nil }
+        if learnedNotice !== learned { learnedNotice = learned }
+        showLearnedNoticeIfReady()
     }
 
     func undoLearnedCorrection() {
@@ -618,7 +617,8 @@ final class AppController {
         var entries = wordDictionary
         learning.undo(learnedNotice, dictionary: &entries)
         guard saveDictionary(entries, learning: learning) else { return }
-        clearLearnedNotice()
+        insertionService.corrections.didUndo(learnedNotice)
+        setLearnedNotice()
     }
 
 #if DEBUG

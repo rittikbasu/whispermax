@@ -28,7 +28,7 @@ final class TextInsertionService {
     private let pasteboard: NSPasteboard?
     private let isOffscreen: Bool
     private lazy var clipboard = Clipboard(pasteboard ?? .general)
-    private let corrections = CorrectionWatch()
+    let corrections: CorrectionWatch
     private var woken = Set<pid_t>()
     private var inserting = false
     private var shuttingDown = false
@@ -37,9 +37,10 @@ final class TextInsertionService {
     var insertFixture: ((String) -> Result)?
 #endif
 
-    init(pasteboard: NSPasteboard? = nil, isOffscreen: Bool = false) {
+    init(pasteboard: NSPasteboard? = nil, isOffscreen: Bool = false, defaults: UserDefaults = .standard) {
         self.pasteboard = pasteboard
         self.isOffscreen = isOffscreen
+        self.corrections = CorrectionWatch(defaults: defaults)
         if pasteboard == nil, !isOffscreen { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25) }
     }
     func wakeFrontmostApp() {
@@ -187,7 +188,6 @@ final class TextInsertionService {
                 NSRange(location: end, length: min(200, count - end)))
     }
     func copyRecovery(_ text: String) -> Bool { clipboard.copy(text) != nil }
-    func stopWatchingForCorrection() { corrections.stop() }
     func beginShutdown() {
         shuttingDown = true
         corrections.stop()

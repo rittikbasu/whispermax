@@ -4,18 +4,20 @@ import Testing
 
 private let known: Set<String> = [
     "Claude", "cloud", "code", "data", "app", "Tuesday", "Thursday", "want", "wanted", "button", "buttons",
-    "there", "their", "hear", "here", "cash", "cache", "john", "opened", "login", "a", "p", "i", "api", "us", "Jon", "marisol", "123", "124",
+    "there", "their", "hear", "here", "cash", "cache", "john", "opened", "login", "a", "p", "i", "api", "us", "Jon", "marisol", "123", "124", "kevin", "cloudflare",
 ]
 
 @Test(arguments: [
     ("Please call Kworra today.", "Please call Quorra today.", 1, "Kworra", "Quorra"),
+    ("Please open Clodflare now.", "Please open Cloudflare now.", 1, "Clodflare", "Cloudflare"),
+    ("Please call Kevin today.", "Please call Kevyn today.", 0, "", ""),
     ("Use quilnote for this.", "Use Quill Note for this.", 1, "quilnote", "Quill Note"),
     ("Open github now.", "Open GitHub now.", 1, "github", "GitHub"),
-    ("Please open cloud code now.", "Please open Claude Code now.", 1, "cloud code", "Claude Code"),
-    ("Please call the a p i.", "Please call the API.", 1, "a p i", "API"),
-    ("Open the data app.", "Open the Dayta app.", 1, "data", "Dayta"),
-    ("opened login", "OpenEd login", 1, "opened", "OpenEd"),
-    ("Use the data.", "Use the Dayta.", 1, "data", "Dayta"),
+    ("Please open cloud code now.", "Please open Claude Code now.", 0, "", ""),
+    ("Please call the a p i.", "Please call the API.", 0, "", ""),
+    ("Open the data app.", "Open the Dayta app.", 0, "", ""),
+    ("opened login", "OpenEd login", 0, "", ""),
+    ("Use the data.", "Use the Dayta.", 0, "", ""),
     ("Meet on Tuesday.", "Meet on Thursday.", 0, "", ""),
     ("Meet Tuesday morning.", "Meet Thursday morning.", 0, "", ""),
     ("I want the report.", "I wanted the report.", 0, "", ""),
@@ -87,7 +89,10 @@ func learnsAndUndoesTheBatchTogether() throws {
     #expect(learned.pairs.map(\.preferred) == ["Quorra", "Dayta"])
     #expect(dictionary.map(\.heardAs) == [["Korra", "Kworra"], ["Daytah"]])
 
-    learning.undo(learned, dictionary: &dictionary)
+    learning.undo(learned, dictionary: &dictionary, block: false)
+    #expect(dictionary == [existing])
+    let relearned = try #require(learning.observe(candidates, at: now, isKnown: known.contains, dictionary: &dictionary))
+    learning.undo(relearned, dictionary: &dictionary)
     #expect(dictionary == [existing])
     learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
     #expect(learning.observe(candidates, at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
@@ -118,10 +123,20 @@ func removalBlocksThePairUntilItIsManuallyAddedAgain() throws {
 func polishAppliesALearnedWordEverywhere() {
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
-    _ = learning.observe(corrections(from: "Please send it to Kevin tomorrow.", to: "Please send it to Kevyn tomorrow."),
-                         at: .now, isKnown: { $0 != "kevyn" }, dictionary: &dictionary)
-    #expect(dictionary.map(\.text) == ["Kevyn"])
-    #expect(polish("ask kevin about it", dictionary: dictionary) == "ask Kevyn about it")
+    _ = learning.observe(corrections(from: "Please send it to Kworra tomorrow.", to: "Please send it to Quorra tomorrow."),
+                         at: .now, isKnown: known.contains, dictionary: &dictionary)
+    #expect(dictionary.map(\.text) == ["Quorra"])
+    #expect(polish("ask kworra about it", dictionary: dictionary) == "ask Quorra about it")
+}
+
+@Test(arguments: [("Kevin", "Kevyn"), ("data", "Dayta"), ("us", "US"), ("cloud code", "Claude Code"), ("a p i", "API")])
+func logsRealWordRejections(heard: String, preferred: String) {
+    var learning = CorrectionLearning(), dictionary: [WordDictionaryEntry] = []
+    let candidates = corrections(from: "Please check the \(heard) again today.", to: "Please check the \(preferred) again today.")
+    let learned = learning.observe(candidates, at: .now, isKnown: known.contains, dictionary: &dictionary) {
+        #expect($0.rejections == [.realWord: 1])
+    }
+    #expect(learned == nil && dictionary.isEmpty)
 }
 
 @Test(arguments: [

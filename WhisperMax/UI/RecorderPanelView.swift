@@ -3,7 +3,7 @@ import CoreText
 
 enum RecorderPanelState: Equatable {
     case hidden, listening, transcribing, gettingReady, pasted(NSImage?), copied, silence
-    case missed(Int?, recovery: Bool = false), learned(String), problem(String, action: String?), noSound(String)
+    case missed(Int?, recovery: Bool = false), learned([String]), problem(String, action: String?), noSound(String)
 
     var label: String {
         switch self {
@@ -16,7 +16,7 @@ enum RecorderPanelState: Equatable {
         case .silence: RecorderIssue.noSpeechDetected.statusMessage
         case .noSound(let microphone): RecorderIssue.noSound(microphone).statusMessage
         case .missed: "Didn't land."
-        case .learned(let word): "Learned \(word)"
+        case .learned(let words): "Learned \(words.joined(separator: " and "))"
         case .problem(let message, _): message
         }
     }
@@ -78,6 +78,7 @@ final class RecorderPanelView: NSView {
     private static let dotGray = gray(0x9A)
     private static let secondaryGray = gray(0xA5)
     private static let rowFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private static let noticeFont = NSFont.systemFont(ofSize: 12.5), learnedFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
     private static let timerFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
     private static let rippleDelay: TimeInterval = 0.12
     private static let silenceSettle: TimeInterval = 0.25
@@ -101,7 +102,7 @@ final class RecorderPanelView: NSView {
             let height = min(1, fromSize.height / oldValue.earHeight) * geometry.earHeight
                 + max(0, fromSize.height - oldValue.earHeight)
             fromSize = CGSize(width: geometry.cutoutWidth + reveal * (geometry.width - geometry.cutoutWidth), height: geometry.cutoutWidth > 0 ? max(geometry.earHeight, height) : height)
-            if let action = state.action { button.frame = actionFrame(for: action) }
+            if let action = state.action { button.frame = actionFrame(for: action, in: state) }
         }
     }
     var reduceMotion = false
@@ -115,6 +116,7 @@ final class RecorderPanelView: NSView {
     private(set) var state: RecorderPanelState = .hidden
     var spokenLabel: String {
         if case .missed = state, stillOwnsCopy { return state.label + " It's on your clipboard, press Command V." }
+        if case .learned(let words) = state { return "Learned \(learnedRow(words).text)" }
         return state.label
     }
     private struct Content {
@@ -174,6 +176,7 @@ final class RecorderPanelView: NSView {
     }
 
     private func rowInset(for item: RecorderPanelState) -> CGFloat {
+        if case .learned(let words) = item { return 13 - (learnedRow(words).width - geometry.width) / 2 }
         let expansion = RecorderPanelGeometry.expansion
         let followsSilence = item == .silence || (!reduceMotion && state == .silence && item.isTranscribing)
         guard item.isWide || followsSilence else { return 13 }
@@ -263,7 +266,7 @@ final class RecorderPanelView: NSView {
         setAccessibilityLabel(spokenLabel)
         if let action = next.action {
             button.setAccessibilityLabel(action)
-            button.frame = actionFrame(for: action)
+            button.frame = actionFrame(for: action, in: next)
         }
         advance(to: time)
     }
@@ -312,15 +315,25 @@ final class RecorderPanelView: NSView {
         switch state {
         case .hidden: CGSize(width: geometry.cutoutWidth, height: geometry.cutoutWidth > 0 ? geometry.earHeight : 0)
         case .silence, .copied: CGSize(width: geometry.width + 2 * RecorderPanelGeometry.expansion, height: geometry.earHeight)
-        case .learned, .problem, .missed, .noSound: CGSize(width: geometry.width, height: geometry.earHeight + 35)
+        case .learned(let words): CGSize(width: learnedRow(words).width, height: geometry.earHeight + 35)
+        case .problem, .missed, .noSound: CGSize(width: geometry.width, height: geometry.earHeight + 35)
         case .gettingReady: CGSize(width: geometry.width, height: geometry.earHeight + 25)
         default: CGSize(width: geometry.width, height: geometry.earHeight)
         }
     }
 
-    private func actionFrame(for action: String) -> CGRect {
-        let width = ceil(Self.lineWidth(Self.textLine(action, font: Self.rowFont))) + 18
-        return CGRect(x: geometry.frame.width / 2 + geometry.width / 2 - 15 - width,
+    private func learnedRow(_ words: [String]) -> (text: String, width: CGFloat) {
+        let text = words.joined(separator: " and ")
+        let width = ceil(Self.lineWidth(Self.textLine("Learned ", font: Self.noticeFont)) + 4
+            + Self.lineWidth(Self.textLine(text, font: Self.learnedFont))) + 40 + Self.actionWidth("Undo")
+        if words.count <= 2, width <= geometry.width + 2 * RecorderPanelGeometry.expansion { return (text, max(geometry.width, width)) }
+        return ("\(words.count) \(words.count == 1 ? "word" : "words")", geometry.width)
+    }
+
+    private static func actionWidth(_ action: String) -> CGFloat { ceil(lineWidth(textLine(action, font: rowFont))) + 18 }
+    private func actionFrame(for action: String, in item: RecorderPanelState) -> CGRect {
+        let width = Self.actionWidth(action)
+        return CGRect(x: geometry.frame.width / 2 + size(for: item).width / 2 - 15 - width,
                       y: geometry.earHeight + 2, width: width, height: 21)
     }
 
@@ -468,22 +481,20 @@ final class RecorderPanelView: NSView {
             let left = x + 2
             var available = right - 2 - left
             if let action = item.action {
-                let frame = actionFrame(for: action)
+                let frame = actionFrame(for: action, in: item)
                 NSColor(white: increaseContrast ? 0.26 : 0.12, alpha: 1).setFill()
                 NSBezierPath(roundedRect: frame, xRadius: 10.5, yRadius: 10.5).fill()
                 let line = Self.textLine(action, font: Self.rowFont)
                 Self.drawLine(line, at: frame.midX - Self.lineWidth(line) / 2, midY: frame.midY, font: Self.rowFont)
                 available = frame.minX - 10 - left
             }
-            let font = NSFont.systemFont(ofSize: 12.5)
+            let font = Self.noticeFont
             let mid = geometry.earHeight + 12.5
-            if case .learned(let word) = item {
-                let lead = "Learned "
-                let line = Self.textLine(lead, font: font)
+            if case .learned(let words) = item {
+                let line = Self.textLine("Learned ", font: font)
                 let prefix = Self.lineWidth(line) + 4
                 Self.drawLine(line, at: left, midY: mid, font: font)
-                drawText(word, at: left + prefix, midY: mid, font: .systemFont(ofSize: 12.5, weight: .semibold),
-                         width: available - prefix)
+                drawText(learnedRow(words).text, at: left + prefix, midY: mid, font: Self.learnedFont)
             } else if case .noSound(let name) = item {
                 let lead = Self.textLine("No sound ", font: Self.rowFont)
                 let prefix = Self.lineWidth(lead)
