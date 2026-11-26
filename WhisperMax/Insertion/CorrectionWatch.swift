@@ -42,7 +42,12 @@ final class CorrectionWatch {
         guard let start = selection?.location, let caret = selected(read, focused),
               caret == NSRange(location: start + pasted.utf16.count, length: 0)
                 || caret == NSRange(location: start, length: pasted.utf16.count) else { fail(.selection, "selection"); return }
-        func pastedSpan(_ text: String) -> PastedSpan? { PastedSpan(text: pasted, in: text, at: start) }
+        func pastedSpan(_ text: String) -> PastedSpan? {
+            if let span = PastedSpan(text: pasted, in: text, at: start) { return span }
+            // Rich-text composers can count caret offsets differently from their text; a single copy is unambiguous.
+            guard text.components(separatedBy: pasted).count == 2, let range = text.range(of: pasted) else { return nil }
+            return PastedSpan(text: pasted, in: text, at: NSRange(range, in: text).location)
+        }
         guard let text = value(read, focused, { pastedSpan($0) != nil }) else { fail(.unreadable, read.step); return }
         guard let span = pastedSpan(text) else {
             // Numbers only: where the pasted text actually is, to tell a moved paste from a changed one.
