@@ -57,7 +57,7 @@ final class TextInsertionService {
         _ text: String, dictionary: [WordDictionaryEntry], log: Bool = false,
         timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)? = nil,
         mayPaste: (() -> Bool)? = nil, localEditor: (() -> NSTextView?)? = nil,
-        onPasteDispatched: (() -> Void)? = nil, onCorrection: (([CorrectionCandidate]) -> Void)? = nil
+        onPasteDispatched: (() -> Void)? = nil, onCorrection: CorrectionWatch.Completion? = nil
     ) async throws -> Result {
         while inserting, !shuttingDown { try await Task.sleep(for: .milliseconds(10)) }
         guard !shuttingDown else { throw CancellationError() }
@@ -122,15 +122,23 @@ final class TextInsertionService {
                 let restoreAt = clipboard.wasRead.map { $0 + .milliseconds(500) } ?? postedAt + .seconds(1)
                 clipboard.finish(restoreAfter: ContinuousClock.now.duration(to: restoreAt))
             }
-            if landing == .landed, !shuttingDown, CorrectionWatch.enabled, let onCorrection, let field, let app,
-               let start = before?.selection?.location {
-                let read = AccessibilityRead()
-                let end = start + payload.utf16.count
-                if let after = read.fingerprint(field, in: app), end <= after.count,
-                   after.selection == NSRange(location: end, length: 0) || after.selection == NSRange(location: start, length: end - start),
-                   let value = read.text(in: field, app: app, range: NSRange(location: 0, length: after.count)),
-                   let span = PastedSpan(text: payload, in: value, at: start) {
-                    corrections.watchCorrection(in: field, app: app, span: span, complete: onCorrection)
+            if landing != .notLanded {
+                let learningLog = LearningLog(directory: log ? ModelLocator.appSupportDirectory : nil,
+                                              bundleID: app?.bundleIdentifier, role: role)
+                if shuttingDown || !corrections.enabled || onCorrection == nil {
+                    learningLog.append(.disabled)
+                } else if let field, let app, let onCorrection {
+                    // An app can read the clipboard without exposing a verifiable paste through AX.
+                    if landing == .landed, let before {
+                        corrections.start(pasted: payload, selection: before.selection, log: learningLog,
+                            target: (field, app.processIdentifier), fingerprint: { $0.fingerprint(field, in: app) },
+                            value: { $0.text(in: field, app: app, range: NSRange(location: 0, length: $1)) },
+                            complete: onCorrection)
+                    } else {
+                        learningLog.append(.unreadable)
+                    }
+                } else {
+                    learningLog.append(.noField)
                 }
             }
             result = Result(landing: landing, bundleID: app?.bundleIdentifier,
@@ -180,7 +188,10 @@ final class TextInsertionService {
     }
     func copyRecovery(_ text: String) -> Bool { clipboard.copy(text) != nil }
     func stopWatchingForCorrection() { corrections.stop() }
-    func beginShutdown() { shuttingDown = true }
+    func beginShutdown() {
+        shuttingDown = true
+        corrections.stop()
+    }
 
     func settleClipboardForShutdown() async {
         if inserting { await withCheckedContinuation { insertionFinished = $0 } }

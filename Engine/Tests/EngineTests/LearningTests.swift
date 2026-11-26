@@ -59,8 +59,14 @@ func evidenceCountsDistinctDictationsAndExpiresAfterThirtyDays() throws {
     var learning = CorrectionLearning()
     var dictionary: [WordDictionaryEntry] = []
 
-    for _ in 0..<2 {
-        #expect(learning.observe(candidates, dictation: first, at: now, isKnown: known.contains, dictionary: &dictionary) == nil)
+    for attempt in 0..<2 {
+        let learned = learning.observe(candidates, dictation: first, at: now, isKnown: known.contains, dictionary: &dictionary) { counts in
+            #expect(counts.learned == 0)
+            #expect(counts.pending == (attempt == 0 ? 1 : 0))
+            #expect(counts.rejected == attempt)
+            #expect(counts.rejections[.sameDictation, default: 0] == attempt)
+        }
+        #expect(learned == nil)
     }
     learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
     let expired = now.addingTimeInterval(30 * 24 * 60 * 60)
@@ -170,4 +176,18 @@ func coalescesRepeatedPairsAndDropsConflictsAndRewrites() {
     #expect(corrections(from: "Call Kworra and Kworra or Kworra then Kworra again.",
                         to: "Call Quorra and Quorra or Quorra then Quorra again.").isEmpty)
     #expect(corrections(from: "Cloud code here.", to: "Claude Code here.").isEmpty)
+}
+
+@Test(arguments: [
+    ("Please call Kworra today.", "Please call Quorra today too.", 2, false),
+    ("Please call Kworra today.", "Please call today.", 1, false),
+    ("Cloud code here.", "Claude Code here.", 1, true),
+    ("Call Kworra and Kworra or Kworra then Kworra again.", "Call Quorra and Quorra or Quorra then Quorra again.", 4, true),
+    ("a b c d e f g h i", "a b c d w x y z i", 1, true),
+])
+func countsChangedGroupsEvenWhenDiffRejectsTheEdit(pasted: String, edited: String, changes: Int, tooMuch: Bool) {
+    let diff = correctionDiff(from: pasted, to: edited)
+    #expect(diff.changes == changes)
+    #expect(diff.tooMuch == tooMuch)
+    if tooMuch { #expect(diff.candidates.isEmpty) }
 }

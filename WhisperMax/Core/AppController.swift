@@ -580,20 +580,24 @@ final class AppController {
         }
     }
 
-    private func observeCorrection(_ candidates: [CorrectionCandidate], dictation: UUID) {
-        guard loadDictionary() else { return }
+    func observeCorrection(_ candidates: [CorrectionCandidate], dictation: UUID) -> CorrectionLearning.Counts? {
+        guard loadDictionary() else { return nil }
         var learning = correctionLearning
         var entries = wordDictionary
+        var counts: CorrectionLearning.Counts?
         let learned = learning.observe(candidates, dictation: dictation, at: .now, isKnown: { word in
             NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
                                                 inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
-        }, dictionary: &entries)
-        guard learning != correctionLearning || learned != nil, saveDictionary(entries, learning: learning),
-              let learned else { return }
+        }, dictionary: &entries, report: { counts = $0 })
+        if learning != correctionLearning || learned != nil {
+            guard saveDictionary(entries, learning: learning) else { return nil }
+        }
+        guard let learned else { return counts }
         learnedNoticeTask?.cancel()
         learnedNoticeTask = nil
         learnedNotice = learned
         showLearnedNoticeIfReady()
+        return counts
     }
 
     private func showLearnedNoticeIfReady() {

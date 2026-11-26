@@ -137,6 +137,7 @@ enum RenderMode {
             try checkManualCorrection(in: directory, now: now, defaults: defaults)
             try checkCorrectionControls(in: directory, now: now, defaults: defaults)
             try checkNumericLog()
+            try checkLearningLog(in: directory, defaults: defaults)
             try checkRecorder(in: directory)
         } catch {
             FileHandle.standardError.write(Data("Render failed: \(error)\n".utf8))
@@ -1996,6 +1997,52 @@ enum RenderMode {
             precondition(!String(decoding: line, as: UTF8.self).contains(text))
         }
         print("Insertion log: numeric additions and paste-post boundary passed without using the clipboard")
+    }
+
+    private static func checkLearningLog(in output: URL, defaults: UserDefaults) throws {
+        let scratch = output.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let controller = AppController(libraryDirectory: scratch, isRender: true, defaults: defaults)
+        let watch = CorrectionWatch(defaults: defaults)
+        let log = LearningLog(directory: scratch, bundleID: "test.whispermax.editor", role: "AXTextArea")
+        let pasted = "Please call Qworranix today.", edited = "Please call Quorranix today."
+        let prefix = "Private field context. "
+        let start = prefix.utf16.count
+        let caret = NSRange(location: start + pasted.utf16.count, length: 0)
+        var field = ""
+        func startWatch(with text: String) {
+            field = prefix + text
+            let dictation = UUID()
+            watch.start(pasted: pasted, selection: NSRange(location: start, length: 0), log: log,
+                        fingerprint: { _ in .init(count: field.utf16.count, selection: caret) },
+                        value: { _, _ in field }, complete: { controller.observeCorrection($0, dictation: dictation) })
+        }
+
+        startWatch(with: pasted)
+        field = prefix + edited
+        watch.stop()
+        startWatch(with: edited) // The app already changed the paste before the watch could verify it.
+        startWatch(with: pasted)
+        watch.stop()
+
+        let url = scratch.appendingPathComponent("learning-log.jsonl")
+        let data = try String(contentsOf: url, encoding: .utf8)
+        let rows = try data.split(separator: "\n").map {
+            try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+        }
+        precondition(rows.count == 3 && data.hasSuffix("\n"))
+        precondition(rows.allSatisfy { $0["time"] is String && $0["role"] as? String == "AXTextArea"
+            && $0["bundleID"] as? String == "test.whispermax.editor" })
+        precondition(rows[0]["watch"] as? String == "started" && rows[0]["end"] as? String == "stopped"
+            && rows[0]["edited"] as? Bool == true && rows[0]["reads"] as? Int == 1
+            && rows[0]["changes"] as? Int == 1 && rows[0]["candidates"] as? Int == 1
+            && rows[0]["learned"] as? Int == 1 && controller.wordDictionary.first?.text == "Quorranix")
+        precondition(rows[1]["watch"] as? String == "spanMissing" && rows[1]["end"] == nil)
+        precondition(rows[2]["watch"] as? String == "started" && rows[2]["end"] as? String == "stopped"
+            && rows[2]["edited"] as? Bool == false && rows[2]["candidates"] as? Int == 0)
+        precondition([pasted, edited, "Qworranix", "Quorranix", prefix].allSatisfy { !data.contains($0) })
+        print("Learning log: learned edit, missing span, unchanged watch and text-free records passed")
     }
 
     private static func seedHistory(_ entries: AnyRandomAccessCollection<TranscriptEntry>, totals: [String: DailyTotal],
