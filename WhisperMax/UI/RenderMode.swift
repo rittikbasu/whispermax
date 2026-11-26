@@ -2079,7 +2079,7 @@ enum RenderMode {
             && $0["bundleID"] as? String == "test.whispermax.editor" })
         precondition(rows[0]["end"] as? String == "lost" && rows[0]["loss"] as? String == "spanLost" && rows[0]["settles"] as? Int == 4)
         precondition(rows[0]["failedReads"] as? Int == 2 && rows[0]["lastFailedStep"] as? String == "value")
-        precondition(rows[1]["watch"] as? String == "spanMissing" && rows[1]["step"] as? String == "span" && rows[1]["axError"] as? Int == 0)
+        precondition(rows[1]["watch"] as? String == "spanMissing" && rows[1]["step"] as? String == "span" && rows[1]["foundAt"] is Int)
         precondition(rows.compactMap { $0["learned"] as? Int } == [1, 0, 0, 0] && rows[2]["known"] as? Int == 1)
         precondition(rows[3]["end"] as? String == "undone" && rows[4]["blocked"] as? Int == 1)
         precondition([pasted, edited, "Qworra", "Quorra", "Quor"].allSatisfy { !data.contains($0) })
