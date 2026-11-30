@@ -34,9 +34,9 @@ whispermax is my attempt at the sharper version of this product:
 ## what it does
 
 - records locally on macos with a global hotkey
-- transcribes on-device with Phonon-2 on Apple's Neural Engine
+- transcribes English on-device with Fluid Speech Pro on Apple's Neural Engine
 - inserts text into the focused app
-- falls back to clipboard when insertion cannot be trusted
+- copies to the clipboard when there is no text field to paste into
 - keeps a simple local transcript history
 - includes a local dictionary that preserves preferred capitalization for recognized terms
 - stays lightweight and focused instead of trying to be an everything app
@@ -58,23 +58,20 @@ that is the whole point of this app.
 
 ## install
 
-download the latest dmg, open it, drag `whispermax.app` into `Applications`, and open it.
+WhisperMax requires **macOS 26 or later on Apple silicon**.
 
-the zip is still available on the release page for updates and fallback installs.
+Download the latest DMG, open it, drag `whispermax.app` into `Applications`, and open it.
 
-because this app is currently **not notarized**, macos may block it on first launch. if that happens:
+The ZIP is also available on the release page. If your installed version offers **Check for updates…**, use it from Settings. If your copy cannot update in place, quit it and replace `whispermax.app` in Applications with the new app.
 
-1. try opening the app once
-2. open **system settings → privacy & security**
-3. click **open anyway**
-4. reopen whispermax
+The Fluid Speech Pro Trial uses its own storage and preferences.
 
 ### build from source
 
 #### requirements
 
-- macos 15+ on Apple silicon
-- xcode
+- macOS 26 or later on Apple silicon
+- Xcode 26 or later
 - [xcodegen](https://github.com/yonaskolb/XcodeGen)
 
 #### quickstart
@@ -86,45 +83,40 @@ because this app is currently **not notarized**, macos may block it on first lau
    cd whispermax
    ```
 
-2. install the audio and speech activity framework:
-
-   ```bash
-   ./Scripts/install-whisper-framework.sh
-   ```
-
-3. generate the xcode project:
+2. generate the xcode project:
 
    ```bash
    xcodegen generate
    ```
 
-4. open the project in xcode and run it, or use the local dev script:
+3. open the project in xcode and run it, or use the local dev script:
 
    ```bash
    ./Scripts/build-debug.sh
    ```
 
-the dev script installs the latest debug build into `~/Applications/whispermax.app`.
+The dev script installs the isolated Debug app as `~/Applications/whispermax-fluid-speech-pro-trial.app`. Debug uses its own permissions, preferences and storage, and does not start Sparkle.
+
+`./Scripts/package-release.sh` builds an unsigned local ZIP under `dist/local/`. A distributable ZIP requires `./Scripts/package-release.sh --release <notarized Developer ID signed whispermax.app>`. The signed app must have Hardened Runtime, the Audio Input and Apple Events entitlements, and a stapled notarization ticket. Use the same `--release` flag with `package-dmg.sh` for the distributable DMG. After packaging, `./Scripts/generate-appcast.sh --release` signs the ZIP for Sparkle and writes a candidate to `dist/release/appcast.xml`. Review that file as part of publishing; the scripts never replace `docs/appcast.xml` or upload anything.
 
 ## first run
 
 on first launch, whispermax walks you through three things:
 
-1. download and prepare the 345 MB Phonon-2 model
+1. download and prepare the approximately 652 MB Fluid Speech Pro model
 2. permissions
 3. hotkey setup
 
-The model is stored locally in Application Support. First launch may take a little longer while Core ML prepares it for your Mac.
+After an update, WhisperMax may need to download the new model. It leaves any old Whisper model on disk. Core ML prepares the model locally; the initial download needs an internet connection, and dictation works offline after setup.
+
+[Fluid Speech Pro Core ML](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml) is by [FluidVoice Labs](https://huggingface.co/FluidVoice-Labs) and is used under [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). WhisperMax downloads the upstream model files without modifying them.
 
 ## how it works
 
-- Phonon-2 performs local speech recognition on the Neural Engine through Core ML
-- Silero VAD rejects recordings without speech before recognition
+- Fluid Speech Pro performs local speech recognition on the Neural Engine through Core ML
 - the audio and transcript stay on your Mac
-- insertion tries the most reliable path for the current app surface
-- browser-family apps use a paste-first path
-- native text fields use a stricter direct insertion path when possible
-- when whispermax cannot confidently insert text, it falls back to **copied to clipboard** instead of pretending it pasted successfully
+- whispermax pastes into the focused app and checks whether the text landed
+- if there is no text field to paste into, whispermax copies the text to your clipboard
 
 ## privacy
 
@@ -134,6 +126,7 @@ whispermax is designed to keep the core workflow local:
 - transcription is local
 - word dictionary is local
 - transcript history is local
+- WhisperMax keeps audio only when a dictation couldn't be transcribed, so you can retry it. With **Never**, nothing is kept.
 
 the core product does **not** depend on a subscription or a cloud api.
 

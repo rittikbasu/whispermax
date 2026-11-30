@@ -1,510 +1,246 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
-import Foundation
-
-struct InsertionTargetContext {
-    let bundleIdentifier: String?
-    let processIdentifier: pid_t
-    let bundleURL: URL?
-    let displayName: String?
-    let icon: NSImage?
-}
-
-private enum InsertionSurfaceKind {
-    case browser
-    case webRuntime
-    case webContent
-    case nativeEditable
-    case unknown
-
-    var prefersPasteFirst: Bool {
-        switch self {
-        case .browser, .webRuntime, .webContent:
-            return true
-        case .nativeEditable, .unknown:
-            return false
-        }
-    }
-}
-
-private struct FocusedElementSnapshot {
-    let role: String?
-    let subrole: String?
-    let editable: Bool
-    let webContent: Bool
-}
-
-private struct PasteDispatchOutcome {
-    let dispatched: Bool
-    let focusedTextTarget: Bool
-}
-
-private struct AccessibilityTreeProbeKey: Hashable {
-    let bundleIdentifier: String
-    let processIdentifier: pid_t
-}
+import Engine
 
 @MainActor
 final class TextInsertionService {
-    private let browserBundlePrefixes: [String] = [
-        "com.apple.Safari",
-        "company.thebrowser.",
-        "com.google.Chrome",
-        "org.chromium.",
-        "org.mozilla.firefox",
-        "com.brave.Browser",
-        "com.microsoft.edgemac",
-        "com.operasoftware.",
-        "com.vivaldi.",
-    ]
-    private let pasteFirstBundlePrefixes: [String] = [
-        "com.openai.codex",
-    ]
-    private let webRuntimeFrameworkNames = [
-        "Electron Framework.framework",
-        "Chromium Embedded Framework.framework",
-        "QtWebEngineCore.framework",
-    ]
-    private var accessibilityTreeEnabledTargets = Set<AccessibilityTreeProbeKey>()
-    private var accessibilityTreeUnsupportedTargets = Set<AccessibilityTreeProbeKey>()
+    enum Landing: String { case landed, notLanded, unknown, copied }
 
-    func captureTargetContext() -> InsertionTargetContext? {
-        guard let app = NSWorkspace.shared.frontmostApplication else {
-            return nil
+    struct Result {
+        let landing: Landing
+        var bundleID: String?, appName: String?, appIcon: NSImage?, role: String?
+        var insertMs = 0
+        var copiedOriginalAt: Int?, postedAt: ContinuousClock.Instant?
+        var outcome: InsertionOutcome {
+            switch landing {
+            case .copied: .copied
+            case .notLanded: .notLanded
+            case .landed, .unknown: .pasted
+            }
         }
-
-        return InsertionTargetContext(
-            bundleIdentifier: app.bundleIdentifier,
-            processIdentifier: app.processIdentifier,
-            bundleURL: app.bundleURL,
-            displayName: app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent,
-            icon: app.icon
-        )
     }
 
-    func insert(_ text: String, target: InsertionTargetContext? = nil) async throws -> InsertionMethod {
+    private static let nonTextRoles: Set<String> = [
+        "AXList", "AXOutline", "AXTable", "AXBrowser", "AXButton", "AXImage", "AXRow", "AXCell",
+        "AXMenu", "AXMenuBar", "AXCheckBox", "AXRadioButton", "AXSlider", "AXIncrementor", "AXScrollBar", "AXToolbar",
+    ]
+    private let pasteboard: NSPasteboard?
+    private let isOffscreen: Bool
+    private lazy var clipboard = Clipboard(pasteboard ?? .general)
+    let corrections: CorrectionWatch
+    private var woken = Set<pid_t>()
+    private var inserting = false
+    private var shuttingDown = false
+    private var insertionFinished: CheckedContinuation<Void, Never>?
+#if DEBUG
+    var insertFixture: ((String) -> Result)?
+#endif
+
+    init(pasteboard: NSPasteboard? = nil, isOffscreen: Bool = false, defaults: UserDefaults = .standard) {
+        self.pasteboard = pasteboard
+        self.isOffscreen = isOffscreen
+        self.corrections = CorrectionWatch(defaults: defaults)
+        if pasteboard == nil, !isOffscreen { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25) }
+    }
+    func wakeFrontmostApp() {
+        guard !isOffscreen, pasteboard == nil, AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              woken.insert(pid).inserted else { return }
+        Task.detached {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            // Chromium turns accessibility on when something asks for the application's role.
+            var role: CFTypeRef?
+            AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role)
+        }
+    }
+    func insert(
+        _ text: String, dictionary: [WordDictionaryEntry], log: Bool = false,
+        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)? = nil,
+        mayPaste: (() -> Bool)? = nil, localEditor: (() -> NSTextView?)? = nil,
+        onPasteDispatched: (() -> Void)? = nil, onCorrection: CorrectionWatch.Completion? = nil
+    ) async throws -> Result {
+        while inserting, !shuttingDown { try await Task.sleep(for: .milliseconds(10)) }
+        guard !shuttingDown else { throw CancellationError() }
         try Task.checkCancellation()
-        let resolvedTarget = target ?? captureTargetContext()
-        let browserTarget = isBrowserTarget(resolvedTarget)
-        let webRuntimeTarget = isWebRuntimeTarget(resolvedTarget)
-        let targetPrepared = try await prepareTargetForInsertion(
-            resolvedTarget,
-            prefersWebFocusRestore: browserTarget || webRuntimeTarget
-        )
-        try Task.checkCancellation()
-        var focusSnapshot = targetPrepared ? captureFocusedElementSnapshot() : nil
-        if targetPrepared,
-           webRuntimeTarget,
-           !focusSnapshotLooksLikeTextInsertionTarget(focusSnapshot) {
-            if try await enableExpandedAccessibilityTreeIfAvailable(for: resolvedTarget) {
+        inserting = true
+        defer {
+            inserting = false
+            insertionFinished?.resume()
+            insertionFinished = nil
+        }
+        let started = ContinuousClock.now
+        if let localEditor {
+            guard let editor = localEditor() else { throw RecorderIssue.trialDeliveryFailed }
+            return pasteInTrial(text, dictionary: dictionary, editor: editor)
+        }
+#if DEBUG
+        if let insertFixture { return insertFixture(text) }
+#endif
+        guard !isOffscreen, pasteboard == nil else { throw RecorderIssue.generic("No paste target.") }
+        let app = NSWorkspace.shared.frontmostApplication
+        let read = AccessibilityRead()
+        let field = app.flatMap { read.focused(pid: $0.processIdentifier) }
+        let role = field.flatMap { read.attribute(kAXRoleAttribute, on: $0) as? String }
+        let textLike = field.map { read.textLike($0, role: role) } ?? false
+        let result: Result
+        if let field, let app, let role, Self.nonTextRoles.contains(role), !textLike, read.confirmsNonText(field, in: app, role: role) {
+            guard mayPaste?() != false, let count = clipboard.copy(text) else { throw RecorderIssue.generic("Could not copy the transcript.") }
+            result = Result(landing: .copied, insertMs: Int(started.duration(to: .now) / .milliseconds(1)), copiedOriginalAt: count)
+        } else {
+            let before = if let field, let app, read.permitsTextRead(field, in: app) { read.fingerprint(field, in: app) } else { nil as AccessibilityRead.Fingerprint? }
+            var payload = text
+            if let field, let app, let count = before?.count, let selection = before?.selection, NSMaxRange(selection) <= count {
+                let (left, right) = Self.contextRanges(around: selection, count: count)
+                if let prefix = read.text(in: field, app: app, range: left), let suffix = read.text(in: field, app: app, range: right) {
+                    payload = adjustForInsertion(text, before: prefix, after: suffix, dictionary: dictionary)
+                }
+            }
+            let defaults = UserDefaults.standard
+            let restores = defaults.object(forKey: "RestoreClipboard") == nil || defaults.bool(forKey: "RestoreClipboard")
+            let snapshot = restores ? clipboard.snapshot() : nil
+            guard let (down, up) = Self.pasteEvents(), clipboard.offer(payload, restoring: snapshot) else {
+                throw RecorderIssue.generic("Could not prepare the paste.")
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(10))
                 try Task.checkCancellation()
-                focusSnapshot = captureFocusedElementSnapshot()
+                guard !shuttingDown else { throw CancellationError() }
+                guard mayPaste?() != false else { throw RecorderIssue.generic("Could not send the paste shortcut.") }
+            } catch {
+                clipboard.withdraw()
+                throw error
+            }
+            down.post(tap: .cgSessionEventTap)
+            let postedAt = ContinuousClock.now
+            onPasteDispatched?()
+            try? await Task.sleep(for: .milliseconds(5))
+            up.post(tap: .cgSessionEventTap)
+            // The paste can't be taken back, so Escape doesn't stop the watch.
+            let landing = await Task { await self.watchPaste(since: postedAt, before: before, field: field, app: app) }.value
+            let copiedOriginalAt = landing == .notLanded ? clipboard.keep(text) : nil
+            if landing != .notLanded {
+                let restoreAt = clipboard.wasRead.map { $0 + .milliseconds(500) } ?? postedAt + .seconds(1)
+                clipboard.finish(restoreAfter: ContinuousClock.now.duration(to: restoreAt))
+                let learningLog = LearningLog(directory: log ? ModelLocator.appSupportDirectory : nil,
+                                              bundleID: app?.bundleIdentifier, role: role)
+                if shuttingDown || !corrections.enabled || onCorrection == nil {
+                    learningLog.append(.disabled)
+                } else if field != nil, let app, let onCorrection {
+                    corrections.start(pasted: payload, selection: before?.selection, log: learningLog,
+                        observation: { ($0, app.processIdentifier) }, focus: { $0.focused(in: app) },
+                        permits: { $0.permitsTextRead($1, in: app) }, selected: { $0.selection(in: $1) },
+                        value: { $0.value(in: $1, app: app, verify: $2) }, complete: onCorrection)
+                } else {
+                    learningLog.append(.noField, details: ["step": "walk", "axError": read.error.rawValue])
+                }
+            }
+            result = Result(landing: landing, bundleID: app?.bundleIdentifier,
+                            appName: app?.localizedName ?? app?.bundleURL?.deletingPathExtension().lastPathComponent,
+                            appIcon: app?.icon, role: role, insertMs: Int(started.duration(to: .now) / .milliseconds(1)),
+                            copiedOriginalAt: copiedOriginalAt, postedAt: postedAt)
+        }
+        if log, let line = Self.logLine(result, looksLikeText: textLike, text: text, timing: timing) { appendLog(line) }
+        return result
+    }
+
+    private func watchPaste(since postedAt: ContinuousClock.Instant, before: AccessibilityRead.Fingerprint?,
+                            field: AXUIElement?, app: NSRunningApplication?) async -> Landing {
+        let deadline = postedAt + .seconds(1)
+        while true {
+            try? await Task.sleep(until: min(deadline, .now + .milliseconds(20)), clock: .continuous)
+            // Before the read, the app may be waiting for our main thread to supply the text; don't make it answer us first.
+            let after = if clipboard.wasRead != nil, before != nil, let field, let app {
+                AccessibilityRead(until: min(deadline, .now + .milliseconds(300))).fingerprint(field, in: app)
+            } else { nil as AccessibilityRead.Fingerprint? }
+            func changed<T: Equatable>(_ a: T?, _ b: T?) -> Bool { a != nil && b != nil && a != b }
+            let now = ContinuousClock.now
+            switch PasteWatch.decision(changed: changed(before?.count, after?.count) || changed(before?.selection, after?.selection), readable: before != nil,
+                                       sinceRead: clipboard.wasRead.map { $0.duration(to: now) }, elapsed: postedAt.duration(to: now)) {
+            case .landed: return .landed
+            case .unknown: return .unknown
+            case .notLanded: return .notLanded
+            case nil: break
             }
         }
-        try Task.checkCancellation()
-        let surface = surfaceKind(
-            browserTarget: browserTarget,
-            webRuntimeTarget: webRuntimeTarget,
-            snapshot: focusSnapshot
-        )
+    }
 
-        if shouldTryAccessibility(for: resolvedTarget, surface: surface) {
-            try Task.checkCancellation()
-            if try tryInsertViaAccessibility(text) {
-                return .accessibility
+    private func pasteInTrial(_ text: String, dictionary: [WordDictionaryEntry], editor: NSTextView) -> Result {
+        let existing = editor.string as NSString, selected = editor.selectedRange()
+        let (left, right) = Self.contextRanges(around: selected, count: existing.length)
+        let payload = adjustForInsertion(text, before: existing.substring(with: left), after: existing.substring(with: right), dictionary: dictionary)
+        let expected = existing.replacingCharacters(in: selected, with: payload)
+        editor.insertText(payload, replacementRange: selected)
+        let app = NSRunningApplication.current
+        return Result(landing: editor.string == expected ? .landed : .notLanded,
+                      bundleID: app.bundleIdentifier, appName: app.localizedName, appIcon: app.icon)
+    }
+    private static func contextRanges(around selection: NSRange, count: Int) -> (NSRange, NSRange) {
+        let end = NSMaxRange(selection)
+        return (NSRange(location: max(0, selection.location - 200), length: min(200, selection.location)),
+                NSRange(location: end, length: min(200, count - end)))
+    }
+    func copyRecovery(_ text: String) -> Bool { clipboard.copy(text) != nil }
+    func beginShutdown() {
+        shuttingDown = true
+        corrections.stop()
+    }
+
+    func settleClipboardForShutdown() async {
+        if inserting { await withCheckedContinuation { insertionFinished = $0 } }
+        if !isOffscreen || pasteboard != nil { clipboard.restoreNow() }
+    }
+    static func logLine(_ result: Result, looksLikeText: Bool, text: String,
+                        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)?) -> Data? {
+        var entry: [String: Any] = [
+            "time": Date.now.ISO8601Format(), "bundleID": result.bundleID as Any? ?? NSNull(),
+            "role": result.role as Any? ?? NSNull(), "looksLikeText": looksLikeText,
+            "result": result.landing.rawValue, "insertMs": result.insertMs,
+        ]
+        if let timing {
+            entry["audioSeconds"] = timing.audioSeconds
+            entry["transcriptionMs"] = timing.transcriptionMs
+            entry["wordCount"] = text.split(whereSeparator: \.isWhitespace).count
+            if let stoppedAt = timing.stoppedAt, let postedAt = result.postedAt {
+                entry["stopToPasteMs"] = (stoppedAt.duration(to: postedAt) / .milliseconds(1)).rounded()
             }
         }
-
-        let pasteOutcome = try await pasteViaClipboard(
-            text,
-            targetPrepared: targetPrepared,
-            referenceSnapshot: focusSnapshot,
-            settleDelayMilliseconds: surface.prefersPasteFirst ? 130 : 90
-        )
-
-        if pasteOutcome.dispatched {
-            return pasteOutcome.focusedTextTarget ? .clipboard : .copied
+        guard var line = try? JSONSerialization.data(withJSONObject: entry, options: .sortedKeys) else { return nil }
+        line.append(0x0A)
+        return line
+    }
+    private func appendLog(_ line: Data) {
+        let url = ModelLocator.appSupportDirectory.appendingPathComponent("insertion-log.jsonl")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? line.write(to: url, options: .atomic)
+        } else if let file = try? FileHandle(forWritingTo: url) {
+            defer { try? file.close() }
+            if (try? file.seekToEnd()) != nil { try? file.write(contentsOf: line) }
         }
-
-        return .copied
     }
 
-    private func tryInsertViaAccessibility(_ text: String) throws -> Bool {
-        try Task.checkCancellation()
-        let options = ["AXTrustedCheckOptionPrompt": false] as CFDictionary
-        guard AXIsProcessTrusted() || AXIsProcessTrustedWithOptions(options) else {
-            return false
-        }
-
-        guard let focusedElement = focusedElement() else {
-            return false
-        }
-
-        var selectedTextSettable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(
-            focusedElement,
-            kAXSelectedTextAttribute as CFString,
-            &selectedTextSettable
-        ) == .success,
-              selectedTextSettable.boolValue else {
-            return false
-        }
-
-        return AXUIElementSetAttributeValue(
-            focusedElement,
-            kAXSelectedTextAttribute as CFString,
-            text as CFTypeRef
-        ) == .success
-    }
-
-    private func shouldTryAccessibility(
-        for target: InsertionTargetContext?,
-        surface: InsertionSurfaceKind
-    ) -> Bool {
-        if let bundleIdentifier = target?.bundleIdentifier,
-           prefersPasteFirst(for: bundleIdentifier) {
-            return false
-        }
-
-        return surface == .nativeEditable || surface == .unknown
-    }
-
-    private func pasteViaClipboard(
-        _ text: String,
-        targetPrepared: Bool,
-        referenceSnapshot: FocusedElementSnapshot?,
-        settleDelayMilliseconds: UInt64 = 90
-    ) async throws -> PasteDispatchOutcome {
-        let focusedTextTarget = focusSnapshotLooksLikeTextInsertionTarget(referenceSnapshot)
-
-        guard targetPrepared else {
-            try Task.checkCancellation()
-            copyToClipboard(text)
-            return PasteDispatchOutcome(dispatched: false, focusedTextTarget: false)
-        }
-
-        try await Task.sleep(for: .milliseconds(settleDelayMilliseconds))
-        try Task.checkCancellation()
-        copyToClipboard(text)
-
-        guard sendCommandV() else {
-            return PasteDispatchOutcome(dispatched: false, focusedTextTarget: false)
-        }
-
-        return PasteDispatchOutcome(dispatched: true, focusedTextTarget: focusedTextTarget)
-    }
-
-    private func focusSnapshotLooksLikeTextInsertionTarget(_ snapshot: FocusedElementSnapshot?) -> Bool {
-        guard let snapshot else {
-            return false
-        }
-
-        if snapshot.editable {
-            return true
-        }
-
-        if explicitTextInputRole(snapshot.role) {
-            return true
-        }
-
-        if snapshot.webContent,
-           explicitTextInputRole(snapshot.subrole) {
-            return true
-        }
-
-        return false
-    }
-
-    private func explicitTextInputRole(_ role: String?) -> Bool {
-        guard let role else {
-            return false
-        }
-
-        return [
-            kAXTextFieldRole as String,
-            kAXTextAreaRole as String,
-            "AXSearchField",
-            kAXComboBoxRole as String,
-        ].contains(role)
-    }
-
-    private func copyToClipboard(_ text: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-    }
-
-    private func prepareTargetForInsertion(
-        _ target: InsertionTargetContext?,
-        prefersWebFocusRestore: Bool = false
-    ) async throws -> Bool {
-        guard let target else {
-            return true
-        }
-
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
-            return true
-        }
-
-        guard let app = NSRunningApplication(processIdentifier: target.processIdentifier) else {
-            return false
-        }
-
-        _ = app.activate()
-        try await Task.sleep(for: .milliseconds(prefersWebFocusRestore ? 140 : 90))
-        try Task.checkCancellation()
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier
-    }
-
-    private func enableExpandedAccessibilityTreeIfAvailable(
-        for target: InsertionTargetContext?
-    ) async throws -> Bool {
-        guard AXIsProcessTrusted() else {
-            return false
-        }
-
-        guard let target,
-              let bundleIdentifier = target.bundleIdentifier else {
-            return false
-        }
-
-        let key = AccessibilityTreeProbeKey(
-            bundleIdentifier: bundleIdentifier,
-            processIdentifier: target.processIdentifier
-        )
-
-        guard !accessibilityTreeUnsupportedTargets.contains(key) else {
-            return false
-        }
-
-        if accessibilityTreeEnabledTargets.contains(key) {
-            return true
-        }
-
-        // Electron and Chromium apps often hide their real focused editor until this flag is set.
-        let appElement = AXUIElementCreateApplication(target.processIdentifier)
-        let result = AXUIElementSetAttributeValue(
-            appElement,
-            "AXManualAccessibility" as CFString,
-            kCFBooleanTrue
-        )
-
-        guard result == .success else {
-            accessibilityTreeUnsupportedTargets.insert(key)
-            return false
-        }
-
-        accessibilityTreeEnabledTargets.insert(key)
-        try await Task.sleep(for: .milliseconds(100))
-        try Task.checkCancellation()
-        return true
-    }
-
-    private func surfaceKind(
-        browserTarget: Bool,
-        webRuntimeTarget: Bool,
-        snapshot: FocusedElementSnapshot?
-    ) -> InsertionSurfaceKind {
-        if browserTarget {
-            return .browser
-        }
-
-        if webRuntimeTarget {
-            return .webRuntime
-        }
-
-        if snapshot?.webContent == true {
-            return .webContent
-        }
-
-        if snapshot?.editable == true {
-            return .nativeEditable
-        }
-
-        return .unknown
-    }
-
-    private func captureFocusedElementSnapshot() -> FocusedElementSnapshot? {
-        guard let focusedElement = focusedElement() else {
-            return nil
-        }
-
-        let role = stringValue(for: kAXRoleAttribute as CFString, on: focusedElement)
-        let subrole = stringValue(for: kAXSubroleAttribute as CFString, on: focusedElement)
-        let webContent = focusedElementAppearsWebContent(focusedElement)
-        let editable = webContent
-            ? focusedElementAppearsEditableWebContent(focusedElement)
-            : (
-                isAttributeSettable(kAXSelectedTextAttribute as CFString, on: focusedElement)
-                    || isAttributeSettable(kAXValueAttribute as CFString, on: focusedElement)
-                    || isAttributeSettable(kAXSelectedTextRangeAttribute as CFString, on: focusedElement)
-                    || explicitTextInputRole(role)
-                    || explicitTextInputRole(subrole)
-            )
-
-        return FocusedElementSnapshot(
-            role: role,
-            subrole: subrole,
-            editable: editable,
-            webContent: webContent
-        )
-    }
-
-    private func prefersPasteFirst(for bundleIdentifier: String) -> Bool {
-        browserBundlePrefixes.contains { bundleIdentifier.hasPrefix($0) }
-            || pasteFirstBundlePrefixes.contains { bundleIdentifier.hasPrefix($0) }
-    }
-
-    private func isBrowserTarget(_ target: InsertionTargetContext?) -> Bool {
-        guard let bundleIdentifier = target?.bundleIdentifier else {
-            return false
-        }
-
-        return browserBundlePrefixes.contains { bundleIdentifier.hasPrefix($0) }
-    }
-
-    private func isWebRuntimeTarget(_ target: InsertionTargetContext?) -> Bool {
-        guard let bundleURL = target?.bundleURL else {
-            return false
-        }
-
-        let frameworksURL = bundleURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("Frameworks", isDirectory: true)
-
-        for frameworkName in webRuntimeFrameworkNames {
-            let frameworkURL = frameworksURL.appendingPathComponent(frameworkName, isDirectory: true)
-            if FileManager.default.fileExists(atPath: frameworkURL.path) {
-                return true
+    private static func pasteEvents() -> (CGEvent, CGEvent)? {
+        var key = CGKeyCode(kVK_ANSI_V)
+        if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+           let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData),
+           let bytes = CFDataGetBytePtr(Unmanaged<CFData>.fromOpaque(data).takeUnretainedValue()) {
+            let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+            for code in UInt16(0)...127 {
+                var deadKey: UInt32 = 0
+                var length = 0
+                var character: UniChar = 0
+                if UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), 0, UInt32(LMGetKbdType()),
+                                  OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKey, 1, &length, &character) == noErr,
+                   length == 1, character == 0x76 {
+                    key = CGKeyCode(code)
+                    break
+                }
             }
         }
-
-        return false
-    }
-
-    private func focusedElementAppearsEditableWebContent(_ focusedElement: AXUIElement) -> Bool {
-        var currentElement: AXUIElement? = focusedElement
-        var inspectedDepth = 0
-
-        while let element = currentElement, inspectedDepth < 6 {
-            let role = stringValue(for: kAXRoleAttribute as CFString, on: element)
-            let subrole = stringValue(for: kAXSubroleAttribute as CFString, on: element)
-
-            if explicitTextInputRole(role) || explicitTextInputRole(subrole) {
-                return true
-            }
-
-            if role != "AXWebArea" && (
-                isAttributeSettable(kAXSelectedTextAttribute as CFString, on: element)
-                    || isAttributeSettable(kAXValueAttribute as CFString, on: element)
-                    || isAttributeSettable(kAXSelectedTextRangeAttribute as CFString, on: element)
-            ) {
-                return true
-            }
-
-            if role == "AXWebArea" {
-                return false
-            }
-
-            currentElement = axElementValue(for: kAXParentAttribute as CFString, on: element)
-            inspectedDepth += 1
-        }
-
-        return false
-    }
-
-    private func focusedElementAppearsWebContent(_ focusedElement: AXUIElement) -> Bool {
-        var currentElement: AXUIElement? = focusedElement
-        var inspectedDepth = 0
-
-        while let element = currentElement, inspectedDepth < 6 {
-            if let role = stringValue(for: kAXRoleAttribute as CFString, on: element),
-               role == "AXWebArea" {
-                return true
-            }
-
-            var parentValue: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parentValue) == .success,
-                  let parentValue else {
-                return false
-            }
-
-            currentElement = unsafeDowncast(parentValue, to: AXUIElement.self)
-            inspectedDepth += 1
-        }
-
-        return false
-    }
-
-    private func focusedElement() -> AXUIElement? {
-        let systemWide = AXUIElementCreateSystemWide()
-        var focusedElementValue: CFTypeRef?
-
-        guard AXUIElementCopyAttributeValue(
-            systemWide,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedElementValue
-        ) == .success,
-              let focusedElementValue else {
-            return nil
-        }
-
-        return unsafeDowncast(focusedElementValue, to: AXUIElement.self)
-    }
-
-    private func isAttributeSettable(_ attribute: CFString, on element: AXUIElement) -> Bool {
-        var settable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(element, attribute, &settable) == .success && settable.boolValue
-    }
-
-    private func stringValue(for attribute: CFString, on element: AXUIElement, maxLength: Int? = nil) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else {
-            return nil
-        }
-
-        guard let string = value as? String else {
-            return nil
-        }
-
-        if let maxLength, string.count > maxLength {
-            return String(string.prefix(maxLength))
-        }
-
-        return string
-    }
-
-    private func axElementValue(for attribute: CFString, on element: AXUIElement) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let value else {
-            return nil
-        }
-
-        guard CFGetTypeID(value) == AXUIElementGetTypeID() else {
-            return nil
-        }
-
-        return unsafeDowncast(value, to: AXUIElement.self)
-    }
-
-    private func sendCommandV() -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState),
-              let commandDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Command), keyDown: true),
-              let keyDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false),
-              let commandUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Command), keyDown: false) else {
-            return false
-        }
-
-        commandDown.flags = .maskCommand
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        commandUp.flags = []
-
-        [commandDown, keyDown, keyUp, commandUp].forEach { $0.post(tap: .cghidEventTap) }
-
-        return true
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else { return nil }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        return (down, up)
     }
 }

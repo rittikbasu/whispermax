@@ -1,125 +1,111 @@
 import AppKit
 import Darwin
+import ServiceManagement
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let updateController = AppUpdateController()
-    let controller: AppController
+    let controller = AppController()
+    let updates = AppUpdateController()
+    private lazy var menuBar = MenuBar(controller: controller, updates: updates)
+    var openWindow: ((Bool) -> Void)? { didSet { menuBar.openWindow = openWindow } }
 
     private var hotkeyMonitor: GlobalHotkeyMonitor?
     private var recorderPanelController: RecorderPanelController?
     private var terminationTask: Task<Void, Never>?
-#if DEBUG
-    private var debugLiveCaptureSmoke: DebugLiveCaptureSmoke?
-#endif
+    private var historyObservers: [(NotificationCenter, NSObjectProtocol)] = []
 
-    override init() {
-        controller = AppController(updateController: updateController)
-        super.init()
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        NSWindow.allowsAutomaticWindowTabbing = false
     }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
 #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
-        let isRecordingCancellationCheck = arguments.contains("--whispermax-test-recording-cancellation")
         let isPhaseResetCheck = arguments.contains("--whispermax-test-phase-reset")
-        let isLiveCaptureControlCheck = arguments.contains("--whispermax-test-live-capture-control")
-        if isLiveCaptureControlCheck {
+        if isPhaseResetCheck {
             Task { @MainActor [weak self] in
                 guard let self else { exit(EXIT_FAILURE) }
-                let passed = await DebugLiveCaptureSmoke.runPrivateControlDirectoryIntegrationCheck(
-                    controller: controller
-                )
+                let passed = await controller.runDelayedPhaseResetIntegrationCheck()
                 let result = passed ? "passed" : "failed"
-                FileHandle.standardOutput.write(
-                    Data("WhisperMax live capture control smoke \(result) (private path and state handshake; no capture)\n".utf8)
-                )
+                FileHandle.standardOutput.write(Data("WhisperMax phase reset smoke \(result)\n".utf8))
                 exit(passed ? EXIT_SUCCESS : EXIT_FAILURE)
             }
             return
         }
-
-        if isRecordingCancellationCheck || isPhaseResetCheck {
-            Task { @MainActor [weak self] in
-                guard let self else { exit(EXIT_FAILURE) }
-                if isRecordingCancellationCheck && !ModelLocator.hasInstalledPhononModel {
-                    let modelPath = ModelLocator.phononModelURL.path
-                    let message = "WhisperMax recording cancellation smoke requires the installed Phonon-2 Core ML model at \(modelPath). Install the model in WhisperMax, then rerun the harness.\n"
-                    FileHandle.standardError.write(Data(message.utf8))
-                    exit(EXIT_FAILURE)
-                }
-
-                let resetPassed = await controller.runDelayedPhaseResetIntegrationCheck()
-                if isPhaseResetCheck {
-                    let result = resetPassed ? "passed" : "failed"
-                    FileHandle.standardOutput.write(Data("WhisperMax phase reset smoke \(result)\n".utf8))
-                    exit(resetPassed ? EXIT_SUCCESS : EXIT_FAILURE)
-                }
-
-                let startupPassed = await controller.runRecordingStartCancellationIntegrationCheck()
-                let errorPassed = controller.runEarlyRecorderErrorIntegrationCheck()
-                let finishPassed = controller.runPendingFinishCancellationIntegrationCheck()
-                let tapPassed = controller.runStaleTapBufferIntegrationCheck()
-                let passed = resetPassed && startupPassed && errorPassed && finishPassed && tapPassed
-                let result = passed ? "passed" : "failed"
-                let output = "WhisperMax recording cancellation smoke \(result) (reset=\(resetPassed), start=\(startupPassed), error=\(errorPassed), finish=\(finishPassed), tap=\(tapPassed))\n"
-                FileHandle.standardOutput.write(Data(output.utf8))
-                exit(passed ? EXIT_SUCCESS : EXIT_FAILURE)
-            }
-            return
-        }
-
-        let liveCaptureSmokeDirectory = DebugLiveCaptureSmoke.consumeOptInDirectory()
 #endif
 
-        recorderPanelController = RecorderPanelController(controller: controller)
-#if DEBUG
-        if let liveCaptureSmokeDirectory {
-            debugLiveCaptureSmoke = DebugLiveCaptureSmoke(directory: liveCaptureSmokeDirectory)
+        menuBar.install()
+        recorderPanelController = RecorderPanelController(controller: controller) { [weak self] issue in
+            guard let self else { return }
+            Self.routeRecorderAction(issue, controller: controller, openWindow: openWindow)
         }
-#endif
-#if DEBUG
-        hotkeyMonitor = debugLiveCaptureSmoke == nil ? GlobalHotkeyMonitor(controller: controller) : nil
-#else
+        controller.recorderMeterDidChange = { [weak self] in self?.recorderPanelController?.updateMeter() }
+        controller.recorderDidDismiss = { [weak self] in self?.recorderPanelController?.retract() }
         hotkeyMonitor = GlobalHotkeyMonitor(controller: controller)
-#endif
 
         controller.phaseDidChange = { [weak self] phase in
-            Task { @MainActor [weak self] in
-                self?.recorderPanelController?.update(for: phase)
-            }
+            self?.hotkeyMonitor?.updateEscapeMonitor(for: phase)
+            self?.menuBar.update(for: phase)
+            self?.recorderPanelController?.update(for: phase)
         }
 
-        controller.onOnboardingComplete = { [weak self] in
-            self?.hotkeyMonitor?.start()
-        }
+        controller.hotkeyConfigurationDidChange = { [weak self] in self?.hotkeyMonitor?.refreshModifierTapMonitoring() }
+        controller.shortcutScopeDidChange = { [weak self] in self?.hotkeyMonitor?.resetTapSequence() }
 
-        controller.launch()
-
-#if DEBUG
-        debugLiveCaptureSmoke?.start(controller: controller)
+#if !DEBUG
+        controller.launchStorageDidLoad = { [weak self] in self?.updates.start() }
 #endif
+        controller.launch()
+        let workspace = NSWorkspace.shared.notificationCenter
+        let system = NotificationCenter.default
+        for (center, event, clockChanged) in [(workspace, NSWorkspace.didWakeNotification, false),
+            (system, .NSSystemClockDidChange, true), (system, .NSSystemTimeZoneDidChange, true)] {
+            let observer = center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.controller.refreshHistoryExpiry(clockChanged: clockChanged) }
+            }
+            historyObservers.append((center, observer))
+        }
+        hotkeyMonitor?.start()
+    }
 
-        if controller.hasCompletedOnboarding {
-            hotkeyMonitor?.start()
+    static func routeRecorderAction(_ issue: RecorderIssue, controller: AppController, openWindow: ((Bool) -> Void)?) {
+        switch issue {
+        case .microphonePermissionRequired: controller.permissions.beginMicrophonePermissionFlow()
+        case .accessibilityPermissionRequired: controller.permissions.beginAccessibilityPermissionFlow()
+        case .microphoneDisconnected, .noSound where !controller.onboarding.isComplete:
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension?input")!)
+        case .trialDeliveryFailed:
+            openWindow?(false)
+            if let editor = controller.onboarding.editor { editor.window?.makeFirstResponder(editor) }
+        case .unsent, .recognitionFailed(saved: true):
+            controller.sidebarSelection = .home
+            controller.isSearchingHistory = false
+            openWindow?(false)
+        default: openWindow?(true)
         }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        controller.refreshPermissions()
-        controller.refreshUpdateState()
+        controller.refreshHistoryExpiry()
+        controller.permissions.refresh()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        if !controller.onboarding.isComplete { hotkeyMonitor?.resetTapSequence() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         hotkeyMonitor?.stop()
-        controller.cancelRecording()
+        controller.beginShutdown()
 
         guard terminationTask == nil else { return .terminateLater }
         let controller = controller
         terminationTask = Task { @MainActor [weak self] in
-            await controller.pauseModelDownload()
             await controller.shutdownTranscriptionEngineAndWait()
             self?.terminationTask = nil
             NSApp.reply(toApplicationShouldTerminate: true)
@@ -129,8 +115,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         hotkeyMonitor?.stop()
+        for (center, observer) in historyObservers { center.removeObserver(observer) }
+        historyObservers.removeAll()
+    }
+}
+
+@MainActor
+struct LoginItem {
+    let status: () -> SMAppService.Status
+    let register: () throws -> Void
+    let unregister: () throws -> Void
+    var openSettings: () -> Void = SMAppService.openSystemSettingsLoginItems
+
+    func approvalAction(for status: SMAppService.Status) -> (() -> Void)? {
+        status == .requiresApproval ? openSettings : nil
+    }
+
+    static var main: Self {
 #if DEBUG
-        debugLiveCaptureSmoke?.stop()
+        return Self(status: { .notFound }, register: {}, unregister: {}, openSettings: {})
+#else
+        let service = SMAppService.mainApp
+        return Self(status: { service.status }, register: service.register, unregister: service.unregister)
 #endif
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        switch (enabled, status()) {
+        case (true, .notRegistered): try register()
+        case (false, .enabled), (false, .requiresApproval): try unregister()
+        default: break
+        }
+    }
+
+    func applyOnboardingChoice(_ enabled: Bool) {
+        do { try setEnabled(enabled) }
+        catch { NSLog("Could not update Open at login: %@", error.localizedDescription) }
+        if enabled { approvalAction(for: status())?() }
     }
 }

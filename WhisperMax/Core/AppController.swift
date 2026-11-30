@@ -1,101 +1,72 @@
 import AppKit
-import CoreAudio
+import AVFoundation
+@_exported import Engine
 import Foundation
 import Observation
 
-private enum WaveformHistory {
-    static let sampleCount = 40
-    static let activeFloor: CGFloat = 0.0012
-    static let idleFloor: CGFloat = 0.0008
-}
-
-enum InsertionMethod: String, Codable, Equatable {
-    case accessibility = "Direct Insert"
-    case clipboard = "Clipboard Fallback"
-    case copied = "Copied to Clipboard"
-}
-
 enum RecordingPhase: Equatable {
-    case loadingModel
     case ready
     case starting
     case cancellingStart
     case recording
     case transcribing
-    case inserted(InsertionMethod)
+    case inserted(InsertionOutcome)
     case error(RecorderIssue)
+
+    var canCancelDictation: Bool { self == .starting || self == .recording || self == .transcribing }
 
     var isInsertedPhase: Bool {
         if case .inserted = self { return true }
         return false
     }
 
-    var isErrorPhase: Bool {
-        if case .error = self { return true }
-        return false
+    var noticeDuration: TimeInterval? {
+        switch self {
+        case .inserted(.copied), .inserted(.pasted): 1
+        case .error(.noSpeechDetected): 1.65
+        case .inserted(.notLanded), .error: 8
+        default: nil
+        }
+    }
+
+    var dismissesRecorderNotice: Bool {
+        switch self {
+        case .inserted(.notLanded), .error: true
+        default: false
+        }
     }
 }
 
 enum RecorderIssue: Equatable {
-    case microphonePermissionRequired
-    case noSpeechDetected
-    case speechDetectionUnavailable
-    case recordingStartFailed(String)
+    case microphonePermissionRequired, accessibilityPermissionRequired
+    case noSpeechDetected, noSound(String)
+    case recordingStartFailed, microphoneDisconnected
+    case trialDeliveryFailed
+    case recognitionFailed(saved: Bool)
+    case modelDownloading(Int), modelUnavailable, unsent(String)
     case generic(String)
 
-    private var presentation: (statusMessage: String, title: String, subtitle: String?, autoDismissDelay: TimeInterval) {
+    var statusMessage: String {
         switch self {
-        case .microphonePermissionRequired:
-            return (
-                "Microphone access is required for local dictation.",
-                "Microphone access needed",
-                nil,
-                4.2
-            )
-        case .noSpeechDetected:
-            return (
-                "No speech detected.",
-                "No speech detected",
-                "Try speaking a little louder or closer to the mic",
-                2.2
-            )
-        case .speechDetectionUnavailable:
-            return (
-                "Speech detection is unavailable. Restart WhisperMax and try again.",
-                "Couldn’t analyze speech",
-                "Restart WhisperMax and try again",
-                3.5
-            )
-        case .recordingStartFailed(let message):
-            return (
-                message,
-                "Couldn’t start recording",
-                "Check your microphone and try again",
-                2.4
-            )
-        case .generic(let message):
-            return (message, "Try again", "Recorder reset", 1.8)
+        case .microphonePermissionRequired: "Allow microphone access."
+        case .accessibilityPermissionRequired: "Allow Accessibility access."
+        case .noSpeechDetected: "No speech detected."
+        case .noSound(let microphone): "No sound from \(microphone)."
+        case .microphoneDisconnected: "Microphone disconnected."
+        case .recordingStartFailed: "Couldn’t start the microphone."
+        case .trialDeliveryFailed: "Text didn’t reach the trial editor."
+        case .recognitionFailed(let saved): saved ? "No transcript. Audio saved." : "Couldn’t transcribe the recording."
+        case .modelDownloading(let percent): "Downloading the speech model, \(percent)%."
+        case .modelUnavailable: "Couldn’t prepare the model."
+        case .generic(let message), .unsent(let message): message
         }
     }
-
-    var statusMessage: String { presentation.statusMessage }
-
-    var title: String { presentation.title }
-
-    var subtitle: String? { presentation.subtitle }
-
-    var autoDismissDelay: TimeInterval { presentation.autoDismissDelay }
 }
 
-enum OnboardingStep: Int, CaseIterable {
-    case download
-    case permissions
-    case ready
-}
+extension RecorderIssue: Error {}
 
-enum OnboardingMode: Equatable {
-    case full
-    case modelRepair
+enum ModelSetup {
+    case idle, preparing, ready, missing, failed
 }
 
 enum SidebarSelection: String, CaseIterable {
@@ -104,632 +75,271 @@ enum SidebarSelection: String, CaseIterable {
     case settings
 }
 
-struct TranscriptEntry: Identifiable, Codable, Hashable {
-    let id: UUID
-    let text: String
-    let createdAt: Date
-    let duration: TimeInterval
-    let insertionMethod: InsertionMethod
-    let insertionTargetName: String?
-    let insertionTargetBundleIdentifier: String?
-    let modelName: String
-}
-
 struct PendingTranscriptDeletion: Equatable {
     let token = UUID()
-    let entries: [TranscriptEntry]
+    var entries: [Library.DeletedTranscript]
+    var restoreFailed = false
 
     var count: Int {
         entries.count
     }
 
     var title: String {
-        count == 1 ? "Transcript deleted" : "\(count) transcripts deleted"
+        if restoreFailed { return count == 1 ? "Couldn’t restore transcript" : "Couldn’t restore \(count) transcripts" }
+        return count == 1 ? "Transcript deleted" : "\(count) transcripts deleted"
     }
 }
 
 @MainActor
 @Observable
 final class AppController {
-    private let historyStore = HistoryStore()
-    private let wordDictionaryStore = WordDictionaryStore()
-    private let inputDeviceService = AudioInputDeviceService()
-    private let inputPreferenceStore = AudioInputPreferenceStore()
-    private let updateController: AppUpdateController
-    let permissionsManager = PermissionsManager()
-    private let insertionService = TextInsertionService()
-    private let recorder = AudioRecorderService()
-    private var recordingCallbackCoordinator = RecordingCallbackCoordinator()
-    private let speechActivityService = SpeechActivityService()
-    private let debugRecordingStore = DebugRecordingStore()
+    @ObservationIgnored private lazy var library = Library(directory: libraryDirectory, clock: historyClock)
+    @ObservationIgnored private var historyExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private var historyExpiry: Date?
+    @ObservationIgnored private var pendingClear = false
+    private let libraryDirectory: URL
+    private let historyClock: @Sendable () -> Date
+    private let defaults: UserDefaults
+    private let prepareLaunchStorage: () throws -> Void
+    private(set) var storageReady: Bool
+    private let isRender: Bool
+    private var recordingPlayer: AVAudioPlayer?
+    private var recordingPlaybackURL: URL?
+    private(set) var retryingRecording: UUID?
+    private(set) var recognitionRecoveryMessage: String?
+    @ObservationIgnored private var recognitionRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var recordingPrivacyEpoch = UUID()
+    @ObservationIgnored private var shuttingDown = false
+    private let wordDictionaryStore: WordDictionaryStore
+    @ObservationIgnored private var correctionLearning = CorrectionLearning()
+    @ObservationIgnored private var dictionaryLoaded = false
+    @ObservationIgnored private var learnedNoticeTask: Task<Void, Never>?
+    let audioInput: AudioInputDeviceService
+    let permissions: PermissionsManager
+    @ObservationIgnored private(set) lazy var onboarding = OnboardingState(
+        directory: libraryDirectory, isOffscreen: isRender, permissions: permissions,
+        modelReady: { [weak self] in self?.modelSetup == .ready },
+        isTrialSaved: { [weak self] id in
+            guard let self, storageReady else { return false }
+            _ = historyRevision
+            return library.entry(id: id) != nil
+        }
+    )
+    private let insertionService: TextInsertionService
 
-    private var transcriptionEngine: PhononCoreMLEngine?
+    private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
-    private var requiresModelDownloadRepair = false
-    private var transcriptionTask: Task<Void, Never>?
-    private var transcriptionShutdown: (id: UUID, task: Task<Void, Never>)?
-    private var isStartingRecording = false
-    private var shouldCancelRecordingStart = false
-    private var preRecordingSystemDefaultInputDeviceID: AudioObjectID?
-    private var recordingPinnedDeviceID: AudioObjectID?
-    private var permissionMonitorTask: Task<Void, Never>?
-    private var permissionMonitorBoostUntil: Date?
-    private var accessibilityNotificationObserver: NSObjectProtocol?
-    private var menuFeedbackResetTask: Task<Void, Never>?
+    private var dictationTask: Task<Void, Never>?
+    @ObservationIgnored private var dictationPasteDispatched = false
+    private var stopSignal: StopSignal?
+    private weak var disconnectedStop: StopSignal?
+    private var recordingMicrophoneName: String?
     private var pendingDeleteResetTask: Task<Void, Never>?
+    @ObservationIgnored private var deletionNoticeHeld = false
     private var pendingPhaseResetTask: Task<Void, Never>?
-    private var pendingInsertionTarget: InsertionTargetContext?
-    private(set) var transcribingAnimationStartTime: TimeInterval?
 
-#if DEBUG
-    var microphoneAccessRequestOverrideForTesting: (@MainActor () async -> Bool)?
-    var debugCapturedInsertionTargetBundleIdentifier: String? {
-        guard phase == .recording else { return nil }
-        return pendingInsertionTarget?.bundleIdentifier
-    }
-#endif
-
-    var phase: RecordingPhase = .loadingModel {
+    var phase: RecordingPhase = .ready {
         didSet {
-            if phase != oldValue {
-                pendingPhaseResetTask?.cancel()
-                pendingPhaseResetTask = nil
-            }
-            if phase == .transcribing, oldValue != .transcribing {
-                transcribingAnimationStartTime = Date.timeIntervalSinceReferenceDate
-            } else if phase != .transcribing {
-                transcribingAnimationStartTime = nil
-            }
+            if phase == .starting { recorderRecoveryText = nil }
+            if !phase.canCancelDictation, onboarding.taps == 2 { onboarding.taps = 0 }
+            pendingPhaseResetTask?.cancel()
+            pendingPhaseResetTask = nil
+            if let duration = phase.noticeDuration { transitionToReady(after: duration) }
+            showLearnedNoticeIfReady()
             phaseDidChange?(phase)
         }
     }
 
+    @ObservationIgnored var launchStorageDidLoad: (() -> Void)?
     var phaseDidChange: ((RecordingPhase) -> Void)?
-    var onOnboardingComplete: (() -> Void)?
+    var recorderMeterDidChange: (() -> Void)?
+    var recorderDidDismiss: (() -> Void)?
+    var hotkeyConfigurationDidChange: (() -> Void)?
+    var shortcutScopeDidChange: (() -> Void)?
 
-    // MARK: - Onboarding
-
-    private enum ModelSetupState: Equatable {
-        case idle
-        case downloading(Double)
-        case ready
-        case failed(String)
+    var modelSetup: ModelSetup = .idle
+    private(set) var modelDownload: FluidSpeechProModelPackage.Progress?
+    private(set) var modelFailure: String?
+    private(set) var waitingForModel = false {
+        didSet { if oldValue != waitingForModel { phaseDidChange?(phase) } }
     }
 
-    private enum SpeechGate {
-        static let minimumPeakProbability: Float = 0.5
+    var modelDownloadDetail: String? {
+        guard let modelDownload else { return nil }
+        let received = (modelDownload.received / 1_000_000).formatted()
+        let total = (modelDownload.total / 1_000_000).formatted()
+        return "Downloading speech model: \(received) of \(total) MB"
     }
 
-    var hasCompletedOnboarding: Bool = false
-    var onboardingMode: OnboardingMode = .full
-    var onboardingStep: OnboardingStep = .download
-    private var modelSetupState: ModelSetupState = .idle
-
-    private var modelDownloader: PhononModelDownloader?
-
-    var onboardingSteps: [OnboardingStep] {
-        guard onboardingMode == .modelRepair, !shouldResumePermissionsStep else {
-            return OnboardingStep.allCases
-        }
-
-        return [.download, .ready]
-    }
-
-    var downloadProgress: Double {
-        switch modelSetupState {
-        case .downloading(let progress):
-            return progress
-        case .ready:
-            return 1.0
-        case .idle, .failed:
-            return 0
-        }
-    }
-
-    var isDownloading: Bool {
-        if case .downloading = modelSetupState {
-            return true
-        }
-        return false
-    }
-
-    var downloadError: String? {
-        if case .failed(let message) = modelSetupState {
-            return message
-        }
-        return nil
-    }
-
-    var isDownloadComplete: Bool {
-        if case .ready = modelSetupState {
-            return true
-        }
-        return false
-    }
-
-    var isModelPrepared: Bool {
-        phase == .ready && transcriptionEngine != nil
-    }
-
-    func startModelSetup(forceDownload: Bool = false) {
-        if case .downloading = modelSetupState {
-            return
-        }
-
-        let shouldForceDownload = forceDownload || requiresModelDownloadRepair
-        if !shouldForceDownload {
-            if case .ready = modelSetupState, hasUsableModelAvailable {
-                startModelPreparation()
-                return
-            }
-
-            if ModelLocator.hasInstalledPhononModel {
-                markModelSetupReady()
-                return
-            }
-        }
-
-        beginModelDownload()
-
-        let downloader = PhononModelDownloader()
-        modelDownloader = downloader
-
-        downloader.onProgress = { [weak self] progress in
-            self?.modelSetupState = .downloading(progress)
-        }
-        downloader.onComplete = { [weak self] in
-            self?.modelDownloader = nil
-            self?.markModelSetupReady()
-        }
-        downloader.onError = { [weak self] message in
-            self?.modelDownloader = nil
-            self?.modelSetupState = .failed(message)
-        }
-
-        downloader.start()
-    }
-
-    func retryDownload() {
-        modelDownloader = nil
-        modelSetupState = .idle
-        startModelSetup(forceDownload: requiresModelDownloadRepair)
-    }
-
-    func pauseModelDownload() async {
-        await modelDownloader?.pause()
-    }
-
-    func advanceOnboarding() {
-        if onboardingMode == .modelRepair, onboardingStep == .download, isDownloadComplete {
-            onboardingStep = shouldResumePermissionsStep ? .permissions : .ready
-            return
-        }
-
-        guard let nextIndex = OnboardingStep(rawValue: onboardingStep.rawValue + 1) else {
-            completeOnboarding()
-            return
-        }
-        onboardingStep = nextIndex
+    func beginOnboardingSetup() {
+        if modelSetup == .idle { startModelPreparation() }
     }
 
     func completeOnboarding() {
-        guard hasUsableModelAvailable else {
-            enterModelRepairMode()
-            startModelSetup()
-            return
+        guard storageReady, !phase.canCancelDictation, phase != .cancellingStart else { return }
+        let completed = onboarding.complete {
+            recorderRecoveryText = nil
+            sidebarSelection = .home
         }
-
-        guard isModelPrepared else {
-            startModelPreparation()
-            return
-        }
-
-        hasCompletedOnboarding = true
-        onboardingMode = .full
-        FileManager.default.createFile(
-            atPath: ModelLocator.onboardingCompleteFileURL.path,
-            contents: nil
-        )
-
-        onOnboardingComplete?()
-
-        startModelPreparation()
-    }
-
-    func loadOnboardingState() {
-        let hasSentinel = FileManager.default.fileExists(
-            atPath: ModelLocator.onboardingCompleteFileURL.path
-        )
-        let hasModel = ModelLocator.hasInstalledPhononModel
-        hasCompletedOnboarding = hasSentinel && hasModel
-
-        if hasSentinel && !hasModel {
-            onboardingMode = .modelRepair
-            onboardingStep = .download
-            modelSetupState = .idle
-            return
-        }
-
-        onboardingMode = .full
-
-        if hasModel {
-            modelSetupState = .ready
-            onboardingStep = shouldResumePermissionsStep ? .permissions : .ready
-        } else {
-            modelSetupState = .idle
-            onboardingStep = .download
-        }
-    }
-
-    private var shouldResumePermissionsStep: Bool {
-        !permissionsManager.isMicrophoneGranted || !permissionsManager.isAccessibilityGranted
+        guard completed else { return }
+        shortcutScopeDidChange?()
+        hotkeyConfigurationDidChange?()
     }
 
     // MARK: - Main State
 
-    var sidebarSelection: SidebarSelection = .home
-    var waveformLevels: [CGFloat] = Array(
-        repeating: WaveformHistory.idleFloor,
-        count: WaveformHistory.sampleCount
-    )
+    var sidebarSelection: SidebarSelection = .home {
+        didSet {
+            isSearchingHistory = false
+            if sidebarSelection != .settings { previousPage = sidebarSelection }
+        }
+    }
+    var isSearchingHistory = false
+    @ObservationIgnored var focusSearchField: (() -> Void)?
+    private(set) var previousPage: SidebarSelection = .home
+    private(set) var waveformLevels: [CGFloat] = [0]
     var recordingDuration: TimeInterval = 0
-    var lastTranscript: String = ""
-    var searchText: String = ""
-    var history: [TranscriptEntry] = []
+    private var loadedHistoryCount = 0
+    private(set) var historyRevision = 0
+
+    private var canReadHistory: Bool { storageReady && historyRetention != .never }
+
+    var historyCount: Int {
+        guard canReadHistory else { return 0 }
+        guard let historyExpiry, historyExpiry <= historyClock() else { return loadedHistoryCount }
+        return library.count
+    }
+
+    func historyEntry(at index: Int) -> TranscriptEntry? {
+        _ = historyRevision
+        guard canReadHistory else { return nil }
+        return library.page(at: index).dropFirst(index % Library.pageSize).first
+    }
+
+    func containsHistoryEntry(_ entry: TranscriptEntry) -> Bool { canReadHistory && library.contains(entry) }
+    func historyEntry(number: Int) -> TranscriptEntry? { canReadHistory ? library.entry(number: number) : nil }
+    func historyIndex(before date: Date) -> Int { canReadHistory ? library.index(before: date) : 0 }
+    func searchHistory(_ query: String) async -> [Library.SearchHit] {
+        refreshHistoryExpiry()
+        guard canReadHistory else { return [] }
+        let hits = await library.search(query)
+        refreshHistoryExpiry()
+        return canReadHistory ? hits : []
+    }
+
+    var dailyTotals: [String: DailyTotal] = [:]
     var wordDictionary: [WordDictionaryEntry] = []
-    var inputDevices: [AudioInputDevice] = []
-    var statusText: String = "Loading local model..."
-    var modelPreparationError: String?
-    var modelDisplayName: String = "Phonon-2"
-    var modelPath: String = ""
-    var historyRetentionLimit: HistoryRetentionLimit = .defaultLimit
-    var hotkeyDisplay: String = "⌥ Space"
-    var hotkeyInstructionText: String = "Option + Space"
-    var accessibilityGranted = false
-    var microphoneGranted = false
-    var microphonePermissionState: MicrophonePermissionState = .notDetermined
-    var defaultInputDeviceID: AudioObjectID = kAudioObjectUnknown
-    var inputPreference: AudioInputPreference = .systemDefault
-    var menuFeedbackMessage: String?
-    var pendingTranscriptDeletion: PendingTranscriptDeletion?
-    var canCheckForUpdates = false
-    var availableUpdate: AvailableAppUpdate?
-    var insertionTargetName: String?
-    var insertionTargetIcon: NSImage?
-
-    init(updateController: AppUpdateController = AppUpdateController()) {
-        self.updateController = updateController
-        configureRecorderCallbacks()
-        configureInputDeviceObservation()
-        configurePermissionObservation()
-        configureUpdateObservation()
+    private(set) var learnedNotice: CorrectionLearning.Learned? {
+        didSet { phaseDidChange?(phase) }
     }
-
-    var filteredHistory: [TranscriptEntry] {
-        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty else {
-            return history
-        }
-
-        return history.filter { entry in
-            entry.text.localizedCaseInsensitiveContains(trimmedQuery)
-                || entry.modelName.localizedCaseInsensitiveContains(trimmedQuery)
-        }
-    }
-
-    var sortedWordDictionary: [WordDictionaryEntry] {
-        wordDictionary.sorted {
-            $0.text.localizedCaseInsensitiveCompare($1.text) == .orderedAscending
-        }
-    }
-
-    var formattedDuration: String {
-        let total = Int(recordingDuration.rounded(.down))
-        let minutes = total / 60
-        let seconds = total % 60
-        return String(format: "%02d:%02d", minutes, seconds)
-    }
-
-    var needsSetup: Bool {
-        !microphoneGranted
-    }
-
-    var defaultInputDeviceName: String {
-        inputDevices.first(where: { $0.audioObjectID == defaultInputDeviceID })?.name ?? "No Input Device"
-    }
-
-    var canCopyLastTranscript: Bool {
-        transcriptToCopy != nil
-    }
-
-    var prefersSystemDefaultInput: Bool {
-        if case .systemDefault = inputPreference {
-            return true
-        }
-        return false
-    }
-
-    var preferredPinnedInput: PinnedAudioInputPreference? {
-        if case .pinned(let pinnedPreference) = inputPreference {
-            return pinnedPreference
-        }
-        return nil
-    }
-
-    var unavailablePinnedInput: PinnedAudioInputPreference? {
-        guard let preferredPinnedInput else {
-            return nil
-        }
-
-        return preferredPinnedInput.resolvedDevice(in: inputDevices) == nil ? preferredPinnedInput : nil
-    }
-
-    var activeInputDisplayName: String {
-        defaultInputDeviceName
-    }
-
-    var preferredInputDisplayName: String {
-        switch inputPreference {
-        case .systemDefault:
-            return "System Default"
-        case .pinned(let pinnedPreference):
-            return "Pinned — \(pinnedPreference.name)"
-        }
-    }
-
-    var inputMenuLabel: String {
-        switch inputPreference {
-        case .systemDefault:
-            return "System Default"
-        case .pinned(let pinnedPreference):
-            return unavailablePinnedInput == nil
-                ? pinnedPreference.name
-                : "\(pinnedPreference.name) Unavailable"
-        }
-    }
-
-    var appVersionDisplay: String {
-        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-        let buildVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
-        return "\(shortVersion) (\(buildVersion))"
-    }
-
-    var updatePrimaryDescription: String {
-        if let availableUpdate {
-            return "Update \(availableUpdate.version) available"
-        }
-
-        return "Current version \(appVersionDisplay)"
-    }
-
-    var updateSecondaryDescription: String {
-        if availableUpdate != nil {
-            return "Current version \(appVersionDisplay) · checks automatically"
-        }
-
-        return "Checks for updates automatically"
-    }
-
-    var updateActionTitle: String {
-        guard let availableUpdate else {
-            return "Check for Updates…"
-        }
-
-        return availableUpdate.isSimulated ? "View Update" : "Install Update…"
-    }
-
-    var shouldShowHomeUpdatePill: Bool {
-        sidebarSelection == .home && availableUpdate != nil
-    }
-
-    var menuPrimaryActionTitle: String {
-        switch phase {
-        case .loadingModel:
-            return "Loading Model…"
-        case .starting:
-            return "Cancel Start"
-        case .cancellingStart:
-            return "Cancelling…"
-        case .ready, .inserted, .error:
-            return "Start Recording"
-        case .recording:
-            return "Stop Recording"
-        case .transcribing:
-            return "Transcribing…"
-        }
-    }
-
-    var isMenuPrimaryActionEnabled: Bool {
-        switch phase {
-        case .loadingModel, .cancellingStart, .transcribing:
-            return false
-        default:
-            return true
-        }
-    }
-
-    private var readySubtitle: String {
-        let hour = Calendar.current.component(.hour, from: Date())
-        switch hour {
-        case 5..<12: return "Morning. What's on your mind?"
-        case 12..<17: return "Afternoon. Keep talking."
-        case 17..<21: return "Evening. Last thoughts?"
-        default: return "Late night. We're listening."
-        }
-    }
-
-    var homeSubtitle: String {
-        if phase == .starting {
-            return "Starting microphone…"
-        }
-
-        if phase == .cancellingStart {
-            return "Cancelling recording start…"
-        }
-
-        if !microphoneGranted {
-            return "Grant microphone access to start dictation"
-        }
-
-        if let modelPreparationError {
-            return modelPreparationError
-        }
-
-        switch phase {
-        case .loadingModel:
-            return "Loading local model…"
-        case .ready:
-            return readySubtitle
-        case .starting:
-            return "Starting microphone…"
-        case .cancellingStart:
-            return "Cancelling recording start…"
-        case .recording:
-            return "Listening…"
-        case .transcribing:
-            return "Transcribing locally…"
-        case .inserted(let method):
-            switch method {
-            case .accessibility, .clipboard:
-                return insertionStatusText(verb: "Pasted", target: pendingInsertionTarget)
-            case .copied:
-                return "Copied to clipboard"
+    var canUndoLearnedCorrection: Bool { learnedNotice != nil && phase == .ready }
+    var statusText: String = "Ready when you are"
+    private let modelDisplayName = "Fluid Speech Pro"
+    private(set) var historyRetention: HistoryRetention = .forever
+    private(set) var historyStorageMessage: String?
+    private(set) var historyRetryMessage: String?
+    private(set) var dictionaryStorageMessage: String?
+    var shortcutModifier: ShortcutModifier = .option {
+        didSet {
+            if storageReady, !isRender, !loadingShortcut {
+                defaults.set(shortcutModifier.rawValue, forKey: "ShortcutModifier")
             }
-        case .error(let issue):
-            return issue.statusMessage
         }
+    }
+    private var loadingShortcut = false
+    var isRecordingShortcut = false {
+        didSet { if isRecordingShortcut { shortcutScopeDidChange?() } }
+    }
+    private var hotkeyRegistrationFailure = false
+    var usesOptionTapShortcut: Bool { permissions.accessibilityGranted }
+    var hotkeyDisplay: String {
+        permissions.accessibilityGranted ? shortcutModifier.symbol : hotkeyRegistrationFailure ? "Menu Bar" : "⌃⌥⇧ Space"
+    }
+    var pendingTranscriptDeletion: PendingTranscriptDeletion?
+    private(set) var insertionTargetIcon: NSImage?
+    private(set) var missedCopyChangeCount: Int?
+    private(set) var recorderRecoveryText: String?
+
+    func chooseAudioInput(_ device: AudioInputDevice?) {
+        guard storageReady else { return }
+        if let device { audioInput.pinInputDevice(device) }
+        else { audioInput.useSystemDefaultInput() }
+    }
+
+    func setGlobalHotkeyRegistrationFailure(status: Int32?) {
+        hotkeyRegistrationFailure = status != nil
+    }
+
+    init(
+        libraryDirectory: URL = ModelLocator.appSupportDirectory,
+        isRender: Bool = false,
+        insertionService: TextInsertionService? = nil,
+        defaults: UserDefaults = .standard,
+        historyClock: @escaping @Sendable () -> Date = { .now },
+        prepareLaunchStorage: (() throws -> Void)? = nil
+    ) {
+        self.libraryDirectory = libraryDirectory
+        self.defaults = defaults
+        self.historyClock = historyClock
+        self.prepareLaunchStorage = prepareLaunchStorage ?? {
+            try FileManager.default.createDirectory(at: libraryDirectory, withIntermediateDirectories: true)
+        }
+        self.storageReady = isRender && prepareLaunchStorage == nil
+        self.wordDictionaryStore = WordDictionaryStore(directory: libraryDirectory)
+        self.isRender = isRender
+        self.insertionService = insertionService ?? TextInsertionService(isOffscreen: isRender, defaults: defaults)
+        self.audioInput = AudioInputDeviceService(isOffscreen: isRender)
+        self.permissions = PermissionsManager(isOffscreen: isRender)
+        permissions.didRefresh = { [weak self] in self?.permissionsDidRefresh(hadMicrophone: $0, hadAccessibility: $1) }
+        audioInput.startObserving()
+        permissions.startObserving()
+    }
+
+    var canPasteLastTranscript: Bool {
+        (onboarding.isComplete || (onboarding.isReady && onboarding.trialSucceeded))
+            && permissions.accessibilityGranted && !phase.canCancelDictation
+            && phase != .cancellingStart && historyEntry(at: 0) != nil
     }
 
     func launch() {
-        do {
-            try ModelLocator.prepareDirectories()
-            ModelLocator.cleanTemporaryRecordings()
-        } catch {
-            setError("Could not prepare whispermax storage.")
+        if isRender && storageReady {
+            onboarding.load()
+        } else if !storageReady, !loadLaunchState() {
             return
         }
-
-        loadOnboardingState()
-        inputPreference = inputPreferenceStore.load()
-        loadHistory()
-        wordDictionary = wordDictionaryStore.load()
-        refreshInputDevices()
-        refreshPermissions()
-        startPermissionMonitoring()
-        syncUpdateState()
-        statusText = idleStatusText
-
-        guard hasCompletedOnboarding else { return }
-
         startModelPreparation()
-        Task { await requestInitialPermissionsIfNeeded() }
     }
 
-    func refreshPermissions() {
-        boostPermissionMonitoring(for: 2.5)
-        syncPermissionState()
-    }
-
-    func promptForAccessibility() {
-        boostPermissionMonitoring(for: 10)
-        permissionsManager.promptForAccessibility()
-        refreshPermissions()
-    }
-
-    func beginAccessibilityPermissionFlow() {
-        promptForAccessibility()
-        openAccessibilitySettings()
-    }
-
-    func refreshInputDevices() {
+    private func loadLaunchState() -> Bool {
         do {
-            let snapshot = try inputDeviceService.snapshot()
-            inputDevices = snapshot.devices
-            defaultInputDeviceID = snapshot.defaultDeviceID
-            migratePinnedInputPreferenceIfNeeded()
+            try prepareLaunchStorage()
         } catch {
-            inputDevices = []
-            defaultInputDeviceID = kAudioObjectUnknown
-        }
-    }
-
-    func useSystemDefaultInput() {
-        guard !prefersSystemDefaultInput else {
-            return
-        }
-
-        inputPreference = .systemDefault
-        inputPreferenceStore.save(inputPreference)
-        setMenuFeedback("Using System Default")
-    }
-
-    func pinInputDevice(_ device: AudioInputDevice) {
-        let pinnedPreference = PinnedAudioInputPreference(device: device)
-
-        guard inputPreference != .pinned(pinnedPreference) else {
-            return
-        }
-
-        inputPreference = .pinned(pinnedPreference)
-        inputPreferenceStore.save(inputPreference)
-        setMenuFeedback("Pinned \(device.name)")
-    }
-
-    func isPreferredInput(_ device: AudioInputDevice) -> Bool {
-        guard let preferredPinnedInput else {
+            modelSetup = .failed
+            modelFailure = "Couldn’t prepare local storage. Existing data was kept. Try again."
+            NSLog("WhisperMax could not prepare local storage: %@", error.localizedDescription)
+            setError("Couldn’t open local storage.")
             return false
         }
 
-        return preferredPinnedInput.matches(device)
+        storageReady = true
+        onboarding.load()
+        audioInput.loadPreference()
+        loadingShortcut = true
+        shortcutModifier = defaults.string(forKey: "ShortcutModifier").flatMap(ShortcutModifier.init(rawValue:)) ?? .option
+        loadingShortcut = false
+        loadHistory(defaults: defaults)
+        _ = loadDictionary()
+        audioInput.refresh()
+        permissions.refresh()
+        statusText = idleStatusText
+        launchStorageDidLoad?()
+        return true
     }
 
-    func openAccessibilitySettings() {
-        boostPermissionMonitoring(for: 10)
-        permissionsManager.openAccessibilitySettings()
-        refreshPermissions()
-    }
-
-    func openMicrophoneSettings() {
-        permissionsManager.openMicrophoneSettings()
-    }
-
-    func beginMicrophonePermissionFlow() {
-        boostPermissionMonitoring(for: 10)
-
-        Task {
-            switch permissionsManager.microphonePermissionState {
-            case .authorized:
-                microphoneGranted = true
-            case .notDetermined:
-                microphoneGranted = await permissionsManager.requestMicrophoneAccess()
-            case .needsSettings, .unavailable:
-                openMicrophoneSettings()
-            }
-
-            refreshPermissions()
-        }
-    }
-
-    func checkForUpdates() {
-        updateController.checkForUpdates()
-    }
-
-    func openAvailableUpdate() {
-        guard let availableUpdate else {
-            updateController.checkForUpdates()
-            return
-        }
-
-        if availableUpdate.isSimulated, let releaseNotesURL = availableUpdate.releaseNotesURL {
-            NSWorkspace.shared.open(releaseNotesURL)
-        } else {
-            updateController.checkForUpdates()
-        }
-    }
-
-    func refreshUpdateState() {
-        updateController.refreshState()
-        syncUpdateState()
+    func loadHistory(defaults: UserDefaults) {
+        guard storageReady else { return }
+        historyRetention = defaults.string(forKey: "HistoryRetention").flatMap(HistoryRetention.init(rawValue:)) ?? .forever
+        retryHistoryCleanup()
     }
 
     func toggleRecording() async {
@@ -746,126 +356,315 @@ final class AppController {
     }
 
     func startRecording() async {
-        guard !isStartingRecording else { return }
+        guard storageReady, !shuttingDown else { return }
+        let editor = onboarding.focusedEditor
+        guard dictationTask == nil, retryingRecording == nil, !phase.canCancelDictation, phase != .cancellingStart,
+              onboarding.isComplete || editor != nil else { return }
 
-        guard phase != .loadingModel else {
-            statusText = "Still loading the local model…"
+        if modelSetup == .missing || modelSetup == .failed {
+            setRecorderIssue(.modelUnavailable)
+            return
+        }
+        if let download = modelDownload {
+            setRecorderIssue(.modelDownloading(Int(download.received * 100 / max(1, download.total))))
             return
         }
 
-        guard phase != .starting,
-              phase != .cancellingStart,
-              phase != .recording,
-              phase != .transcribing else { return }
-
-        guard transcriptionEngine != nil else {
-            phase = .loadingModel
-            statusText = "The model is still loading."
-            startModelPreparation()
-            return
-        }
-
-        isStartingRecording = true
-        shouldCancelRecordingStart = false
+        guard permissions.microphoneGranted else { setRecorderIssue(.microphonePermissionRequired); return }
+        let trialTarget = onboarding.beginTrial(at: editor)
+        if canUndoLearnedCorrection { setLearnedNotice() }
         phase = .starting
+        insertionService.corrections.stop()
         statusText = "Starting…"
-        defer {
-            isStartingRecording = false
-            shouldCancelRecordingStart = false
-        }
-
-        microphoneGranted = await requestMicrophoneAccessForRecording()
-        do {
-            try checkRecordingStartCancellation()
-        } catch {
-            finishCancelledRecordingStart()
-            return
-        }
-        guard microphoneGranted else {
-            setRecorderIssue(.microphonePermissionRequired)
-            return
-        }
-
-        var recordingID: UUID?
-        var recorderStarted = false
-        do {
-            try checkRecordingStartCancellation()
-            let switchedInputDevice = prepareInputDeviceForRecording()
-            recordingDuration = 0
-            lastTranscript = ""
-            pendingInsertionTarget = insertionService.captureTargetContext()
-            resetWaveform(active: true)
-            let nextRecordingID = UUID()
-            recordingID = nextRecordingID
-            guard recordingCallbackCoordinator.beginRecording(nextRecordingID) else {
-                throw AudioRecorderService.RecorderError.alreadyRecording
+        let stop = StopSignal()
+        stopSignal = stop
+        if let transcriptionEngine { Task { await transcriptionEngine.warmUpIfIdle() } }
+        dictationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                onboarding.endTrial()
+                dictationTask = nil
+                dictationPasteDispatched = false
+                stopSignal = nil
+                disconnectedStop = nil
+                recordingMicrophoneName = nil
             }
-
-            try await startRecorderWithRecovery(
-                afterSwitchingInputDevice: switchedInputDevice,
-                recordingID: nextRecordingID
-            )
-            recorderStarted = true
-            try checkRecordingStartCancellation()
-            guard recordingCallbackCoordinator.acceptsMeter(for: nextRecordingID) else {
-                recorder.cancel()
-                recorderStarted = false
-                if phase.isErrorPhase { return }
-                throw AudioRecorderService.RecorderError.couldNotStartRecording
-            }
-            statusText = "Listening…"
-            phase = .recording
-        } catch is CancellationError {
-            if recorderStarted { recorder.cancel() }
-            if let recordingID { recordingCallbackCoordinator.abandonRecording(recordingID) }
-            finishCancelledRecordingStart()
-        } catch {
-            if let recordingID { recordingCallbackCoordinator.abandonRecording(recordingID) }
-            handleRecordingStartFailure()
-            let message = (error as? AudioRecorderService.RecorderError)?.errorDescription
-                ?? "Failed to start recording."
-            setRecorderIssue(.recordingStartFailed(message))
+            let pipeline = makeDictation(stop: stop, trialTarget: trialTarget)
+            await finishDictation(pipeline, until: stop, isTrial: trialTarget != nil)
         }
     }
 
+    private func finishDictation(_ dictation: Dictation<TextInsertionService.Result>, until stop: StopSignal,
+                                 isTrial: Bool = false) async {
+        var dictation = dictation
+        var recognitionIssue: RecorderIssue?
+        var noSound = false
+        let id = UUID(), privacyEpoch = recordingPrivacyEpoch
+        let keptAtStart = historyRetention != .never
+        let record = dictation.record
+        dictation.record = { stop in
+            let samples = try await record(stop)
+            if Self.hasAudibleSamples(samples) { return samples }
+            // Bluetooth microphones start with a moment of true silence.
+            noSound = samples.count >= 24_000
+            return []
+        }
+        let transcribe = dictation.transcribe
+        dictation.transcribe = { samples in
+            guard !samples.isEmpty else { return "" }
+            return try await transcribe(samples)
+        }
+        dictation.recognitionFailed = { samples in
+            let canKeep = keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
+            let saved = canKeep && self.saveRecognitionRecording(samples, id: id, at: self.historyClock())
+            if !saved, canKeep {
+                recognitionIssue = .generic("Couldn’t transcribe or save the recording.")
+            } else {
+                recognitionIssue = .recognitionFailed(saved: saved)
+            }
+        }
+        do {
+            guard let insertion = try await dictation.run(until: stop) else {
+                try Task.checkCancellation()
+                if disconnectedStop === stop { setRecorderIssue(.microphoneDisconnected) }
+                else if noSound { setRecorderIssue(.noSound(recordingMicrophoneName ?? "the microphone")) }
+                else { setRecorderIssue(.noSpeechDetected) }
+                return
+            }
+            if Task.isCancelled { returnToIdle(); return }
+            if isTrial, insertion.landing != .landed {
+                setRecorderIssue(.trialDeliveryFailed)
+                return
+            }
+            insertionTargetIcon = insertion.appIcon
+            missedCopyChangeCount = insertion.copiedOriginalAt
+            switch insertion.landing {
+            case .landed, .unknown: statusText = "Pasted"
+            case .copied: statusText = "Copied"
+            case .notLanded: statusText = "Didn't land."
+            }
+            phase = .inserted(insertion.outcome)
+        } catch is CancellationError {
+            returnToIdle()
+        } catch {
+            if Task.isCancelled { returnToIdle() }
+            else if let recognitionIssue { setRecorderIssue(recognitionIssue) }
+            else if let issue = error as? RecorderIssue { setRecorderIssue(issue) }
+            else { setError("Couldn’t finish the dictation.") }
+        }
+    }
+
+    private func makeDictation(stop: StopSignal? = nil,
+                               trialTarget: (() -> NSTextView?)? = nil) -> Dictation<TextInsertionService.Result> {
+        let id = UUID()
+        let privacyEpoch = recordingPrivacyEpoch
+        let keptAtStart = historyRetention != .never
+        let canSend: (() -> Bool)? = trialTarget == nil ? { self.permissions.isAccessibilityTrusted } : nil
+        var audioSeconds = 0.0
+        var transcriptionMs = 0
+        return Dictation(
+            record: { signal in
 #if DEBUG
-    func runRecordingStartCancellationIntegrationCheck() async -> Bool {
-        guard ModelLocator.hasInstalledPhononModel else { return false }
+                if self.trialSpeechFixture != nil {
+                    self.receiveRecorderMeter(level: 0.25, duration: 1, for: signal)
+                    await signal.wait()
+                    return Array(repeating: 0.25, count: 16_000)
+                }
+#endif
+                return try await self.record(until: signal, expandAccessibility: trialTarget == nil)
+            },
+            transcribe: { samples in
+                do {
+                    let hintAt = ContinuousClock.now + .seconds(2)
+                    defer { self.waitingForModel = false }
+                    while self.modelPreparationTask != nil {
+                        if ContinuousClock.now > hintAt { self.waitingForModel = true }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                }
+#if DEBUG
+                if self.modelSetup == .ready, let speech = self.trialSpeechFixture { return try await speech() }
+#endif
+                guard let engine = self.transcriptionEngine else { throw RecorderIssue.modelUnavailable }
+                audioSeconds = Double(samples.count) / AudioRecorderService.targetSampleRate
+                let start = ContinuousClock.now
+                let output = try await engine.transcribe(samples: samples)
+                transcriptionMs = Int(start.duration(to: .now) / .milliseconds(1))
+                return output.text
+            },
+            polish: { polish($0, dictionary: self.wordDictionary) },
+            insert: {
+                let accessibilityOff = RecorderIssue.unsent("Accessibility is off. Text wasn’t sent.")
+                guard canSend?() != false else { throw accessibilityOff }
+                do {
+                    return try await self.insertionService.insert($0, dictionary: self.wordDictionary,
+                        log: self.libraryDirectory == ModelLocator.appSupportDirectory,
+                        timing: (audioSeconds, transcriptionMs, stop?.firedAt),
+                        mayPaste: canSend,
+                        localEditor: trialTarget, onPasteDispatched: {
+                        if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
+                    }, onCorrection: { [weak self] candidates, previous in
+                        self?.observeCorrection(candidates, replacing: previous)
+                    })
+                } catch is RecorderIssue {
+                    if trialTarget != nil { throw RecorderIssue.trialDeliveryFailed }
+                    if canSend?() == false { throw accessibilityOff }
+                    throw RecorderIssue.unsent("Text wasn’t sent.")
+                }
+            },
+            save: { samples, _, text, insertion in
+                if !text.isEmpty {
+                    let retained = keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
+                        && self.historyRetention != .never
+                    if !retained, !Task.isCancelled,
+                       insertion == nil || (insertion?.landing == .notLanded && insertion?.copiedOriginalAt == nil) {
+                        self.recorderRecoveryText = text
+                    }
+                    let entry = TranscriptEntry(
+                        id: id,
+                        text: text,
+                        createdAt: Date(),
+                        duration: Double(samples.count) / AudioRecorderService.targetSampleRate,
+                        outcome: insertion?.outcome ?? .notSent,
+                        insertionTargetName: insertion?.appName,
+                        insertionTargetBundleIdentifier: insertion?.bundleID,
+                        modelName: self.modelDisplayName
+                    )
+                    self.saveDictation(entry, retainingText: retained)
+                    if trialTarget != nil, insertion?.landing == .landed, !Task.isCancelled {
+                        self.onboarding.recordVerifiedDelivery(id: id, retained: retained)
+                    }
+                } else {
+                    self.retryHistoryCleanup()
+                }
+            }
+        )
+    }
 
-        if transcriptionEngine == nil {
-            phase = .loadingModel
-            startModelPreparation()
-            await modelPreparationTask?.value
-        }
+    private static func hasAudibleSamples(_ samples: [Float]) -> Bool {
+        // Skip samples that could not produce a nonzero value in the retained PCM recording.
+        samples.contains { $0.isFinite && abs($0) >= 1.0 / 32_768 }
+    }
 
-        guard transcriptionEngine != nil else { return false }
-
-        microphoneAccessRequestOverrideForTesting = {
-            try? await Task.sleep(for: .milliseconds(500))
+    private func loadDictionary() -> Bool {
+        guard storageReady else { return false }
+        if dictionaryLoaded { return true }
+        do {
+            let state = try wordDictionaryStore.load()
+            wordDictionary = state.entries
+            correctionLearning = state.learning
+            dictionaryLoaded = true
+            dictionaryStorageMessage = nil
             return true
-        }
-        defer { microphoneAccessRequestOverrideForTesting = nil }
-
-        phase = .error(.generic("Earlier test state"))
-        transitionToReady(after: 0.02)
-        let startTask = Task { @MainActor in
-            await self.startRecording()
-        }
-        for _ in 0..<100 where phase != .starting {
-            await Task.yield()
-        }
-        guard phase == .starting else {
-            await startTask.value
+        } catch {
+            dictionaryStorageMessage = "Could not load the dictionary. Changes were not saved."
             return false
         }
+    }
 
-        await toggleRecording()
-        try? await Task.sleep(for: .milliseconds(50))
-        let cancellationStateSurvivedOldReset = phase == .cancellingStart
-        await startTask.value
-        return cancellationStateSurvivedOldReset
-            && phase == .ready
-            && recordingCallbackCoordinator.activeRecordingID == nil
+    private func saveDictionary(_ entries: [WordDictionaryEntry], learning: CorrectionLearning? = nil) -> Bool {
+        let learning = learning ?? correctionLearning
+        do {
+            try wordDictionaryStore.save(.init(entries: entries, learning: learning))
+            wordDictionary = entries
+            correctionLearning = learning
+            dictionaryStorageMessage = nil
+            return true
+        } catch {
+            dictionaryStorageMessage = "Could not save dictionary changes. Try again."
+            return false
+        }
+    }
+
+    @discardableResult
+    func observeCorrection(_ candidates: [CorrectionCandidate], replacing previous: CorrectionLearning.Learned? = nil)
+        -> (CorrectionLearning.Learned?, CorrectionLearning.Counts)? {
+        guard (previous != nil || !candidates.isEmpty), loadDictionary() else { return nil }
+        var learning = correctionLearning, entries = wordDictionary
+        var counts: CorrectionLearning.Counts?
+        if let previous { learning.undo(previous, dictionary: &entries, block: false) }
+        let learned = learning.observe(candidates, at: .now, isKnown: { word in
+            NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
+                                                inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        }, dictionary: &entries, report: { counts = $0 })
+        if previous != nil || learned != nil || (counts?.healed ?? 0) > 0 {
+            guard saveDictionary(entries, learning: learning) else { return nil }
+            if previous != nil || learned != nil { setLearnedNotice(learned) }
+        }
+        return counts.map { (learned, $0) }
+    }
+
+    private func showLearnedNoticeIfReady() {
+        guard canUndoLearnedCorrection, learnedNoticeTask == nil else { return }
+        learnedNoticeTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            self?.setLearnedNotice()
+        }
+    }
+
+    private func setLearnedNotice(_ learned: CorrectionLearning.Learned? = nil) {
+        learnedNoticeTask?.cancel()
+        learnedNoticeTask = nil
+        if learnedNotice !== learned { learnedNotice = learned }
+        showLearnedNoticeIfReady()
+    }
+
+    func undoLearnedCorrection() {
+        guard canUndoLearnedCorrection, let learnedNotice else { return }
+        var learning = correctionLearning
+        var entries = wordDictionary
+        learning.undo(learnedNotice, dictionary: &entries)
+        guard saveDictionary(entries, learning: learning) else { return }
+        insertionService.corrections.didUndo(learnedNotice)
+        setLearnedNotice()
+    }
+
+#if DEBUG
+    func runRecorderInsertionFixture(text: String, trialTarget: (() -> NSTextView?)? = nil) async {
+        await runRecorderRecognitionFixture(samples: Array(repeating: 0.25, count: 16_000), trialTarget: trialTarget) { _ in text }
+    }
+
+    func runRecorderRecognitionFixture(samples: [Float], trialTarget: (() -> NSTextView?)? = nil,
+                                       recognize: @escaping ([Float]) async throws -> String) async {
+        var pipeline = makeDictation(trialTarget: trialTarget)
+        pipeline.record = { _ in samples }
+        pipeline.transcribe = recognize
+        recordingMicrophoneName = audioInput.effectiveInput?.name
+        defer { recordingMicrophoneName = nil }
+        phase = .transcribing
+        await finishDictation(pipeline, until: StopSignal(), isTrial: trialTarget != nil)
+    }
+
+    func finishRecorderCancellationFixture() { returnToIdle() }
+
+    func checkRecorderMeterFixture(firstFrame: (ContinuousClock.Instant) -> Void) {
+        let stop = StopSignal()
+        stopSignal = stop
+        phase = .starting
+        receiveRecorderMeter(level: 1, duration: 10, for: StopSignal())
+        precondition(phase == .starting)
+        let started = ContinuousClock.now
+        receiveRecorderMeter(level: 0.73, duration: 11.98, for: stop)
+        precondition(phase == .recording)
+        firstFrame(started)
+        stopRecording()
+        receiveRecorderMeter(level: 0.95, duration: 12.01, for: stop)
+        precondition(phase == .transcribing && recordingDuration == 11.98)
+        cancelRecording()
+        precondition(phase == .cancellingStart)
+        stopSignal = nil
+        returnToIdle()
+    }
+
+    func showRecorderLearningFixture() {
+        let candidates = corrections(from: "Please call Brynloe today.", to: "Please call Brynlow today.")
+        observeCorrection(candidates)
+        precondition(learnedNotice?.pairs == candidates.map(\.pair) && wordDictionary.contains { $0.text == "Brynlow" })
+    }
+
+    func showRecorderMissFixture(clipboardCount: Int) {
+        missedCopyChangeCount = clipboardCount
+        phase = .inserted(.notLanded)
     }
 
     func runDelayedPhaseResetIntegrationCheck() async -> Bool {
@@ -881,148 +680,168 @@ final class AppController {
         try? await Task.sleep(for: .milliseconds(180))
         return currentErrorWasPreserved && phase == .ready
     }
-
-    func runPendingFinishCancellationIntegrationCheck() -> Bool {
-        let recordingID = UUID()
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("whispermax-cancelled-finish-\(recordingID.uuidString).caf")
-        do {
-            try Data([0x01]).write(to: fileURL)
-        } catch {
-            return false
-        }
-
-        guard recordingCallbackCoordinator.beginRecording(recordingID),
-              recordingCallbackCoordinator.stopRecording(recordingID) else {
-            try? FileManager.default.removeItem(at: fileURL)
-            return false
-        }
-
-        pendingInsertionTarget = nil
-        phase = .transcribing
-        cancelRecording()
-        handleRecordingFinished(
-            from: fileURL,
-            configuration: AudioCaptureConfiguration(
-                recordingID: recordingID,
-                sampleRate: 16_000,
-                channelCount: 1
-            )
-        )
-
-        return !FileManager.default.fileExists(atPath: fileURL.path)
-            && phase == (transcriptionEngine == nil ? .loadingModel : .ready)
-            && recordingCallbackCoordinator.activeRecordingID == nil
-    }
-
-    func runEarlyRecorderErrorIntegrationCheck() -> Bool {
-        let recordingID = UUID()
-        guard recordingCallbackCoordinator.beginRecording(recordingID) else { return false }
-
-        phase = .starting
-        let message = "Synthetic immediate recorder error"
-        handleRecordingError(recordingID: recordingID, message: message)
-        let errorWasHandled = phase == .error(.generic(message))
-            && recordingCallbackCoordinator.activeRecordingID == nil
-
-        phase = transcriptionEngine == nil ? .loadingModel : .ready
-        statusText = idleStatusText
-        return errorWasHandled
-    }
-
-    func runStaleTapBufferIntegrationCheck() -> Bool {
-        recorder.runStaleTapBufferIntegrationCheck()
-    }
 #endif
 
     func stopRecording() {
-        guard phase == .recording else {
-            return
-        }
-
-        guard let recordingID = recordingCallbackCoordinator.activeRecordingID,
-              recordingCallbackCoordinator.stopRecording(recordingID) else {
-            recorder.cancel()
-            handleRecordingStartFailure()
-            setRecorderIssue(.recordingStartFailed("Recording could not be stopped. Try again."))
-            return
-        }
-
+        guard let stopSignal, phase == .recording || (phase == .starting && disconnectedStop === stopSignal) else { return }
+        stopSignal.fire()
         statusText = "Transcribing locally…"
         phase = .transcribing
-        recorder.stop()
+    }
+
+    func dismissRecorderNotice() {
+        guard phase.dismissesRecorderNotice else { return }
+        recorderDidDismiss?()
+        returnToIdle()
+    }
+
+    func prepareTrialRetry() {
+        recorderDidDismiss?()
+        returnToIdle(keepingRecovery: true)
     }
 
     func cancelRecording() {
-        switch phase {
-        case .starting:
-            shouldCancelRecordingStart = true
-            phase = .cancellingStart
-            statusText = "Cancelling…"
-        case .cancellingStart:
-            return
-        case .recording:
-            if let recordingID = recordingCallbackCoordinator.activeRecordingID {
-                recordingCallbackCoordinator.abandonRecording(recordingID)
-            }
-            recorder.cancel()
-            restoreSystemInputAfterRecordingIfNeeded()
-            pendingInsertionTarget = nil
-            recordingDuration = 0
-            resetWaveform(active: false)
-            phase = transcriptionEngine == nil ? .loadingModel : .ready
-            statusText = idleStatusText
-        case .transcribing:
-            if let transcriptionTask {
-                transcriptionTask.cancel()
-            } else if let recordingID = recordingCallbackCoordinator.activeRecordingID,
-                      recordingCallbackCoordinator.cancelPendingFinish(recordingID) {
-                statusText = "Cancelling…"
-            }
-        default:
-            return
+        guard phase.canCancelDictation else { return }
+        phase = .cancellingStart
+        dictationTask?.cancel()
+    }
+
+    func copyRecorderRecovery() {
+        guard let recorderRecoveryText else { return }
+        if insertionService.copyRecovery(recorderRecoveryText) {
+            self.recorderRecoveryText = nil
+            dismissRecorderNotice()
+        } else if case .error(.unsent) = phase {
+            setRecorderIssue(.unsent("Couldn’t copy the transcript."))
         }
     }
 
     func clearHistory() {
-        history.removeAll()
-        saveHistory()
+        guard storageReady else { return }
+        clearHistorySession()
+        pendingClear = !library.clearHistory()
+        historyStorageMessage = nil
+        updateHistoryStorageStatus()
     }
 
-    func setHistoryRetentionLimit(_ limit: HistoryRetentionLimit) {
-        guard historyRetentionLimit != limit else {
-            return
+    func setHistoryRetention(_ retention: HistoryRetention, defaults: UserDefaults? = nil) {
+        guard storageReady else { return }
+        historyRetention = retention
+        (defaults ?? self.defaults).set(retention.rawValue, forKey: "HistoryRetention")
+        discardPendingDeletion()
+        if retention == .never {
+            pendingClear = false
+            recordingPrivacyEpoch = UUID()
+            clearHistorySession()
         }
-
-        historyRetentionLimit = limit
-        historyStore.saveRetentionLimit(limit)
-        saveHistory()
+        retryHistoryCleanup()
     }
 
-    private func loadHistory() {
-        historyRetentionLimit = historyStore.loadRetentionLimit()
-        let loadedHistory = historyStore.load()
-        history = historyStore.pruned(loadedHistory, limit: historyRetentionLimit)
+    private func clearHistorySession() {
+        discardPendingDeletion()
+        recognitionRetryTask?.cancel()
+        recognitionRecoveryMessage = nil
+        recorderRecoveryText = nil
+        switch phase {
+        case .error(.unsent), .inserted(.notLanded), .error(.recognitionFailed(saved: true)): dismissRecorderNotice()
+        default: break
+        }
+        recordingPlayer?.stop()
+        recordingPlayer = nil
+        recordingPlaybackURL = nil
+    }
 
-        if loadedHistory.count != history.count {
-            historyStore.save(history)
+    func retryHistoryCleanup() {
+        guard storageReady else { return }
+        if pendingClear { clearHistory() }
+        else {
+            library.prune(retention: historyRetention)
+            updateHistoryStorageStatus()
         }
     }
 
-    private func saveHistory() {
-        history = historyStore.pruned(history, limit: historyRetentionLimit)
-        historyStore.save(history)
+    func saveDictation(_ entry: TranscriptEntry, now: Date? = nil, retainingText: Bool = true) {
+        guard storageReady else { return }
+        library.append(entry, retention: historyRetention, now: now, retainingText: retainingText)
+        updateHistoryStorageStatus()
     }
 
-    func filteredWordDictionary(matching query: String) -> [WordDictionaryEntry] {
-        let trimmedQuery = normalizedDictionaryTerm(query)
-        guard !trimmedQuery.isEmpty else {
-            return sortedWordDictionary
-        }
+    private func saveRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
+        guard canReadHistory else { return false }
+        let saved = library.keepRecognitionRecording(samples, id: id, at: date)
+        updateHistoryStorageStatus()
+        return saved
+    }
 
-        return sortedWordDictionary.filter {
-            $0.text.localizedCaseInsensitiveContains(trimmedQuery)
+    private var loadedRecognitionRecordings: [RecognitionRecording] = []
+
+    var recognitionRecordings: [RecognitionRecording] {
+        guard canReadHistory else { return [] }
+        guard let historyExpiry, historyExpiry <= historyClock() else { return loadedRecognitionRecordings }
+        return loadedRecognitionRecordings.filter { library.keepsText(createdAt: $0.createdAt) }
+    }
+
+    private func updateRecognitionRecordings() {
+        let recordings = canReadHistory ? library.recognitionRecordings() : []
+        if let url = recordingPlaybackURL,
+           !FileManager.default.fileExists(atPath: url.path) || !canReadHistory {
+            recordingPlayer?.stop()
+            recordingPlayer = nil
+            recordingPlaybackURL = nil
         }
+        if loadedRecognitionRecordings != recordings { loadedRecognitionRecordings = recordings }
+    }
+
+    private func updateHistoryStorageStatus() {
+        loadedHistoryCount = canReadHistory ? library.count : 0
+        historyRevision += 1
+        updateRecognitionRecordings()
+        dailyTotals = library.totals()
+        scheduleHistoryExpiry()
+        let cleanupMessage: String? = if pendingClear { "Could not clear history. History may still be on this Mac." }
+            else if library.cleanupFailed && historyRetention == .never { "History is hidden. Could not finish erasing history and recordings." }
+            else if library.cleanupFailed { "Could not finish history cleanup." }
+            else { nil }
+        let messages = [cleanupMessage, library.appendFailed ? "Could not save the transcript." : nil].compactMap { $0 }
+        historyRetryMessage = messages.isEmpty ? nil : messages.joined(separator: " ")
+    }
+
+    private func scheduleHistoryExpiry() {
+        let deadline = canReadHistory ? library.nextExpiry(alsoKeeping: pendingTranscriptDeletion?.entries ?? []) : nil
+        guard deadline != historyExpiry else { return }
+        historyExpiryTask?.cancel()
+        historyExpiry = deadline
+        historyExpiryTask = deadline.map { deadline in
+            Task { @MainActor [weak self] in
+                guard let delay = self.map({ deadline.timeIntervalSince($0.historyClock()) }) else { return }
+                try? await Task.sleep(for: .seconds(max(0, delay)))
+                guard !Task.isCancelled else { return }
+                self?.refreshHistoryExpiry(clockChanged: true)
+            }
+        }
+    }
+
+    func refreshHistoryExpiry(clockChanged: Bool = false) {
+        guard storageReady, clockChanged || historyExpiry.map({ $0 <= historyClock() }) == true else { return }
+        let deadline = historyExpiry
+        historyExpiryTask?.cancel()
+        historyExpiryTask = nil
+        historyExpiry = nil
+        library.expireHistory(scheduledFor: deadline)
+        _ = discardExpiredUndoEntries()
+        updateHistoryStorageStatus()
+    }
+
+    private func discardExpiredUndoEntries() -> Bool {
+        guard let deletion = pendingTranscriptDeletion else { return false }
+        let kept = deletion.entries.filter { library.keepsText(createdAt: $0.createdAt) }
+        let expired = deletion.count - kept.count
+        guard expired > 0 else { return false }
+        if kept.isEmpty { discardPendingDeletion() }
+        else { pendingTranscriptDeletion?.entries = kept }
+        historyStorageMessage = expired == 1 ? "A deleted transcript expired and can’t be restored."
+            : "\(expired) deleted transcripts expired and can’t be restored."
+        return true
     }
 
     func canAddWordDictionaryEntry(_ rawText: String) -> Bool {
@@ -1047,199 +866,255 @@ final class AppController {
 
     func addWordDictionaryEntry(_ rawText: String) {
         let normalized = normalizedDictionaryTerm(rawText)
-        guard canAddWordDictionaryEntry(normalized) else {
+        guard loadDictionary(), canAddWordDictionaryEntry(normalized) else {
             return
         }
 
-        wordDictionary.append(
-            WordDictionaryEntry(
-                id: UUID(),
-                text: normalized,
-                createdAt: Date()
-            )
+        _ = saveDictionary(wordDictionary + [WordDictionaryEntry(id: UUID(), text: normalized, createdAt: Date())])
+    }
+
+    @discardableResult
+    func updateDictionaryEntry(_ id: UUID, word: String? = nil, forms: [String]? = nil) -> Bool {
+        guard loadDictionary(), let index = wordDictionary.firstIndex(where: { $0.id == id }) else { return false }
+        let entry = wordDictionary[index]
+        let word = word.map(normalizedDictionaryTerm) ?? entry.text
+        guard !word.isEmpty, !wordDictionary.contains(where: {
+            $0.id != id && $0.text.compare(word, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) else { return false }
+        var entries = wordDictionary
+        entries[index] = WordDictionaryEntry(
+            id: id, text: word, createdAt: entry.createdAt,
+            heardAs: forms ?? entry.heardAs, learnedAt: entry.learnedAt, automaticallyAdded: false
         )
-        wordDictionaryStore.save(wordDictionary)
+        var learning = correctionLearning
+        if let forms {
+            for form in entry.heardAs ?? [] where !forms.contains(form) {
+                learning.setBlocked(true, heard: form, preferred: entry.text)
+            }
+            for form in forms where entry.heardAs?.contains(form) != true {
+                learning.setBlocked(false, heard: form, preferred: word)
+            }
+        }
+        return saveDictionary(entries, learning: learning)
+    }
+
+    func fixWord(in entry: TranscriptEntry, range: NSRange, replacement: String) -> String? {
+        let word = normalizedDictionaryTerm(replacement)
+        guard storageReady, !word.isEmpty, let range = Range(range, in: entry.text), !range.isEmpty, library.contains(entry) else {
+            return "This transcript changed. Cancel and select the words again."
+        }
+        guard loadDictionary() else { return "Could not load the dictionary. The transcript was not changed." }
+        var corrected = entry.text
+        corrected.replaceSubrange(range, with: word)
+        var entries = wordDictionary
+        let heard = String(entry.text[range])
+        recordCorrection(word, for: heard, in: &entries, at: Date())
+        var learning = correctionLearning
+        learning.setBlocked(false, heard: heard, preferred: word)
+        guard saveDictionary(entries, learning: learning) else { return "Could not save to Dictionary. The transcript was not changed." }
+        guard library.change(entry, text: corrected) else {
+            return "Saved to Dictionary. Could not update this transcript. Try again."
+        }
+        historyStorageMessage = nil
+        updateHistoryStorageStatus()
+        return nil
+    }
+
+    func playRecognitionRecording(_ recording: RecognitionRecording) {
+        guard canReadHistory, let url = library.recognitionRecordingURL(recording) else {
+            recognitionRecoveryMessage = "This recording is no longer available."
+            updateRecognitionRecordings()
+            return
+        }
+        recordingPlayer?.stop()
+        recordingPlayer = try? AVAudioPlayer(contentsOf: url)
+        recordingPlaybackURL = recordingPlayer?.play() == true ? url : nil
+        recognitionRecoveryMessage = recordingPlaybackURL == url ? nil : "Couldn’t play the recording."
+    }
+
+    func deleteRecognitionRecording(_ recording: RecognitionRecording) {
+        guard canReadHistory else { return }
+        if retryingRecording == recording.id { recognitionRetryTask?.cancel() }
+        recognitionRecoveryMessage = library.deleteRecognitionRecording(recording) ? nil : "Couldn’t delete the recording."
+        updateHistoryStorageStatus()
+    }
+
+    var canRetryRecognition: Bool {
+        !shuttingDown && retryingRecording == nil && dictationTask == nil && !phase.canCancelDictation && phase != .cancellingStart
+    }
+
+    func cancelRecognitionRetry() { recognitionRetryTask?.cancel() }
+
+    func retryRecognition(_ recording: RecognitionRecording) {
+        guard canReadHistory, canRetryRecognition, library.recognitionRecordingURL(recording) != nil else { return }
+        recognitionRecoveryMessage = nil
+        if library.hasPendingRecognitionRetry(recording) {
+            retryHistoryCleanup()
+            return
+        }
+        let recognize: ([Float]) async throws -> String
+#if DEBUG
+        if let retryRecognitionFixture { recognize = retryRecognitionFixture }
+        else if let engine = transcriptionEngine { recognize = { try await engine.transcribe(samples: $0).text } }
+        else { recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."; return }
+#else
+        guard let engine = transcriptionEngine else {
+            recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."
+            return
+        }
+        recognize = { try await engine.transcribe(samples: $0).text }
+#endif
+        retryingRecording = recording.id
+        let isTrial = !onboarding.isComplete
+        var trialTarget: (() -> NSTextView?)?
+        if isTrial {
+            if let editor = onboarding.editor {
+                editor.window?.makeFirstResponder(editor)
+                if onboarding.focusedEditor === editor { trialTarget = onboarding.beginTrial(at: editor) }
+            }
+            guard trialTarget != nil else {
+                retryingRecording = nil
+                recognitionRecoveryMessage = "The trial field isn’t focused. Try again."
+                return
+            }
+        }
+        recognitionRetryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if trialTarget != nil { self.onboarding.endTrial() }
+                self.retryingRecording = nil
+                self.recognitionRetryTask = nil
+            }
+            guard self.canReadHistory, let url = self.library.recognitionRecordingURL(recording) else { return }
+            do {
+                try Task.checkCancellation()
+                let samples = try Self.readRecognitionSamples(at: url)
+                let text = polish(try await recognize(samples), dictionary: self.wordDictionary)
+                try Task.checkCancellation()
+                guard self.library.recognitionRecordingURL(recording) != nil else { return }
+                guard !text.isEmpty else {
+                    self.recognitionRecoveryMessage = "No speech detected. The recording is still saved."
+                    return
+                }
+                if let trialTarget {
+                    let delivery = try? await self.insertionService.insert(text, dictionary: self.wordDictionary,
+                        localEditor: { self.library.recognitionRecordingURL(recording) != nil ? trialTarget() : nil })
+                    try Task.checkCancellation()
+                    guard self.library.recognitionRecordingURL(recording) != nil else { return }
+                    guard delivery?.landing == .landed else {
+                        self.recognitionRecoveryMessage = "Couldn’t put the transcript in the trial field. Try again."
+                        return
+                    }
+                    self.onboarding.recordVerifiedDelivery(id: recording.id, retained: true)
+                }
+                _ = self.library.finishRecognitionRecording(recording, text: text,
+                    duration: Double(samples.count) / AudioRecorderService.targetSampleRate, modelName: self.modelDisplayName)
+                self.updateHistoryStorageStatus()
+            } catch {
+                guard !Task.isCancelled, !(error is CancellationError) else { return }
+                self.recognitionRecoveryMessage = "Couldn’t transcribe. The recording is still saved."
+            }
+        }
+    }
+
+    private static func readRecognitionSamples(at url: URL) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, let capacity = AVAudioFrameCount(exactly: file.length),
+              file.processingFormat.sampleRate == AudioRecorderService.targetSampleRate,
+              file.processingFormat.channelCount == 1,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try file.read(into: buffer)
+        guard let channel = buffer.floatChannelData?.pointee, buffer.frameLength > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
 
     func deleteWordDictionaryEntry(_ entry: WordDictionaryEntry) {
-        wordDictionary.removeAll { $0.id == entry.id }
-        wordDictionaryStore.save(wordDictionary)
+        guard loadDictionary(), let current = wordDictionary.first(where: { $0.id == entry.id }) else { return }
+        var learning = correctionLearning
+        for form in current.heardAs ?? [] { learning.setBlocked(true, heard: form, preferred: current.text) }
+        _ = saveDictionary(wordDictionary.filter { $0.id != entry.id }, learning: learning)
     }
 
     func deleteEntry(_ entry: TranscriptEntry) {
-        history.removeAll { $0.id == entry.id }
-        saveHistory()
-
-        if let pendingTranscriptDeletion {
-            self.pendingTranscriptDeletion = PendingTranscriptDeletion(
-                entries: pendingTranscriptDeletion.entries + [entry]
-            )
-        } else {
-            pendingTranscriptDeletion = PendingTranscriptDeletion(entries: [entry])
+        guard storageReady else { return }
+        guard let deletion = library.delete(entry) else {
+            historyStorageMessage = "Could not delete the transcript. Try again."
+            return
         }
-
+        historyStorageMessage = nil
+        pendingTranscriptDeletion = PendingTranscriptDeletion(entries: (pendingTranscriptDeletion?.entries ?? []) + [deletion])
+        updateHistoryStorageStatus()
         schedulePendingDeletionDismissal()
     }
 
     func undoPendingDeletion() {
-        guard let pendingTranscriptDeletion else {
+        guard storageReady else { return }
+        let expired = discardExpiredUndoEntries()
+        guard let pendingTranscriptDeletion else { scheduleHistoryExpiry(); return }
+        guard library.restore(pendingTranscriptDeletion.entries) else {
+            pendingDeleteResetTask?.cancel()
+            pendingDeleteResetTask = nil
+            self.pendingTranscriptDeletion?.restoreFailed = true
             return
         }
+        if !expired { historyStorageMessage = nil }
+        discardPendingDeletion()
+        updateHistoryStorageStatus()
+    }
 
+    func copy(_ entry: TranscriptEntry) -> Bool {
+        guard !isRender, canReadHistory, library.keepsText(createdAt: entry.createdAt) else { return false }
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(entry.text, forType: .string)
+    }
+
+    /// Pastes the last transcript into the focused app again (Control + Command + V).
+    func pasteLastTranscript() {
+        refreshHistoryExpiry()
+        permissions.refresh()
+        guard canPasteLastTranscript else { return }
+        Task { @MainActor in
+            refreshHistoryExpiry()
+            guard canPasteLastTranscript, permissions.isAccessibilityTrusted, let entry = historyEntry(at: 0) else { return }
+            let trialEditor: (() -> NSTextView?)? = if !onboarding.isComplete {
+                { self.containsHistoryEntry(entry) ? self.onboarding.focusedEditor : nil }
+            } else { nil }
+            _ = try? await insertionService.insert(entry.text, dictionary: wordDictionary, mayPaste: {
+                self.permissions.isAccessibilityTrusted && self.containsHistoryEntry(entry)
+            }, localEditor: trialEditor)
+        }
+    }
+
+    private func discardPendingDeletion() {
         pendingDeleteResetTask?.cancel()
         pendingDeleteResetTask = nil
-        self.pendingTranscriptDeletion = nil
-
-        history.append(contentsOf: pendingTranscriptDeletion.entries)
-        history.sort { $0.createdAt > $1.createdAt }
-        saveHistory()
+        pendingTranscriptDeletion = nil
+        deletionNoticeHeld = false
     }
 
-    func copy(_ entry: TranscriptEntry) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(entry.text, forType: .string)
-    }
-
-    func copyLastTranscript() {
-        guard let transcriptToCopy else {
-            return
-        }
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(transcriptToCopy, forType: .string)
-        setMenuFeedback("Copied last transcript")
-    }
-
-    func reinsert(_ entry: TranscriptEntry) {
-        Task { @MainActor in
-            _ = try? await insertionService.insert(entry.text)
-        }
-    }
-
-    private func configureRecorderCallbacks() {
-        recorder.onMeter = { [weak self] recordingID, level, duration in
-            guard let self,
-                  self.recordingCallbackCoordinator.acceptsMeter(for: recordingID) else { return }
-            self.recordingDuration = duration
-            self.pushWaveform(level: CGFloat(level))
-        }
-
-        recorder.onFinish = { [weak self] url, configuration in
-            guard let self else { return }
-            self.handleRecordingFinished(from: url, configuration: configuration)
-        }
-
-        recorder.onError = { [weak self] recordingID, message in
-            self?.handleRecordingError(recordingID: recordingID, message: message)
-        }
-    }
-
-    private func handleRecordingFinished(from url: URL, configuration: AudioCaptureConfiguration) {
-        let recordingID = configuration.recordingID
-        switch recordingCallbackCoordinator.finishRecording(recordingID) {
-        case .stale:
-            try? FileManager.default.removeItem(at: url)
-        case .discard:
-            try? FileManager.default.removeItem(at: url)
-            finishCancelledPendingRecording()
-        case .transcribe:
-            transcriptionTask = Task { @MainActor [weak self] in
-                await self?.transcribeAndInsert(from: url, audioConfiguration: configuration)
-            }
-        }
-    }
-
-    private func handleRecordingError(recordingID: UUID, message: String) {
-        switch recordingCallbackCoordinator.failRecording(recordingID) {
-        case .stale:
-            return
-        case .cancelled:
-            finishCancelledPendingRecording()
-        case .present:
-            pendingInsertionTarget = nil
-            restoreSystemInputAfterRecordingIfNeeded()
-            setError(message)
-        }
-    }
-
-    private func finishCancelledPendingRecording() {
-        restoreSystemInputAfterRecordingIfNeeded()
-        pendingInsertionTarget = nil
-        recordingDuration = 0
-        resetWaveform(active: false)
-        phase = transcriptionEngine == nil ? .loadingModel : .ready
-        statusText = idleStatusText
-    }
-
-    private func configureInputDeviceObservation() {
-        inputDeviceService.startObserving { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.refreshInputDevices()
-            }
-        }
-    }
-
-    private func configurePermissionObservation() {
-        accessibilityNotificationObserver = DistributedNotificationCenter.default().addObserver(
-            forName: NSNotification.Name("com.apple.accessibility.api"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.syncPermissionState()
-            }
-        }
-    }
-
-    private func configureUpdateObservation() {
-        updateController.onStateChange = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.syncUpdateState()
-            }
-        }
-    }
-
-    private func startPermissionMonitoring() {
-        guard permissionMonitorTask == nil else {
-            return
-        }
-
-        permissionMonitorTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                self.syncPermissionState()
-
-                let isBoostActive = (self.permissionMonitorBoostUntil ?? .distantPast) > Date()
-                let intervalMilliseconds: UInt64 = (isBoostActive || !self.microphoneGranted) ? 350 : 1500
-                try? await Task.sleep(for: .milliseconds(intervalMilliseconds))
-            }
-        }
-    }
-
-    private func boostPermissionMonitoring(for duration: TimeInterval) {
-        let nextDeadline = Date().addingTimeInterval(duration)
-        if let existingDeadline = permissionMonitorBoostUntil, existingDeadline > nextDeadline {
-            return
-        }
-
-        permissionMonitorBoostUntil = nextDeadline
-    }
-
-    private func syncUpdateState() {
-        canCheckForUpdates = updateController.canCheckForUpdates
-        availableUpdate = updateController.availableUpdate
+    func holdDeletionNotice(_ held: Bool) {
+        guard pendingTranscriptDeletion != nil, held != deletionNoticeHeld else { return }
+        deletionNoticeHeld = held
+        guard pendingDeleteResetTask != nil else { return } // A failed restore stays available for Retry.
+        if held { pendingDeleteResetTask?.cancel() }
+        else { schedulePendingDeletionDismissal() }
     }
 
     private func schedulePendingDeletionDismissal() {
         pendingDeleteResetTask?.cancel()
         pendingDeleteResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(4.25))
+            guard self?.deletionNoticeHeld == false else { return }
+            try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled else {
                 return
             }
 
-            self?.pendingTranscriptDeletion = nil
-            self?.pendingDeleteResetTask = nil
+            self?.discardPendingDeletion()
+            self?.scheduleHistoryExpiry()
         }
     }
 
@@ -1252,659 +1127,244 @@ final class AppController {
         .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var preferredTranscriptionTerms: [String] {
-        wordDictionary.map(\.text)
-    }
-
-    private func prepareInputDeviceForRecording() -> Bool {
-        refreshInputDevices()
-        preRecordingSystemDefaultInputDeviceID = nil
-        recordingPinnedDeviceID = nil
-
-        guard let preferredPinnedInput else {
-            return false
-        }
-
-        guard let pinnedDevice = preferredPinnedInput.resolvedDevice(in: inputDevices) else {
-            setMenuFeedback("\(preferredPinnedInput.name) unavailable. Using System Default")
-            return false
-        }
-
-        let pinnedDeviceID = pinnedDevice.audioObjectID
-
-        recordingPinnedDeviceID = pinnedDeviceID
-
-        guard defaultInputDeviceID != pinnedDeviceID else {
-            return false
-        }
-
-        let originalDefaultInputDeviceID = defaultInputDeviceID
-
-        do {
-            try inputDeviceService.setDefaultInputDevice(pinnedDeviceID)
-            preRecordingSystemDefaultInputDeviceID = originalDefaultInputDeviceID
-            refreshInputDevices()
-            return true
-        } catch {
-            recordingPinnedDeviceID = nil
-            setMenuFeedback("Couldn’t switch to \(preferredPinnedInput.name). Using System Default")
-            return false
-        }
-    }
-
-    private func startRecorderWithRecovery(
-        afterSwitchingInputDevice switchedInputDevice: Bool,
-        recordingID: UUID
-    ) async throws {
-        try checkRecordingStartCancellation()
-        if switchedInputDevice {
-            try await Task.sleep(for: .milliseconds(220))
-            try checkRecordingStartCancellation()
-            refreshInputDevices()
-        }
-
-        var retryDelayMilliseconds = switchedInputDevice ? 180 : 120
-        var lastError: Error?
-
-        for attempt in 0..<3 {
-            try checkRecordingStartCancellation()
-            do {
-                try recorder.start(recordingID: recordingID)
-                return
-            } catch let recorderError as AudioRecorderService.RecorderError {
-                lastError = recorderError
-                NSLog("Recorder start attempt %d failed: %@", attempt + 1, recorderError.logDescription)
-
-                if case .alreadyRecording = recorderError {
-                    throw recorderError
-                }
-
-                guard attempt < 2 else {
-                    throw recorderError
-                }
-
-                refreshInputDevices()
-                try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
-                try checkRecordingStartCancellation()
-                retryDelayMilliseconds *= 2
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
-                NSLog("Recorder start attempt %d failed with unexpected error: %@", attempt + 1, error.localizedDescription)
-
-                guard attempt < 2 else {
-                    throw error
-                }
-
-                refreshInputDevices()
-                try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
-                try checkRecordingStartCancellation()
-                retryDelayMilliseconds *= 2
-            }
-        }
-
-        throw lastError ?? AudioRecorderService.RecorderError.couldNotStartRecording
-    }
-
-    private func checkRecordingStartCancellation() throws {
+    private func record(until stop: StopSignal, expandAccessibility: Bool) async throws -> [Float] {
+        let authorized = await permissions.authorizeRecording()
         try Task.checkCancellation()
-        if shouldCancelRecordingStart {
+        guard authorized else { throw RecorderIssue.microphonePermissionRequired }
+
+        recordingDuration = 0
+        if expandAccessibility { insertionService.wakeFrontmostApp() }
+        waveformLevels = [0]
+        let recorder = try await startRecorderWithRecovery(until: stop)
+
+        await stop.wait()
+        if Task.isCancelled {
+            recorder.cancel()
             throw CancellationError()
         }
+
+        let samples = recorder.stop()
+        if samples.isEmpty, disconnectedStop === stop { throw RecorderIssue.microphoneDisconnected }
+        return samples
     }
 
-    private func finishCancelledRecordingStart() {
-        handleRecordingStartFailure()
-        recordingDuration = 0
-        resetWaveform(active: false)
-        phase = transcriptionEngine == nil ? .loadingModel : .ready
-        statusText = idleStatusText
-    }
+    private func startRecorderWithRecovery(until stop: StopSignal) async throws -> AudioRecorderService {
+        var attempt = 0
+        var retryDelayMilliseconds = 120
 
-    private func requestMicrophoneAccessForRecording() async -> Bool {
-#if DEBUG
-        if let microphoneAccessRequestOverrideForTesting {
-            return await microphoneAccessRequestOverrideForTesting()
-        }
-#endif
-        return await permissionsManager.requestMicrophoneAccess()
-    }
-
-    private func restoreSystemInputAfterRecordingIfNeeded() {
-        guard let preRecordingSystemDefaultInputDeviceID else {
-            recordingPinnedDeviceID = nil
-            return
-        }
-
-        defer {
-            self.preRecordingSystemDefaultInputDeviceID = nil
-            self.recordingPinnedDeviceID = nil
-        }
-
-        refreshInputDevices()
-
-        guard let recordingPinnedDeviceID else {
-            return
-        }
-
-        guard defaultInputDeviceID == recordingPinnedDeviceID else {
-            return
-        }
-
-        guard inputDevices.contains(where: { $0.audioObjectID == preRecordingSystemDefaultInputDeviceID }) else {
-            return
-        }
-
-        do {
-            try inputDeviceService.setDefaultInputDevice(preRecordingSystemDefaultInputDeviceID)
-            refreshInputDevices()
-        } catch {
-            // If restoration fails, preserve recording behavior rather than surfacing a blocking error.
-        }
-    }
-
-    private func preloadModel() async {
-        guard ModelLocator.hasInstalledPhononModel else {
-            enterModelRepairMode()
-            startModelSetup()
-            return
-        }
-
-        modelPath = ModelLocator.phononModelURL.path
-        modelDisplayName = "Phonon-2"
-        let engine = PhononCoreMLEngine(modelURL: ModelLocator.phononModelURL)
-        transcriptionEngine = engine
-
-        do {
-            let startedAt = Date.timeIntervalSinceReferenceDate
-            try await engine.prepare()
-            guard await speechActivityService.prepare() else {
-                await engine.shutdown()
-                transcriptionEngine = nil
-                showModelPreparationError(RecorderIssue.speechDetectionUnavailable.statusMessage)
-                return
+        while true {
+            try Task.checkCancellation()
+            let deviceID = audioInput.prepareForRecording()
+            let microphoneName = audioInput.effectiveInput?.name
+            let recorder = AudioRecorderService(
+                deviceID: deviceID,
+                onDeviceLost: { [weak self] in self?.recorderDeviceLost(for: stop) }
+            ) { [weak self] level, duration in
+                self?.receiveRecorderMeter(level: CGFloat(level), duration: duration, for: stop)
             }
-            let elapsedMilliseconds = (Date.timeIntervalSinceReferenceDate - startedAt) * 1_000
-            NSLog("WhisperMax ASR model ready: %@ %.0f ms", modelDisplayName, elapsedMilliseconds)
-            modelPreparationError = nil
-            phase = .ready
-            statusText = idleStatusText
+            do {
+                try await recorder.start(until: stop)
+                recordingMicrophoneName = microphoneName
+                return recorder
+            } catch {
+                if error is CancellationError { throw error }
+                try Task.checkCancellation()
+                if disconnectedStop === stop { throw RecorderIssue.microphoneDisconnected }
+
+                if let recorderError = error as? AudioRecorderService.RecorderError {
+                    NSLog("Recorder start attempt %d failed: %@", attempt + 1, recorderError.logDescription)
+                } else {
+                    NSLog("Recorder start attempt %d failed with unexpected error: %@", attempt + 1, error.localizedDescription)
+                }
+
+                guard attempt < 2 else { throw RecorderIssue.recordingStartFailed }
+
+                audioInput.refresh()
+                try await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
+                retryDelayMilliseconds *= 2
+                attempt += 1
+            }
+        }
+    }
+
+    private func warmModel(at url: URL) async throws -> FluidSpeechProEngine {
+        let engine = FluidSpeechProEngine(modelURL: url)
+        let startedAt = ContinuousClock.now
+        do {
+            try await engine.prepare()
+            try Task.checkCancellation()
         } catch {
             await engine.shutdown()
-            transcriptionEngine = nil
-            guard !Task.isCancelled else { return }
-            showModelPreparationError("Failed to prepare the local Phonon model: \(error.localizedDescription)")
+            throw error
         }
+        NSLog("WhisperMax ASR model ready: %@ %.0f ms", modelDisplayName, (ContinuousClock.now - startedAt) / .milliseconds(1))
+        return engine
+    }
+
+    private func prepareInitialModel() async throws {
+        transcriptionEngine = try await ModelLocator.prepareModel(
+            in: ModelLocator.modelsDirectory,
+            verify: { try await FluidSpeechProModelPackage.publicPack(in: $0).verifiedInstallation() },
+            warm: { try await self.warmModel(at: $0) },
+            downloadAndWarm: {
+                let package = try FluidSpeechProModelPackage.publicPack(in: $0)
+                return try await self.warmModel(at: self.downloadModel(package))
+            }
+        )
+    }
+
+    private func downloadModel(_ package: FluidSpeechProModelPackage) async throws -> URL {
+        let (updates, progress) = AsyncStream<FluidSpeechProModelPackage.Progress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let display = Task { @MainActor [weak self] in
+            for await update in updates {
+                guard !Task.isCancelled else { return }
+                self?.modelDownload = update
+            }
+        }
+        defer {
+            progress.finish()
+            display.cancel()
+            modelDownload = nil
+        }
+        return try await package.install { progress.yield($0) }
+    }
+
+    private func setModelFailure(_ error: Error) {
+        let terminal = (error as? ModelLocator.ModelPreparationFailure)?.terminal ?? error
+        let failure = terminal as? FluidSpeechProModelPackage.Failure
+        modelFailure = failure?.errorDescription ?? "Couldn’t prepare the speech model. Try again."
+        NSLog("WhisperMax could not prepare the speech model: %@", error.localizedDescription)
     }
 
     func retryModelPreparation() {
-        guard modelPreparationError != nil, modelPreparationTask == nil else { return }
-        modelPreparationError = nil
-        phase = .loadingModel
-        statusText = "Checking local model…"
-        let modelURL = ModelLocator.phononModelURL
-        modelPreparationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.modelPreparationTask = nil }
-
-            let isValid = await Task.detached(priority: .userInitiated) {
-                PhononModelPackage.isValidInstallation(at: modelURL)
-            }.value
-            guard !Task.isCancelled else { return }
-
-            guard isValid else {
-                requiresModelDownloadRepair = true
-                enterModelRepairMode()
-                startModelSetup(forceDownload: true)
-                return
-            }
-
-            await preloadModel()
+        if modelSetup == .missing || modelSetup == .failed {
+            if !storageReady, !loadLaunchState() { return }
+            startModelPreparation()
         }
     }
 
-    private func showModelPreparationError(_ message: String) {
-        modelPreparationError = message
-        phase = .loadingModel
-        statusText = message
-    }
+#if DEBUG
+    var trialSpeechFixture: (() async throws -> String)?
+    var retryRecognitionFixture: (([Float]) async throws -> String)?
+    func waitForRecognitionRetryFixture() async { await recognitionRetryTask?.value }
+    var prepareModelFixture: (@MainActor ((FluidSpeechProModelPackage.Progress) -> Void) async throws -> Bool)?
+#endif
 
     private func startModelPreparation() {
-        guard modelPreparationTask == nil, transcriptionEngine == nil else { return }
+        guard storageReady, modelPreparationTask == nil, modelSetup != .ready else { return }
+        modelFailure = nil
+        modelSetup = .preparing
+        if isRender {
+#if DEBUG
+            guard prepareModelFixture != nil else { return }
+#else
+            return
+#endif
+        }
 
         modelPreparationTask = Task { @MainActor [weak self] in
-            await self?.preloadModel()
-            self?.modelPreparationTask = nil
+            guard let self else { return }
+            defer {
+                modelDownload = nil
+                modelPreparationTask = nil
+            }
+
+            do {
+                var prepared = true
+#if DEBUG
+                if let prepareModelFixture { prepared = try await prepareModelFixture { modelDownload = $0 } }
+                else { try await prepareInitialModel() }
+#else
+                try await prepareInitialModel()
+#endif
+                guard !Task.isCancelled else { return }
+                modelSetup = prepared ? .ready : .missing
+            } catch {
+                guard !Task.isCancelled else { return }
+                modelSetup = .failed
+                setModelFailure(error)
+            }
         }
     }
 
-    func shutdownTranscriptionEngine() {
-        guard let engine = transcriptionEngine else { return }
-        transcriptionTask?.cancel()
-        transcriptionEngine = nil
-        let activeTranscription = transcriptionTask
-        let shutdownID = UUID()
-        let shutdownTask = Task { @MainActor in
-            if let activeTranscription {
-                await activeTranscription.value
-            }
-            await engine.shutdown()
-        }
-        transcriptionShutdown = (shutdownID, shutdownTask)
+    func beginShutdown() {
+        shuttingDown = true
+        insertionService.beginShutdown()
+        if !dictationPasteDispatched { cancelRecording() }
     }
 
     func shutdownTranscriptionEngineAndWait() async {
-        let engineBeingPrepared = transcriptionEngine
+        beginShutdown()
         modelPreparationTask?.cancel()
-        if let modelPreparationTask {
-            await modelPreparationTask.value
-            self.modelPreparationTask = nil
-        }
-
-        transcriptionTask?.cancel()
-        if let transcriptionTask {
-            await transcriptionTask.value
-            self.transcriptionTask = nil
-        }
-
-        if let shutdown = transcriptionShutdown {
-            await shutdown.task.value
-            if transcriptionShutdown?.id == shutdown.id {
-                transcriptionShutdown = nil
-            }
-        }
-
-        guard let engine = transcriptionEngine ?? engineBeingPrepared else { return }
+        await modelPreparationTask?.value
+        if !dictationPasteDispatched { dictationTask?.cancel() }
+        await dictationTask?.value
+        recognitionRetryTask?.cancel()
+        await recognitionRetryTask?.value
+        let engine = transcriptionEngine
         transcriptionEngine = nil
-        await engine.shutdown()
+        await engine?.shutdown()
+        await insertionService.settleClipboardForShutdown()
     }
 
-    private func requestInitialPermissionsIfNeeded() async {
-        if permissionsManager.microphoneAuthorizationStatus == .notDetermined {
-            microphoneGranted = await permissionsManager.requestMicrophoneAccess()
-        } else {
-            microphoneGranted = permissionsManager.isMicrophoneGranted
+    private func receiveRecorderMeter(level: CGFloat, duration: TimeInterval, for stop: StopSignal) {
+        guard stopSignal === stop, stop.firedAt == nil, phase == .starting || phase == .recording else { return }
+        recordingDuration = duration
+        waveformLevels = [log1p(9 * max(0, min(level, 1))) / log(10)]
+        if phase == .starting {
+            statusText = "Listening…"
+            phase = .recording
         }
-
-        refreshPermissions()
-    }
-
-    private func transcribeAndInsert(
-        from url: URL,
-        audioConfiguration: AudioCaptureConfiguration
-    ) async {
-        defer {
-            let wasCancelled = Task.isCancelled
-            try? FileManager.default.removeItem(at: url)
-            restoreSystemInputAfterRecordingIfNeeded()
-            pendingInsertionTarget = nil
-            transcriptionTask = nil
-            if wasCancelled {
-                phase = transcriptionEngine == nil ? .loadingModel : .ready
-                statusText = idleStatusText
-                recordingDuration = 0
-                resetWaveform(active: false)
-            }
-        }
-
-        guard let transcriptionEngine else {
-            captureDebugRecording(
-                from: url,
-                audioConfiguration: audioConfiguration,
-                result: .error,
-                transcript: nil,
-                insertionMethod: nil,
-                issueMessage: nil,
-                errorMessage: "The local speech model is not ready.",
-                diagnostics: nil,
-                chunks: [],
-                transcriptionPasses: []
-            )
-            setError("The local speech model is not ready.")
-            return
-        }
-
-        do {
-            let diagnostics = try await speechActivityService.analyzeSpeech(from: url)
-            try Task.checkCancellation()
-            let debugChunkPlans: [DebugRecordingChunkPlan] = []
-
-            guard diagnostics.mode != .bypass else {
-                let issue = RecorderIssue.speechDetectionUnavailable
-                captureDebugRecording(
-                    from: url,
-                    audioConfiguration: audioConfiguration,
-                    result: .error,
-                    transcript: nil,
-                    insertionMethod: nil,
-                    issueMessage: issue.statusMessage,
-                    errorMessage: nil,
-                    diagnostics: diagnostics,
-                    chunks: debugChunkPlans,
-                    transcriptionPasses: []
-                )
-                setRecorderIssue(issue)
-                return
-            }
-
-            let hasDetectedSpeech = diagnostics.speechRegions.contains(where: {
-                $0.maxProbability >= SpeechGate.minimumPeakProbability
-            })
-            guard hasDetectedSpeech else {
-                captureDebugRecording(
-                    from: url,
-                    audioConfiguration: audioConfiguration,
-                    result: .noSpeech,
-                    transcript: nil,
-                    insertionMethod: nil,
-                    issueMessage: RecorderIssue.noSpeechDetected.statusMessage,
-                    errorMessage: nil,
-                    diagnostics: diagnostics,
-                    chunks: debugChunkPlans,
-                    transcriptionPasses: []
-                )
-                setNoSpeechDetected()
-                return
-            }
-
-            let output = try await transcriptionEngine.transcribe(url: url)
-            NSLog("WhisperMax ASR warm inference: %@ %.0f ms", modelDisplayName, output.inferenceDuration * 1_000)
-
-            let cleanedTranscript = TranscriptFormatter.normalize(
-                output.text,
-                preferredTerms: preferredTranscriptionTerms
-            )
-            guard !cleanedTranscript.isEmpty else {
-                captureDebugRecording(
-                    from: url,
-                    audioConfiguration: audioConfiguration,
-                    result: .noSpeech,
-                    transcript: nil,
-                    insertionMethod: nil,
-                    issueMessage: RecorderIssue.noSpeechDetected.statusMessage,
-                    errorMessage: nil,
-                    diagnostics: diagnostics,
-                    chunks: debugChunkPlans,
-                    transcriptionPasses: []
-                )
-                setNoSpeechDetected()
-                return
-            }
-
-            let transcriptionPasses = [DebugRecordingTranscriptionPass(
-                index: 0,
-                accepted: true,
-                transcript: cleanedTranscript,
-                selectedDuration: diagnostics.originalDuration
-            )]
-
-            try Task.checkCancellation()
-            let insertionMethod = try await insertionService.insert(cleanedTranscript, target: pendingInsertionTarget)
-            try Task.checkCancellation()
-            lastTranscript = cleanedTranscript
-            let storesInsertionTarget = insertionMethod != .copied
-            let audioDuration = diagnostics.originalDuration
-
-            let entry = TranscriptEntry(
-                id: UUID(),
-                text: cleanedTranscript,
-                createdAt: Date(),
-                duration: audioDuration,
-                insertionMethod: insertionMethod,
-                insertionTargetName: storesInsertionTarget ? pendingInsertionTarget?.displayName : nil,
-                insertionTargetBundleIdentifier: storesInsertionTarget ? pendingInsertionTarget?.bundleIdentifier : nil,
-                modelName: modelDisplayName
-            )
-
-            history.insert(entry, at: 0)
-            saveHistory()
-
-            if let startedAt = transcribingAnimationStartTime {
-                let elapsedMilliseconds = (Date.timeIntervalSinceReferenceDate - startedAt) * 1_000
-                NSLog("WhisperMax ASR stop-to-insert: %@ %.0f ms", modelDisplayName, elapsedMilliseconds)
-            }
-
-            switch insertionMethod {
-            case .accessibility, .clipboard:
-                statusText = insertionStatusText(verb: "Pasted", target: pendingInsertionTarget)
-            case .copied:
-                statusText = "Copied to clipboard."
-            }
-            captureDebugRecording(
-                from: url,
-                audioConfiguration: audioConfiguration,
-                result: debugCaptureResult(for: insertionMethod),
-                transcript: cleanedTranscript,
-                insertionMethod: insertionMethod,
-                issueMessage: nil,
-                errorMessage: nil,
-                diagnostics: diagnostics,
-                chunks: debugChunkPlans,
-                transcriptionPasses: transcriptionPasses
-            )
-            insertionTargetName = insertionMethod == .copied ? nil : pendingInsertionTarget?.displayName
-            insertionTargetIcon = insertionMethod == .copied ? nil : pendingInsertionTarget?.icon
-            phase = .inserted(insertionMethod)
-            transitionToReady(after: 0.9)
-        } catch {
-            guard !Task.isCancelled else { return }
-            captureDebugRecording(
-                from: url,
-                audioConfiguration: audioConfiguration,
-                result: .error,
-                transcript: nil,
-                insertionMethod: nil,
-                issueMessage: nil,
-                errorMessage: error.localizedDescription,
-                diagnostics: nil,
-                chunks: [],
-                transcriptionPasses: []
-            )
-            setError(error.localizedDescription)
-        }
-    }
-
-    private func pushWaveform(level: CGFloat) {
-        let clampedLevel = max(0, min(level, 1.0))
-        let previous = waveformLevels.last ?? WaveformHistory.activeFloor
-        let gatedLevel = clampedLevel < 0.015 ? 0 : clampedLevel
-        let responsiveness: CGFloat = gatedLevel > previous ? 0.34 : 0.20
-        let smoothedLevel = previous + (gatedLevel - previous) * responsiveness
-        waveformLevels.append(smoothedLevel)
-        if waveformLevels.count > WaveformHistory.sampleCount {
-            waveformLevels.removeFirst(waveformLevels.count - WaveformHistory.sampleCount)
-        }
-    }
-
-    private func resetWaveform(active: Bool) {
-        waveformLevels = Array(
-            repeating: active ? WaveformHistory.activeFloor : WaveformHistory.idleFloor,
-            count: WaveformHistory.sampleCount
-        )
+        recorderMeterDidChange?()
     }
 
     private func setError(_ message: String) {
         setRecorderIssue(.generic(message))
     }
 
-    private func setNoSpeechDetected() {
-        setRecorderIssue(.noSpeechDetected)
-    }
-
-    private func handleRecordingStartFailure() {
-        restoreSystemInputAfterRecordingIfNeeded()
-        pendingInsertionTarget = nil
+    private func recorderDeviceLost(for stop: StopSignal) {
+        guard stopSignal === stop, stop.firedAt == nil, phase == .starting || phase == .recording else { return }
+        disconnectedStop = stop
+        stopRecording()
     }
 
     private func setRecorderIssue(_ issue: RecorderIssue) {
         statusText = issue.statusMessage
         phase = .error(issue)
-        recordingDuration = 0
-        resetWaveform(active: false)
-        transitionToReady(after: issue.autoDismissDelay)
     }
 
     private func transitionToReady(after delay: TimeInterval) {
         pendingPhaseResetTask?.cancel()
         pendingPhaseResetTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(delay))
-            } catch {
-                return
-            }
-
-            guard let self else { return }
-            guard self.phase != .starting,
-                  self.phase != .cancellingStart,
-                  self.phase != .recording,
-                  self.phase != .transcribing else {
-                return
-            }
-
-            self.phase = self.transcriptionEngine == nil ? .loadingModel : .ready
-            self.statusText = self.idleStatusText
-            self.insertionTargetName = nil
-            self.insertionTargetIcon = nil
-            self.recordingDuration = 0
-            self.resetWaveform(active: false)
-            self.pendingPhaseResetTask = nil
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.returnToIdle()
         }
     }
 
-    private func insertionStatusText(verb: String, target: InsertionTargetContext?) -> String {
-        guard let displayName = target?.displayName, !displayName.isEmpty else {
-            return "\(verb) into your app."
-        }
-
-        return "\(verb) into \(displayName)."
+    private func returnToIdle(keepingRecovery: Bool = false) {
+        if !keepingRecovery { recorderRecoveryText = nil }
+        statusText = idleStatusText
+        insertionTargetIcon = nil
+        missedCopyChangeCount = nil
+        recordingDuration = 0
+        waveformLevels = [0]
+        phase = .ready
     }
 
     private var idleStatusText: String {
-        if !microphoneGranted {
-            return "Grant microphone access to start dictation."
-        }
-
-        return transcriptionEngine == nil ? "Loading local model..." : "Ready when you are"
+        permissions.microphoneGranted ? "Ready when you are" : "Grant microphone access to start dictation."
     }
 
-    private func syncPermissionState() {
-        microphonePermissionState = permissionsManager.microphonePermissionState
-        accessibilityGranted = permissionsManager.isAccessibilityGranted
-        microphoneGranted = permissionsManager.isMicrophoneGranted
+    private func permissionsDidRefresh(hadMicrophone: Bool, hadAccessibility: Bool) {
+        if hadMicrophone, hadAccessibility, modelSetup == .ready, !onboarding.isReady { shortcutScopeDidChange?() }
+        if hadAccessibility != permissions.accessibilityGranted { hotkeyConfigurationDidChange?() }
 
-        guard phase != .recording, phase != .transcribing else {
+        if (permissions.microphoneGranted && phase == .error(.microphonePermissionRequired))
+            || (permissions.accessibilityGranted && phase == .error(.accessibilityPermissionRequired)) { dismissRecorderNotice() }
+        guard phase != .recording, phase != .transcribing, !phase.isInsertedPhase, !phase.dismissesRecorderNotice else {
             return
         }
 
         statusText = idleStatusText
     }
-
-    private func setMenuFeedback(_ message: String) {
-        menuFeedbackResetTask?.cancel()
-        menuFeedbackMessage = message
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-
-        menuFeedbackResetTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.2))
-            guard !Task.isCancelled else {
-                return
-            }
-
-            await MainActor.run {
-                guard let self else { return }
-                self.menuFeedbackMessage = nil
-            }
-        }
-    }
-
-    private var hasUsableModelAvailable: Bool {
-        ModelLocator.hasInstalledPhononModel
-    }
-
-    private func beginModelDownload() {
-        modelSetupState = .downloading(0)
-    }
-
-    private func markModelSetupReady() {
-        modelDownloader = nil
-        requiresModelDownloadRepair = false
-        try? FileManager.default.removeItem(at: ModelLocator.phononDownloadResumeDataURL)
-        try? FileManager.default.removeItem(at: ModelLocator.phononDownloadResumeAssetURL)
-        modelSetupState = .ready
-        startModelPreparation()
-    }
-
-    private func enterModelRepairMode() {
-        hasCompletedOnboarding = false
-        onboardingMode = .modelRepair
-        onboardingStep = .download
-        modelSetupState = .idle
-        modelPreparationError = nil
-        shutdownTranscriptionEngine()
-        modelPath = ""
-        phase = .loadingModel
-        statusText = "Speech model needs to be set up again."
-    }
-
-    private func migratePinnedInputPreferenceIfNeeded() {
-        guard case .pinned(let pinnedPreference) = inputPreference,
-              pinnedPreference.needsUIDMigration,
-              let resolvedDevice = pinnedPreference.resolvedDevice(in: inputDevices)
-        else {
-            return
-        }
-
-        let migratedPreference = PinnedAudioInputPreference(device: resolvedDevice)
-        inputPreference = .pinned(migratedPreference)
-        inputPreferenceStore.save(inputPreference)
-    }
-
-    private var transcriptToCopy: String? {
-        let trimmedLastTranscript = lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedLastTranscript.isEmpty {
-            return trimmedLastTranscript
-        }
-
-        return history.first?.text
-    }
-
-    private func debugCaptureResult(for insertionMethod: InsertionMethod) -> DebugRecordingCaptureResult {
-        switch insertionMethod {
-        case .accessibility:
-            return .inserted
-        case .clipboard:
-            return .clipboard
-        case .copied:
-            return .copied
-        }
-    }
-
-    private func captureDebugRecording(
-        from audioURL: URL,
-        audioConfiguration: AudioCaptureConfiguration,
-        result: DebugRecordingCaptureResult,
-        transcript: String?,
-        insertionMethod: InsertionMethod?,
-        issueMessage: String?,
-        errorMessage: String?,
-        diagnostics: SpeechActivityDiagnostics?,
-        chunks: [DebugRecordingChunkPlan],
-        transcriptionPasses: [DebugRecordingTranscriptionPass]
-    ) {
-        debugRecordingStore.capture(
-            audioURL: audioURL,
-            recordingDuration: diagnostics?.originalDuration ?? recordingDuration,
-            result: result,
-            transcript: transcript,
-            insertionMethod: insertionMethod,
-            issueMessage: issueMessage,
-            errorMessage: errorMessage,
-            audioConfiguration: audioConfiguration,
-            diagnostics: diagnostics,
-            chunks: chunks,
-            transcriptionPasses: transcriptionPasses
-        )
-    }
-
 }

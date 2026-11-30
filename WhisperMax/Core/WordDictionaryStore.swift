@@ -1,12 +1,19 @@
+import Engine
 import Foundation
 
-struct WordDictionaryEntry: Identifiable, Codable, Hashable {
-    let id: UUID
-    let text: String
-    let createdAt: Date
-}
-
 final class WordDictionaryStore {
+    struct State: Codable {
+        var entries: [WordDictionaryEntry] = []
+        var learning = CorrectionLearning()
+    }
+
+    private let directory: URL
+    private var dictionaryURL: URL { directory.appendingPathComponent(ModelLocator.wordDictionaryFileURL.lastPathComponent) }
+
+    init(directory: URL) {
+        self.directory = directory
+    }
+
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -20,23 +27,15 @@ final class WordDictionaryStore {
         return decoder
     }()
 
-    func load() -> [WordDictionaryEntry] {
-        do {
-            try ModelLocator.prepareDirectories()
-            let data = try Data(contentsOf: ModelLocator.wordDictionaryFileURL)
-            return try decoder.decode([WordDictionaryEntry].self, from: data)
-        } catch {
-            return []
-        }
+    func load() throws -> State {
+        do { return try decoder.decode(State.self, from: Data(contentsOf: dictionaryURL)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return State() }
     }
 
-    func save(_ entries: [WordDictionaryEntry]) {
-        do {
-            try ModelLocator.prepareDirectories()
-            let data = try encoder.encode(entries)
-            try data.write(to: ModelLocator.wordDictionaryFileURL, options: .atomic)
-        } catch {
-            NSLog("Failed to save word dictionary: \(error.localizedDescription)")
-        }
+    func save(_ state: State, writeOptions: Data.WritingOptions = .atomic) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try encoder.encode(state)
+        _ = try decoder.decode(State.self, from: data)
+        try data.write(to: dictionaryURL, options: writeOptions)
     }
 }

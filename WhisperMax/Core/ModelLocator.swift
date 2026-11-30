@@ -1,76 +1,67 @@
 import Foundation
 
 enum ModelLocator {
-    static let appSupportDirectory: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("WhisperMax", isDirectory: true)
-    }()
+    private static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+#if DEBUG
+    static let appSupportDirectory = support.appendingPathComponent("WhisperMax Fluid Speech Pro Trial", isDirectory: true)
+#else
+    static let appSupportDirectory = support.appendingPathComponent("WhisperMax", isDirectory: true)
+#endif
 
-    static let cacheDirectory: URL = {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("WhisperMax", isDirectory: true)
-    }()
-
-    static let historyFileURL = appSupportDirectory.appendingPathComponent("history.json")
     static let wordDictionaryFileURL = appSupportDirectory.appendingPathComponent("word-dictionary.json")
     static let audioInputPreferenceFileURL = appSupportDirectory.appendingPathComponent("audio-input-preference.json")
-    static let insertionPolicyFileURL = appSupportDirectory.appendingPathComponent("insertion-policy.json")
     static let onboardingCompleteFileURL = appSupportDirectory.appendingPathComponent("onboarding-complete")
-    static let debugRecordingsDirectory = appSupportDirectory.appendingPathComponent("DebugRecordings", isDirectory: true)
     static let modelsDirectory = appSupportDirectory.appendingPathComponent("Models", isDirectory: true)
-    static let legacyTemporaryRecordingsDirectory = appSupportDirectory.appendingPathComponent("Recordings", isDirectory: true)
-    static let temporaryRecordingsDirectory = cacheDirectory.appendingPathComponent("Recordings", isDirectory: true)
-    static let phononModelURL = modelsDirectory.appendingPathComponent("Phonon-2-CoreML", isDirectory: true)
-    static let phononPreviousModelURL = modelsDirectory.appendingPathComponent(".Phonon-2-CoreML.previous", isDirectory: true)
-    static let phononStagingModelURL = modelsDirectory.appendingPathComponent(".Phonon-2-CoreML.partial", isDirectory: true)
-    static let phononDownloadResumeDataURL = appSupportDirectory.appendingPathComponent("phonon-model-download.resumedata")
-    static let phononDownloadResumeAssetURL = appSupportDirectory.appendingPathComponent("phonon-model-download.asset")
+    private static let deliveryName = ".fluid-speech-pro-delivery"
+
+    struct ModelPreparationFailure: LocalizedError {
+        let terminal: Error
+        let localFailure: String
+
+        var errorDescription: String? { "\(terminal.localizedDescription) | Verified model: \(localFailure)" }
+    }
+
+    @MainActor
+    static func prepareModel<Model>(
+        in models: URL,
+        verify: (URL) async throws -> URL?, warm: (URL) async throws -> Model,
+        downloadAndWarm: (URL) async throws -> Model
+    ) async throws -> Model {
+        let delivery = models.appendingPathComponent(deliveryName, isDirectory: true)
+        var localFailure: String?
+        try Task.checkCancellation()
+        do {
+            if let model = try await verify(delivery) {
+                try Task.checkCancellation()
+                let result = try await warm(model)
+                try Task.checkCancellation()
+                return result
+            }
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as URLError where error.code == .cancelled {
+            throw error
+        } catch {
+            localFailure = error.localizedDescription
+        }
+
+        try Task.checkCancellation()
+        do {
+            let result = try await downloadAndWarm(delivery)
+            try Task.checkCancellation()
+            return result
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as URLError where error.code == .cancelled {
+            throw error
+        } catch {
+            try Task.checkCancellation()
+            guard let localFailure else { throw error }
+            throw ModelPreparationFailure(terminal: error, localFailure: localFailure)
+        }
+    }
 
     static func prepareDirectories() throws {
         try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: temporaryRecordingsDirectory, withIntermediateDirectories: true)
-
-        if !FileManager.default.fileExists(atPath: phononModelURL.path),
-           FileManager.default.fileExists(atPath: phononPreviousModelURL.path) {
-            do {
-                try FileManager.default.moveItem(at: phononPreviousModelURL, to: phononModelURL)
-            } catch {
-                NSLog("WhisperMax could not restore its previous Phonon model: %@", error.localizedDescription)
-            }
-        }
-    }
-
-    static func cleanTemporaryRecordings() {
-        let fileManager = FileManager.default
-        for directory in [temporaryRecordingsDirectory, legacyTemporaryRecordingsDirectory] {
-            guard let files = try? fileManager.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                continue
-            }
-
-            for file in files where file.pathExtension.lowercased() == "caf" {
-                try? fileManager.removeItem(at: file)
-            }
-        }
-
-        if let legacyFiles = try? fileManager.contentsOfDirectory(
-            at: legacyTemporaryRecordingsDirectory,
-            includingPropertiesForKeys: nil
-        ), legacyFiles.isEmpty {
-            try? fileManager.removeItem(at: legacyTemporaryRecordingsDirectory)
-        }
-    }
-
-    static var hasInstalledPhononModel: Bool {
-        PhononModelPackage.isInstalled(at: phononModelURL)
-    }
-
-    static func bundledVADModelURL(in bundle: Bundle = .main) -> URL? {
-        bundle.url(forResource: "ggml-silero-v6.2.0", withExtension: "bin")
     }
 }

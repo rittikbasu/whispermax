@@ -1,722 +1,382 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Theme
-
-private enum OnboardingTheme {
-    static let windowWidth: CGFloat = 540
-    static let windowHeight: CGFloat = 520
-
-    static let background = Color(red: 0.03, green: 0.03, blue: 0.038)
-    static let cardFill = Color.white.opacity(0.028)
-    static let cardBorder = Color.white.opacity(0.06)
-    static let progressTrack = Color.white.opacity(0.06)
-    static let progressFill = Color(red: 0.30, green: 0.46, blue: 0.77)
-    static let grantedGreen = Color(red: 0.30, green: 0.78, blue: 0.52)
-    static let pendingAmber = Color(red: 0.91, green: 0.67, blue: 0.27)
-    static let mutedText = Color.white.opacity(0.40)
-    static let bodyText = Color.white.opacity(0.58)
-    static let headlineText = Color.white.opacity(0.92)
-    static let buttonFill = Color.white.opacity(0.08)
-    static let buttonBorder = Color.white.opacity(0.10)
-    static let primaryButtonFill = Color(red: 0.30, green: 0.46, blue: 0.77)
-
-    static let cardCornerRadius: CGFloat = 14
-    static let slideSpring = Animation.spring(response: 0.5, dampingFraction: 0.86)
-    static let contentAppear = Animation.easeOut(duration: 0.35)
-
-    static let buttonWidth: CGFloat = 300
-}
-
-// MARK: - Styled App Name
-
-private struct StyledAppName: View {
-    var size: CGFloat = 15
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Text("whisper")
-                .foregroundStyle(.white.opacity(0.50))
-            Text("max")
-                .foregroundStyle(.white.opacity(0.90))
-        }
-        .font(.system(size: size, weight: .medium))
-        .tracking(-0.2)
-    }
-}
-
-// MARK: - Window Resizer
-
-private final class OnboardingWindowDelegate: NSObject, NSWindowDelegate {
-    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool { false }
-}
-
-private struct OnboardingWindowResizer: NSViewRepresentable {
-    func makeCoordinator() -> OnboardingWindowDelegate { OnboardingWindowDelegate() }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            let targetSize = NSSize(
-                width: OnboardingTheme.windowWidth,
-                height: OnboardingTheme.windowHeight
-            )
-
-            window.minSize = targetSize
-            window.maxSize = targetSize
-            window.setContentSize(targetSize)
-
-            if let screen = window.screen ?? NSScreen.main {
-                let screenFrame = screen.visibleFrame
-                let x = screenFrame.midX - targetSize.width / 2
-                let y = screenFrame.midY - targetSize.height / 2
-                window.setFrameOrigin(NSPoint(x: x, y: y))
-            }
-
-            window.styleMask.remove(.resizable)
-            window.styleMask.remove(.miniaturizable)
-            // Replace entirely — insert/remove fights SwiftUI's own collection behavior
-            window.collectionBehavior = .fullScreenNone
-
-            window.delegate = context.coordinator
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-struct OnboardingWindowRestorer: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            let targetSize = NSSize(width: 1120, height: 840)
-
-            window.minSize = NSSize(width: 1040, height: 760)
-            window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-            window.styleMask.insert(.resizable)
-            window.styleMask.insert(.miniaturizable)
-            window.collectionBehavior.remove(.fullScreenNone)
-            window.collectionBehavior.insert(.fullScreenPrimary)
-            if let zoomButton = window.standardWindowButton(.zoomButton) {
-                zoomButton.isEnabled = true
-            }
-            window.delegate = nil
-
-            if let screen = window.screen ?? NSScreen.main {
-                let screenFrame = screen.visibleFrame
-                let x = screenFrame.midX - targetSize.width / 2
-                let y = screenFrame.midY - targetSize.height / 2
-                window.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: targetSize), display: false)
-            }
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-// MARK: - Root View
+extension EnvironmentValues { @Entry var onboardingDemo: (time: Double, reduceMotion: Bool)? }
 
 struct OnboardingView: View {
     @Environment(AppController.self) private var controller
-    @State private var transitionDirection: SlideDirection = .forward
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.onboardingDemo) private var demo
+    @State private var loopStart = Date()
 
-    var body: some View {
-        ZStack {
-            OnboardingTheme.background.ignoresSafeArea()
+    private struct Moment {
+        enum Object: Hashable { case microphone, accessibility, model, trial, shortcuts }
+        var object: Object
+        var headline: String? = nil
+        var sentence: String? = nil
+        var footer: String? = nil
+        var button: (title: String, action: () -> Void)? = nil
+    }
 
-            VStack(spacing: 0) {
-                Spacer().frame(height: 44)
+    private var scale: CGFloat {
+        let sizes: [DynamicTypeSize] = [.xLarge, .xxLarge, .xxxLarge, .accessibility1, .accessibility2,
+                                        .accessibility3, .accessibility4, .accessibility5]
+        return 1 + 0.15 * CGFloat(sizes.prefix { $0 <= typeSize }.count)
+    }
+    private var headlineSize: CGFloat { 28 * scale }
+    private var bodySize: CGFloat { 14 * scale }
+    private var smallSize: CGFloat { 13 * scale }
+    private var symbol: String { controller.shortcutModifier.symbol }
+    private var reduceMotion: Bool { demo?.reduceMotion ?? systemReduceMotion }
+    private var download: FluidSpeechProModelPackage.Progress? { controller.modelDownload }
+    private var fraction: Double { min(1, Double(download?.received ?? 0) / Double(max(1, download?.total ?? 0))) }
+    private var progressText: String? { download.map { _ in "Downloading the speech model, \(Int(fraction * 100))%" } }
 
-                StepIndicator(
-                    steps: controller.onboardingSteps,
-                    current: controller.onboardingStep
-                )
-                    .padding(.bottom, 32)
-
-                OnboardingCardStage(
-                    step: controller.onboardingStep,
-                    direction: transitionDirection
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-
-                Spacer().frame(height: 32)
+    private var moment: Moment {
+        let permissions = controller.permissions
+        if !permissions.microphoneGranted {
+            return Moment(object: .microphone, headline: "Think out loud.",
+                          sentence: "Tap \(symbol) twice and talk. Your words appear wherever your cursor is. Nothing you say leaves this Mac.",
+                          footer: progressText,
+                          button: (permissions.microphonePermissionState == .notDetermined ? "Allow Microphone" : "Open System Settings",
+                                   permissions.beginMicrophonePermissionFlow))
+        }
+        if !permissions.accessibilityGranted {
+            return Moment(object: .accessibility, headline: "Let it type for you.",
+                          sentence: "Turn on whispermax in System Settings, so it can put your words into your apps and notice the \(symbol) key.",
+                          footer: progressText, button: ("Open System Settings", permissions.beginAccessibilityPermissionFlow))
+        }
+        if controller.modelSetup != .ready {
+            if controller.modelSetup == .failed || controller.modelSetup == .missing {
+                return Moment(object: .model, headline: "Almost ready.",
+                              sentence: controller.modelFailure ?? "Couldn’t prepare the speech model.",
+                              button: ("Try again", controller.retryModelPreparation))
             }
-            .padding(.horizontal, 48)
+            return Moment(object: .model, headline: "Almost ready.",
+                          sentence: "The speech model downloads once, then works without the internet.",
+                          footer: download.map { "\(($0.received / 1_000_000).formatted()) of \(($0.total / 1_000_000).formatted()) MB" } ?? "Preparing")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(OnboardingWindowResizer())
-        .onAppear {
-            transitionDirection = .forward
-            controller.startModelSetup()
-        }
-        .onChange(of: controller.onboardingStep) { oldValue, newValue in
-            transitionDirection = newValue.rawValue >= oldValue.rawValue ? .forward : .backward
-        }
+        return controller.onboarding.trialSucceeded
+            ? Moment(object: .shortcuts, sentence: "That's the whole app.", button: ("Done", finish))
+            : Moment(object: .trial)
     }
-}
-
-private struct OnboardingCardStage: View {
-    let step: OnboardingStep
-    let direction: SlideDirection
 
     var body: some View {
-        ZStack {
-            cardView
-                .id(step)
-                .transition(cardTransition)
-        }
-        .animation(OnboardingTheme.slideSpring, value: step)
-    }
-
-    @ViewBuilder
-    private var cardView: some View {
-        switch step {
-        case .download:
-            DownloadCard()
-        case .permissions:
-            PermissionsCard()
-        case .ready:
-            ReadyCard()
-        }
-    }
-
-    private var cardTransition: AnyTransition {
-        let insertionEdge: Edge = direction == .forward ? .trailing : .leading
-        let removalEdge: Edge = direction == .forward ? .leading : .trailing
-
-        return .asymmetric(
-            insertion: .move(edge: insertionEdge).combined(with: .opacity),
-            removal: .move(edge: removalEdge).combined(with: .opacity)
-        )
-    }
-}
-
-// MARK: - Step Indicator
-
-private struct StepIndicator: View {
-    let steps: [OnboardingStep]
-    let current: OnboardingStep
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                Capsule(style: .continuous)
-                    .fill(index <= currentIndex
-                          ? OnboardingTheme.progressFill
-                          : OnboardingTheme.progressTrack)
-                    .frame(width: index == currentIndex ? 28 : 8, height: 4)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: current)
-            }
-        }
-    }
-
-    private var currentIndex: Int {
-        steps.firstIndex(of: current) ?? 0
-    }
-}
-
-// MARK: - Card 1: Download
-
-private struct DownloadCard: View {
-    @Environment(AppController.self) private var controller
-
-    @State private var headlineVisible = false
-    @State private var progressVisible = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .center, spacing: 20) {
-                // Brand lockup: mark + wordmark
-                VStack(spacing: 8) {
-                    Image("WhisperMaxMark")
-                        .resizable()
-                        .renderingMode(.template)
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 34, height: 34)
-                        .foregroundStyle(.white.opacity(0.50))
-
-                    StyledAppName(size: 14)
+        let moment = moment
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let headline = moment.headline {
+                            Text(headline).font(.system(size: headlineSize, weight: .semibold))
+                                .tracking(-0.6).accessibilityAddTraits(.isHeader).id(headline).transition(.opacity)
+                        } else { trialEditor }
+                        if let sentence = moment.sentence {
+                            Text(sentence).font(.system(size: bodySize)).foregroundStyle(WindowStyle.secondary)
+                                .frame(maxWidth: 440, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true).id(sentence).transition(.opacity)
+                        }
+                    }
+                    .padding(.bottom, 12)
+                    .frame(minHeight: 128, alignment: .topLeading)
+                    object(moment).id(moment.object).transition(.opacity).frame(minHeight: 104, alignment: .leading)
+                    Spacer(minLength: 12)
+                    if controller.onboarding.isReady { recovery }
+                    footer(moment).id(moment.object).transition(.opacity).frame(minHeight: 30)
                 }
+                .frame(maxWidth: .infinity, minHeight: max(0, geometry.size.height - 104), alignment: .topLeading)
+                .padding(EdgeInsets(top: 76, leading: 36, bottom: 28, trailing: 36))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: moment.object)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .onAppear(perform: controller.beginOnboardingSetup)
+        .onChange(of: moment.object) { loopStart = Date() }
+    }
 
-                VStack(spacing: 12) {
-                    Text("whisper, pushed to the max")
-                        .font(.system(size: 28, weight: .semibold))
-                        .tracking(-0.8)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(OnboardingTheme.headlineText)
+    private var trialEditor: some View {
+        let state = controller.onboarding
+        let long = (state.trialSucceeded || state.trialNeedsSave) &&
+            TrialEditor.textHeight(state.text, size: headlineSize, width: WindowStyle.width) >
+            TrialEditor.textHeight("A\nA", size: headlineSize, width: WindowStyle.width)
+        return ZStack(alignment: .topLeading) {
+            TrialEditor(controller: controller, size: long ? headlineSize * 20 / 28 : headlineSize)
+            if state.text.isEmpty {
+                let keys = HStack(spacing: 5) {
+                    Text("Tap")
+                    ForEach(1...2, id: \.self) { tap in
+                        Keycap(symbol, size: headlineSize * 0.77, lit: state.taps >= tap, muted: true)
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) { keys; Text("and say anything.") }.fixedSize()
+                    VStack(alignment: .leading, spacing: 3) { keys; Text("and say anything.") }
+                }
+                .font(.system(size: headlineSize, weight: .semibold)).tracking(-0.6)
+                .foregroundStyle(WindowStyle.tertiary).padding(.leading, 4).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: 34, alignment: .topLeading)
+    }
 
-                    Text("One model. On your Mac. No subscription.")
-                        .font(.system(size: 15, weight: .regular))
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                        .foregroundStyle(OnboardingTheme.bodyText)
+    @ViewBuilder private func object(_ moment: Moment) -> some View {
+        switch moment.object {
+        case .microphone, .accessibility, .model:
+            let preparing = download == nil && (controller.modelSetup == .idle || controller.modelSetup == .preparing)
+            let animate = !reduceMotion && demo == nil && (moment.object != .model || preparing)
+            TimelineView(.animation(paused: !animate)) { timeline in
+                let time = demo?.time ?? max(0, timeline.date.timeIntervalSince(loopStart)).truncatingRemainder(dividingBy: 6)
+                switch moment.object {
+                case .microphone: microphoneDemo(reduceMotion ? 4.5 : time)
+                case .accessibility: accessibilityDemo(reduceMotion ? 1 : ease((time - 1.2) / 0.25) * (1 - ease((time - 5.6) / 0.25)))
+                default: modelBars(preparing: preparing, time: time)
                 }
             }
-            .opacity(headlineVisible ? 1 : 0)
-            .offset(y: headlineVisible ? 0 : 12)
-
-            Spacer()
-
-            VStack(spacing: 16) {
-                DownloadProgressBar(progress: controller.downloadProgress)
-
-                HStack {
-                    Text(downloadStatusText)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(
-                            controller.downloadError != nil || controller.modelPreparationError != nil
-                                ? Color(red: 0.95, green: 0.40, blue: 0.40)
-                                : OnboardingTheme.mutedText
-                        )
-
-                    Spacer()
-
-                    Text(downloadSizeText)
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .foregroundStyle(OnboardingTheme.mutedText)
+            .accessibilityHidden(true)
+        case .trial: EmptyView()
+        case .shortcuts:
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                shortcut([symbol], "stops", spoken: controller.shortcutModifier.title)
+                shortcut(["esc"], "cancels", spoken: "Escape")
+                if controller.historyRetention != .never {
+                    shortcut(["⌃", "⌘", "V"], "pastes the last one again", spoken: "Control Command V")
                 }
             }
-            .opacity(progressVisible ? 1 : 0)
-            .offset(y: progressVisible ? 0 : 8)
-
-            Spacer().frame(height: 32)
-
-            if controller.downloadError != nil {
-                OnboardingButton(
-                    title: "Retry Download",
-                    isPrimary: true,
-                    isEnabled: true,
-                    action: controller.retryDownload
-                )
-            } else {
-                OnboardingButton(
-                    title: controller.isDownloadComplete ? "Continue" : "Downloading\u{2026}",
-                    isPrimary: controller.isDownloadComplete,
-                    isEnabled: controller.isDownloadComplete,
-                    action: controller.advanceOnboarding
-                )
-            }
+            .font(.system(size: smallSize)).foregroundStyle(WindowStyle.secondary)
         }
-        .padding(.top, 8)
-        .onAppear {
-            withAnimation(OnboardingTheme.contentAppear.delay(0.1)) {
-                headlineVisible = true
+    }
+
+    private func ease(_ value: Double) -> Double { 1 - pow(1 - min(1, max(0, value)), 3) }
+
+    private func microphoneDemo(_ time: Double) -> some View {
+        let amp = time < 3.4 ? ease((time - 1) / 0.2) : 1 - ease((time - 3.4) / 0.2)
+        return HStack(spacing: 7) {
+            Keycap(symbol, size: 19, lit: time > 0.5 && time < 0.95, style: .demo)
+            Keycap(symbol, size: 19, lit: time > 0.8 && time < 0.95, style: .demo)
+            HStack(spacing: 3) {
+                ForEach(Array([0.5, 0.8, 1, 0.8, 0.5].enumerated()), id: \.offset) { index, weight in
+                    let i = Double(index)
+                    let signal = 0.55 + 0.45 * sin(time * 7 + i * 1.9) * sin(time * 3.1 + i)
+                    Capsule().fill(amp > 0.1 ? WindowStyle.filled : WindowStyle.levels[1])
+                        .frame(width: 3.5, height: 3.5 + amp * weight * 20.5 * signal)
+                }
             }
-            withAnimation(OnboardingTheme.contentAppear.delay(0.3)) {
-                progressVisible = true
+            .padding(.leading, 13).padding(.trailing, 18)
+            HStack(spacing: 1) {
+                if time > 3.7 { Text("Running ten minutes late, start without me.").font(.system(size: bodySize * 16 / 14)) }
+                Rectangle().fill(WindowStyle.primary).frame(width: 2, height: 20)
+                    .opacity(reduceMotion || time.truncatingRemainder(dividingBy: 1) < 0.6 ? 1 : 0)
             }
         }
     }
 
-    private var downloadStatusText: String {
-        if controller.downloadError != nil { return "Download failed" }
-        if controller.modelPreparationError != nil { return "Speech model setup failed" }
-        if controller.isModelPrepared { return "Speech model ready" }
-        if controller.isDownloadComplete { return "Preparing speech model on this Mac\u{2026}" }
-        return "Downloading speech model\u{2026}"
-    }
-
-    private var downloadSizeText: String {
-        let total = PhononModelPackage.totalByteCount
-        let downloaded = Int64(controller.downloadProgress * Double(total))
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useMB, .useGB]
-        formatter.countStyle = .file
-        return controller.isDownloadComplete
-            ? formatter.string(fromByteCount: total)
-            : "\(formatter.string(fromByteCount: downloaded)) / \(formatter.string(fromByteCount: total))"
-    }
-}
-
-private struct DownloadProgressBar: View {
-    let progress: Double
-
-    var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(OnboardingTheme.progressTrack)
-
-                Capsule(style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                OnboardingTheme.progressFill,
-                                OnboardingTheme.progressFill.opacity(0.7),
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: max(4, geo.size.width * CGFloat(progress)))
-                    .animation(.easeOut(duration: 0.15), value: progress)
-            }
-        }
-        .frame(height: 6)
-        .clipShape(Capsule(style: .continuous))
-    }
-}
-
-// MARK: - Card 2: Permissions
-
-private struct PermissionsCard: View {
-    @Environment(AppController.self) private var controller
-
-    @State private var headerVisible = false
-    @State private var micCardVisible = false
-    @State private var accessCardVisible = false
-
-    private var micGranted: Bool { controller.microphoneGranted }
-    private var accessGranted: Bool { controller.accessibilityGranted }
-    private var canContinue: Bool { micGranted }
-    private var micNeedsSettings: Bool { controller.microphonePermissionState == .needsSettings }
-    private var micSubtitle: String {
-        if micGranted {
-            return "Granted"
-        }
-
-        return micNeedsSettings ? "Turn it on in System Settings." : "Required to capture your voice."
-    }
-    private var micButtonTitle: String {
-        micNeedsSettings ? "Open Settings" : "Grant Access"
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .center, spacing: 10) {
-                Text("Set up dictation")
-                    .font(.system(size: 28, weight: .semibold))
-                    .tracking(-0.8)
-                    .foregroundStyle(OnboardingTheme.headlineText)
-                    .opacity(headerVisible ? 1 : 0)
-                    .offset(y: headerVisible ? 0 : 12)
-
-                Text("Microphone is required. Direct Insert is optional.")
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(OnboardingTheme.bodyText)
-                    .opacity(headerVisible ? 1 : 0)
-                    .offset(y: headerVisible ? 0 : 10)
-            }
-
-            Spacer().frame(height: 36)
-
-            VStack(spacing: 12) {
-                PermissionCard(
-                    icon: "mic.fill",
-                    title: "Microphone",
-                    subtitle: micSubtitle,
-                    isGranted: micGranted,
-                    buttonTitle: micButtonTitle,
-                    action: controller.beginMicrophonePermissionFlow
-                )
-                .opacity(micCardVisible ? 1 : 0)
-                .offset(y: micCardVisible ? 0 : 10)
-
-                PermissionCard(
-                    icon: "accessibility",
-                    title: "Direct Insert",
-                    subtitle: accessGranted ? "Enabled" : "Optional. Types text into focused fields.",
-                    isGranted: accessGranted,
-                    isActive: micGranted,
-                    buttonTitle: "Enable",
-                    action: controller.beginAccessibilityPermissionFlow
-                )
-                .opacity(accessCardVisible ? 1 : 0)
-                .offset(y: accessCardVisible ? 0 : 10)
-            }
-
+    private func accessibilityDemo(_ progress: Double) -> some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 30, height: 30)
+            Text("whispermax").font(.system(size: smallSize))
             Spacer()
-
-            OnboardingButton(
-                title: "Continue",
-                isPrimary: canContinue,
-                isEnabled: canContinue,
-                action: controller.advanceOnboarding
-            )
+            switchTrack(width: 38, height: 22, progress: progress)
         }
-        .padding(.top, 8)
-        .onAppear {
-            withAnimation(OnboardingTheme.contentAppear.delay(0.1)) {
-                headerVisible = true
+        .padding(.horizontal, 16).frame(height: 56)
+        .background(WindowStyle.raised, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func switchTrack(width: CGFloat, height: CGFloat, progress: Double) -> some View {
+        Capsule().fill(progress > 0.5 ? WindowStyle.filled : WindowStyle.levels[1])
+            .frame(width: width, height: height)
+            .overlay(alignment: .leading) {
+                Circle().fill(progress > 0.5 ? WindowStyle.background : WindowStyle.filled)
+                    .frame(width: height - 4, height: height - 4).offset(x: 2 + (width - height) * progress)
             }
-            withAnimation(OnboardingTheme.contentAppear.delay(0.2)) {
-                micCardVisible = true
-            }
-            withAnimation(OnboardingTheme.contentAppear.delay(0.35)) {
-                accessCardVisible = true
+    }
+
+    private func modelBars(preparing: Bool, time: Double) -> some View {
+        HStack(spacing: 9) {
+            ForEach(Array([26.0, 46, 62, 46, 26].enumerated()), id: \.offset) { index, height in
+                let fill = preparing ? 1 : min(1, max(0, fraction * 5 - Double(index)))
+                let wave = reduceMotion || !preparing ? 0 : max(0, sin(time * 2 * .pi - Double(index) * 0.9))
+                Rectangle().fill(WindowStyle.filled.opacity(preparing ? 0.5 + 0.22 * wave : 1))
+                    .frame(height: height * fill).frame(width: 11, height: height, alignment: .bottom)
+                    .background(WindowStyle.actionHover).clipShape(Capsule())
             }
         }
     }
-}
 
-private struct PermissionCard: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-    let isGranted: Bool
-    var isActive: Bool = true
-    let buttonTitle: String
-    let action: () -> Void
+    private func shortcut(_ keys: [String], _ action: String, spoken: String) -> some View {
+        GridRow {
+            HStack(spacing: 3) { ForEach(keys, id: \.self) { Keycap($0, size: smallSize - 1, style: .shortcut) } }
+                .accessibilityElement(children: .ignore).accessibilityLabel(spoken)
+            Text(action)
+        }
+    }
 
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(isGranted ? OnboardingTheme.grantedGreen : (isActive ? .white.opacity(0.7) : .white.opacity(0.25)))
-                .frame(width: 36, height: 36)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(isGranted ? OnboardingTheme.grantedGreen.opacity(0.12) : Color.white.opacity(0.04))
-                )
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isActive ? OnboardingTheme.headlineText : .white.opacity(0.30))
-
-                Text(subtitle)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(isGranted ? OnboardingTheme.grantedGreen.opacity(0.8) : (isActive ? OnboardingTheme.mutedText : .white.opacity(0.18)))
-            }
-
-            Spacer()
-
-            if isGranted {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(OnboardingTheme.grantedGreen)
-                    .transition(.scale.combined(with: .opacity))
-            } else if isActive {
-                Button(action: action) {
-                    Text(buttonTitle)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .padding(.horizontal, 12)
-                        .frame(height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(OnboardingTheme.buttonFill)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .stroke(OnboardingTheme.buttonBorder, lineWidth: 1)
-                                )
-                        )
+    private func footer(_ moment: Moment) -> some View {
+        HStack(spacing: 10) {
+            if moment.object == .shortcuts {
+                @Bindable var state = controller.onboarding
+                Button { state.openAtLogin.toggle() } label: {
+                    HStack(spacing: 10) {
+                        switchTrack(width: 32, height: 19, progress: state.openAtLogin ? 1 : 0)
+                        Text("Open at login").font(.system(size: smallSize))
+                    }
                 }
                 .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(
-            RoundedRectangle(cornerRadius: OnboardingTheme.cardCornerRadius, style: .continuous)
-                .fill(OnboardingTheme.cardFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: OnboardingTheme.cardCornerRadius, style: .continuous)
-                        .stroke(OnboardingTheme.cardBorder, lineWidth: 1)
-                )
-        )
-        .opacity(isActive ? 1 : 0.45)
-        .animation(.easeOut(duration: 0.25), value: isGranted)
-        .animation(.easeOut(duration: 0.25), value: isActive)
-    }
-}
-
-// MARK: - Card 3: Ready
-
-private struct ReadyCard: View {
-    @Environment(AppController.self) private var controller
-
-    @State private var keycapVisible = false
-    @State private var instructionVisible = false
-    @State private var buttonVisible = false
-    @State private var keycapPressed = false
-    @State private var keycapLoopTask: Task<Void, Never>?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer()
-
-            readyContent
-
-            Spacer()
-
-            OnboardingButton(
-                title: readyButtonTitle,
-                isPrimary: true,
-                isEnabled: controller.isModelPrepared || controller.modelPreparationError != nil,
-                action: readyButtonAction
-            )
-            .opacity(buttonVisible ? 1 : 0)
-            .offset(y: buttonVisible ? 0 : 8)
-        }
-        .padding(.top, 8)
-        .onAppear {
-            withAnimation(OnboardingTheme.slideSpring.delay(0.15)) {
-                keycapVisible = true
-            }
-            withAnimation(OnboardingTheme.contentAppear.delay(0.3)) {
-                instructionVisible = true
-            }
-            withAnimation(OnboardingTheme.contentAppear.delay(0.45)) {
-                buttonVisible = true
-            }
-            startKeycapLoop()
-        }
-        .onDisappear {
-            keycapLoopTask?.cancel()
-            keycapLoopTask = nil
-            keycapPressed = false
-        }
-    }
-
-    private func startKeycapLoop() {
-        keycapLoopTask?.cancel()
-        keycapLoopTask = Task {
-            try? await Task.sleep(for: .seconds(1.5))
-
-            while !Task.isCancelled {
-                withAnimation(.easeOut(duration: 0.08)) {
-                    keycapPressed = true
+                .accessibilityRepresentation { Toggle("Open at login", isOn: $state.openAtLogin).toggleStyle(.switch) }
+            } else if let text = moment.footer {
+                if moment.object != .model {
+                    Circle().trim(from: 0, to: fraction).stroke(WindowStyle.secondary, lineWidth: 2).rotationEffect(.degrees(-90))
+                        .background { Circle().stroke(WindowStyle.actionHover, lineWidth: 2) }
+                        .frame(width: 14, height: 14).padding(1).accessibilityHidden(true)
                 }
-                try? await Task.sleep(for: .seconds(1.2))
-                withAnimation(.easeOut(duration: 0.16)) {
-                    keycapPressed = false
+                Text(text).font(.system(size: smallSize - 1)).monospacedDigit().foregroundStyle(WindowStyle.tertiary)
+            }
+            Spacer(minLength: 10)
+            if let button = moment.button {
+                Button(action: button.action) {
+                    Text(button.title).font(.system(size: smallSize, weight: .medium))
+                        .foregroundStyle(WindowStyle.background)
+                        .padding(.horizontal, 15).padding(.vertical, 5).background(WindowStyle.filled, in: Capsule())
                 }
-                try? await Task.sleep(for: .seconds(2.2))
+                .buttonStyle(.plain)
+                .disabled(moment.object == .shortcuts && (controller.phase.canCancelDictation || controller.phase == .cancellingStart))
             }
         }
     }
 
-    @ViewBuilder
-    private var readyContent: some View {
-        if controller.isModelPrepared {
-            VStack(spacing: 28) {
-                KeycapGroup(isPressed: keycapPressed)
-                    .opacity(keycapVisible ? 1 : 0)
-                    .scaleEffect(keycapVisible ? 1 : 0.90)
-
-                VStack(spacing: 10) {
-                    HStack(spacing: 6) {
-                        Text("Press")
-                            .foregroundStyle(OnboardingTheme.headlineText)
-                        Text("\u{2325} Space")
-                            .foregroundStyle(.white)
+    @ViewBuilder private var recovery: some View {
+        let state = controller.onboarding
+        let hasRecordings = !controller.recognitionRecordings.isEmpty
+        if state.receiptFailed || state.trialNeedsSave || controller.recorderRecoveryText != nil || hasRecordings {
+            HStack(spacing: 10) {
+                if state.receiptFailed { Text("Your trial is complete, but setup couldn’t be marked finished. Try Done again.") }
+                if state.trialNeedsSave {
+                    Text("Couldn’t save your trial to History.")
+                    Button("Retry", action: controller.retryHistoryCleanup)
+                }
+                if controller.recorderRecoveryText != nil { Button("Copy dictation", action: controller.copyRecorderRecovery) }
+                if hasRecordings {
+                    Menu("Recordings to retry") {
+                        ForEach(controller.recognitionRecordings) { recording in
+                            Menu(recording.createdAt.formatted(.dateTime.month(.abbreviated).day().hour().minute())) {
+                                if controller.retryingRecording == recording.id { Button("Cancel", action: controller.cancelRecognitionRetry) }
+                                else { Button("Retry") { controller.retryRecognition(recording) }.disabled(!controller.canRetryRecognition) }
+                                Button("Play") { controller.playRecognitionRecording(recording) }
+                                Button("Delete") { controller.deleteRecognitionRecording(recording) }
+                            }
+                        }
                     }
-                    .font(.system(size: 26, weight: .semibold))
-                    .tracking(-0.5)
-
-                    Text("to start dictating. Press it again to stop and transcribe.")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(OnboardingTheme.bodyText)
-                        .multilineTextAlignment(.center)
+                    .menuStyle(.borderlessButton)
+                    if let message = controller.recognitionRecoveryMessage { Text(message) }
                 }
-                .opacity(instructionVisible ? 1 : 0)
-                .offset(y: instructionVisible ? 0 : 10)
-
-                Text("whispermax lives in your menu bar")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.30))
-                    .opacity(instructionVisible ? 1 : 0)
             }
-            .transition(.opacity)
-        } else if let error = controller.modelPreparationError {
-            VStack(spacing: 14) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 32, weight: .regular))
-                    .foregroundStyle(OnboardingTheme.pendingAmber)
-
-                Text("Couldn’t prepare the speech model")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(OnboardingTheme.headlineText)
-
-                Text(error)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(OnboardingTheme.bodyText)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(3)
-                    .frame(maxWidth: 380)
-            }
-            .transition(.opacity)
-        } else {
-            VStack(spacing: 16) {
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(OnboardingTheme.progressFill)
-
-                Text("Preparing Phonon on this Mac")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(OnboardingTheme.headlineText)
-
-                Text("First-time setup can take a few minutes. WhisperMax will be ready when preparation finishes.")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(OnboardingTheme.bodyText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
-            }
-            .transition(.opacity)
+            .font(.system(size: smallSize - 1)).foregroundStyle(WindowStyle.secondary)
+            .buttonStyle(.borderless).padding(.bottom, 8)
         }
     }
 
-    private var readyButtonTitle: String {
-        if controller.modelPreparationError != nil { return "Try Again" }
-        return controller.isModelPrepared ? "Get Started" : "Preparing\u{2026}"
-    }
-
-    private var readyButtonAction: () -> Void {
-        if controller.modelPreparationError != nil {
-            return controller.retryModelPreparation
+    private func finish() {
+        guard !controller.onboarding.isComplete else { return }
+        controller.completeOnboarding()
+        if controller.onboarding.isComplete {
+            LoginItem.main.applyOnboardingChoice(controller.onboarding.openAtLogin)
         }
-        return controller.completeOnboarding
     }
 }
 
-// MARK: - Shared Components
+private struct TrialEditor: NSViewRepresentable {
+    let controller: AppController
+    let size: CGFloat
 
-private struct OnboardingButton: View {
-    let title: String
-    let isPrimary: Bool
-    let isEnabled: Bool
-    let action: () -> Void
+    func makeNSView(context: Context) -> Editor {
+        let editor = Editor(frame: .zero)
+        editor.controller = controller
+        editor.isRichText = false
+        editor.drawsBackground = false
+        editor.allowsUndo = false
+        editor.isAutomaticTextCompletionEnabled = false
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.smartInsertDeleteEnabled = false
+        editor.isVerticallyResizable = false
+        editor.textContainer?.widthTracksTextView = true
+        editor.textContainer?.lineFragmentPadding = 0
+        editor.textContainerInset = .zero
+        editor.insertionPointColor = NSColor(WindowStyle.filled)
+        editor.textColor = NSColor(WindowStyle.primary)
+        editor.setAccessibilityLabel("Try dictation")
+        editor.string = controller.onboarding.text
+        return editor
+    }
 
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(isPrimary ? .white : .white.opacity(0.50))
-                .frame(width: OnboardingTheme.buttonWidth)
-                .frame(height: 44)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(isPrimary ? OnboardingTheme.primaryButtonFill : OnboardingTheme.buttonFill)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(isPrimary ? OnboardingTheme.primaryButtonFill.opacity(0.5) : OnboardingTheme.buttonBorder, lineWidth: 1)
-                        )
-                )
+    func updateNSView(_ editor: Editor, context: Context) {
+        let font = NSFont.systemFont(ofSize: size, weight: .semibold)
+        if editor.font != font { editor.font = font }
+        editor.setAccessibilityHelp("Tap \(controller.shortcutModifier.title) twice and say anything.")
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Editor, context: Context) -> CGSize? {
+        guard let width = proposal.width else { return nil }
+        return CGSize(width: width, height: Self.textHeight(controller.onboarding.text, size: size, width: width))
+    }
+
+    static func textHeight(_ text: String, size: CGFloat, width: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: size, weight: .semibold)
+        let bounds = ((text + " ") as NSString)
+            .boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                          options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        return ceil(bounds.height) + 2
+    }
+
+    final class Editor: NSTextView {
+        weak var controller: AppController?
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow !== window {
+                NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+                NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+                if controller?.onboarding.editor === self {
+                    controller?.onboarding.editor = nil
+                    controller?.shortcutScopeDidChange?()
+                }
+            }
+            super.viewWillMove(toWindow: newWindow)
         }
-        .buttonStyle(OnboardingButtonPressStyle())
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.40)
-        .animation(.easeOut(duration: 0.2), value: isEnabled)
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            controller?.onboarding.editor = self
+            NotificationCenter.default.addObserver(self, selector: #selector(focus),
+                                                   name: NSWindow.didBecomeKeyNotification, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(loseFocus),
+                                                   name: NSWindow.didResignKeyNotification, object: window)
+            Task { @MainActor [weak self] in self?.focus() }
+        }
+
+        @objc private func focus() {
+            guard let window, window.isKeyWindow else { return }
+            window.makeFirstResponder(self)
+        }
+
+        @objc private func loseFocus() {
+            controller?.shortcutScopeDidChange?()
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let resigned = super.resignFirstResponder()
+            if resigned { loseFocus() }
+            return resigned
+        }
+
+        override func insertTab(_ sender: Any?) { window?.selectNextKeyView(self) }
+        override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(self) }
+
+        override func didChangeText() {
+            super.didChangeText()
+            controller?.onboarding.text = string
+        }
     }
-}
-
-private struct OnboardingButtonPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-// MARK: - Card Transition
-
-private enum SlideDirection {
-    case forward, backward
 }

@@ -1,0 +1,194 @@
+import Engine
+import Foundation
+import Testing
+
+@Test
+func replacesHeardAsVariants() {
+    let dictionary = [WordDictionaryEntry(
+        id: UUID(), text: "Kubernetes", createdAt: Date(),
+        heardAs: ["cube and eighties", "Cooper Netties"]
+    )]
+
+    #expect(polish("deploy it on cube and eighties today", dictionary: dictionary) == "deploy it on Kubernetes today")
+    #expect(polish("use Cooper Netties", dictionary: dictionary) == "use Kubernetes")
+}
+
+@Test
+func matchesHeardAsVariantsRegardlessOfCaseAndKeepsPunctuation() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Kubernetes", createdAt: Date(), heardAs: ["cube and eighties"])
+
+    #expect(polish("Cube And Eighties, please.", dictionary: [entry]) == "Kubernetes, please.")
+}
+
+@Test
+func matchesHeardAsVariantsOnlyAtWordBoundaries() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Kubernetes", createdAt: Date(), heardAs: ["cuber"])
+
+    #expect(polish("cucumber cubers éCuber cuber2 cuber", dictionary: [entry]) == "cucumber cubers éCuber cuber2 Kubernetes")
+}
+
+@Test
+func prefersLongestHeardAsVariantAcrossEntries() {
+    let dictionary = [
+        WordDictionaryEntry(id: UUID(), text: "Fluid", createdAt: Date(), heardAs: ["fluid", "use fluid"]),
+        WordDictionaryEntry(id: UUID(), text: "FluidAudio", createdAt: Date(), heardAs: ["fluid audio"])
+    ]
+
+    #expect(polish("use fluid audio here", dictionary: dictionary) == "use FluidAudio here")
+    #expect(polish("fluid audio and fluid", dictionary: dictionary) == "FluidAudio and Fluid")
+}
+
+@Test
+func matchesRunsOfWhitespaceAndIgnoresBlankVariants() {
+    let entry = WordDictionaryEntry(
+        id: UUID(), text: "Kubernetes", createdAt: Date(),
+        heardAs: ["", " \n\t ", "  cube and   eighties  "]
+    )
+
+    #expect(polish("use cube\n and   eighties, please", dictionary: [entry]) == "use Kubernetes, please")
+    #expect(polish("use this, please", dictionary: [entry]) == "use this, please")
+}
+
+@Test
+func insertsDictionaryTermsLiterally() {
+    let entry = WordDictionaryEntry(id: UUID(), text: #"$1\Path"#, createdAt: Date(), heardAs: ["a path"])
+
+    #expect(polish(#"use a path or $1\path"#, dictionary: [entry]) == #"use $1\Path or $1\Path"#)
+}
+
+@Test
+func removesCaptionsAndNormalizesWhitespaceAndTermCasing() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "FluidAudio", createdAt: Date())
+
+    #expect(polish("  i *laughter* use\n  fluidaudio  ", dictionary: [entry]) == "i use FluidAudio")
+    #expect(polish("i use fluidaudio", dictionary: [entry]) == "i use FluidAudio")
+}
+
+@Test
+func supportsDictionaryJSONWithoutHeardAs() throws {
+    let json = """
+        {"id":"00000000-0000-0000-0000-000000000001","text":"FluidAudio","createdAt":"2026-03-10T12:00:00Z"}
+        """
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    var entry = try decoder.decode(WordDictionaryEntry.self, from: Data(json.utf8))
+
+    #expect(entry.text == "FluidAudio")
+    #expect(entry.heardAs == nil)
+    #expect(entry.learnedAt == nil)
+
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let encoded = try #require(JSONSerialization.jsonObject(with: encoder.encode(entry)) as? [String: Any])
+    #expect(encoded["heardAs"] == nil)
+
+    entry.heardAs = ["fluid audio"]
+    #expect(try decoder.decode(WordDictionaryEntry.self, from: encoder.encode(entry)) == entry)
+}
+
+@Test(arguments: Array("é١.,!?:;)]}\"'”’"))
+func addsSpaceAfterLettersDigitsAndClosingPunctuation(character: Character) {
+    #expect(adjustForInsertion("Hello.", before: String(character), after: "", dictionary: []) == " Hello.")
+}
+
+@Test(arguments: ["word ", "word\t", "word\n", "(", "—"])
+func skipsSpaceAfterWhitespaceAndOtherPunctuation(before: String) {
+    #expect(adjustForInsertion("Hello.", before: before, after: "", dictionary: []) == "Hello.")
+}
+
+@Test
+func dropsFullStopOnlyWhenTextFollowsOnTheSameLine() {
+    #expect(adjustForInsertion("Hello.", before: "", after: " today", dictionary: []) == "Hello")
+    #expect(adjustForInsertion("Hello!", before: "", after: " today", dictionary: []) == "Hello!")
+    #expect(adjustForInsertion("Hello.", before: "", after: " \t", dictionary: []) == "Hello.")
+    #expect(adjustForInsertion("Hello.", before: "", after: " \r\nTomorrow", dictionary: []) == "Hello.")
+}
+
+@Test
+func lowercasesOnlyCommonFunctionWordsInTheMiddleOfASentence() {
+    #expect(adjustForInsertion("The test.", before: "Run", after: " again", dictionary: []) == " the test")
+    #expect(adjustForInsertion("And wait.", before: "Run, ", after: "", dictionary: []) == "and wait.")
+    #expect(adjustForInsertion("The test.", before: "Run. ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "Run! ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "Run? ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "Run\n ", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: " \t", after: "", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("Testing now.", before: "Run ", after: "", dictionary: []) == "Testing now.")
+    #expect(adjustForInsertion("I will.", before: "Maybe ", after: "", dictionary: []) == "I will.")
+    #expect(adjustForInsertion("I'm ready.", before: "Maybe ", after: "", dictionary: []) == "I'm ready.")
+}
+
+@Test
+func preservesDictionaryWordCasingDuringInsertion() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "THE", createdAt: Date())
+
+    #expect(adjustForInsertion("THE test.", before: "Run", after: "", dictionary: [entry]) == " THE test.")
+}
+
+@Test
+func leavesTranscriptUnchangedWithMissingContextOrAnEmptyField() {
+    #expect(adjustForInsertion("The test.", before: "Run", after: nil, dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: nil, after: " again", dictionary: []) == "The test.")
+    #expect(adjustForInsertion("The test.", before: "", after: "", dictionary: []) == "The test.")
+}
+
+@Test
+func manualCorrectionsReusePreferredWordsAndKeepOnlyOneMeaningPerVariant() {
+    let created = Date(timeIntervalSince1970: 1)
+    let learned = Date(timeIntervalSince1970: 2)
+    let existing = UUID()
+    var dictionary = [
+        WordDictionaryEntry(id: existing, text: "claude code", createdAt: created, heardAs: ["clawed code"]),
+        WordDictionaryEntry(id: UUID(), text: "Cloud", createdAt: created, heardAs: ["Cloud Code", "c loud"])
+    ]
+    recordCorrection(" Claude Code ", for: "cloud  code", in: &dictionary, at: learned)
+    recordCorrection("Claude Code", for: "CLOUD CODE", in: &dictionary, at: Date())
+
+    #expect(dictionary.count == 2)
+    #expect(dictionary[0].id == existing)
+    #expect(dictionary[0].createdAt == created)
+    #expect(dictionary[0].learnedAt == learned)
+    #expect(dictionary[0].heardAs?.map { $0.lowercased() } == ["clawed code", "cloud code"])
+    #expect(dictionary[1].heardAs == ["c loud"])
+    #expect(polish("Try cloud code and c loud", dictionary: dictionary) == "Try Claude Code and Cloud")
+}
+
+@Test
+func aManualCapitalizationCorrectionDoesNotAddAVariantOfItself() {
+    var dictionary: [WordDictionaryEntry] = []
+    let now = Date()
+    recordCorrection("SwiftUI", for: "swiftui", in: &dictionary, at: now)
+    #expect(dictionary.first?.learnedAt == now)
+    #expect(dictionary.first?.heardAs == [])
+    #expect(polish("swiftui", dictionary: dictionary) == "SwiftUI")
+}
+
+@Test
+func manualAccentCorrectionAppliesWithoutChangingOtherWords() {
+    var dictionary: [WordDictionaryEntry] = []
+    recordCorrection("résumé", for: "resume", in: &dictionary, at: .now)
+    #expect(dictionary.first?.heardAs == ["resume"])
+    #expect(polish("RESUME, resumed, résumé", dictionary: dictionary) == "résumé, resumed, résumé")
+    recordCorrection("résumé", for: "resumé", in: &dictionary, at: .now)
+    #expect(dictionary.first?.heardAs == ["resume", "resumé"])
+    let saved = dictionary
+    recordCorrection("résumé", for: "resumé", in: &dictionary, at: .now)
+    #expect(dictionary == saved)
+    #expect(polish("resume and resumé", dictionary: dictionary) == "résumé and résumé")
+}
+
+@Test
+func learnedNamesDoNotRecaseOrdinaryWords() {
+    let learned = WordDictionaryEntry(id: UUID(), text: "Mint", createdAt: Date(), heardAs: ["M1nt"], automaticallyAdded: true)
+    let manual = WordDictionaryEntry(id: UUID(), text: "Mint", createdAt: Date(), heardAs: ["M1nt"], automaticallyAdded: false)
+
+    #expect(polish("Open M1nt with fresh mint", dictionary: [learned]) == "Open Mint with fresh mint")
+    #expect(polish("Open M1nt with fresh mint", dictionary: [manual]) == "Open Mint with fresh Mint")
+}
+
+@Test
+func keepsWordsApartWhenInsertingBeforeAWord() {
+    #expect(adjustForInsertion("Hello.", before: "", after: "world", dictionary: []) == "Hello ")
+    #expect(adjustForInsertion("Hello", before: "Say ", after: "2 times", dictionary: []) == "Hello ")
+    #expect(adjustForInsertion("Hello.", before: "", after: " world", dictionary: []) == "Hello")
+}

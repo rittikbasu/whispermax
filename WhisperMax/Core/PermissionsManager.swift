@@ -1,7 +1,7 @@
+import AppKit
 import AVFoundation
 import ApplicationServices
-import Foundation
-import AppKit
+import Observation
 
 enum MicrophonePermissionState: Equatable {
     case notDetermined
@@ -11,66 +11,102 @@ enum MicrophonePermissionState: Equatable {
 }
 
 @MainActor
+@Observable
 final class PermissionsManager {
-    var isAccessibilityGranted: Bool {
-        let options = ["AXTrustedCheckOptionPrompt": false] as CFDictionary
-        return AXIsProcessTrusted() || AXIsProcessTrustedWithOptions(options)
+    private(set) var microphonePermissionState: MicrophonePermissionState = .notDetermined
+    private(set) var accessibilityGranted = false
+    var microphoneGranted: Bool { microphonePermissionState == .authorized }
+    var isAccessibilityTrusted: Bool { isOffscreen ? accessibilityGranted : AXIsProcessTrusted() }
+
+    @ObservationIgnored var didRefresh: ((_ hadMicrophone: Bool, _ hadAccessibility: Bool) -> Void)?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+    private let isOffscreen: Bool
+
+    init(isOffscreen: Bool) { self.isOffscreen = isOffscreen }
+
+    isolated deinit {
+        if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
     }
 
-    var microphoneAuthorizationStatus: AVAuthorizationStatus {
-        AVCaptureDevice.authorizationStatus(for: .audio)
-    }
-
-    var microphonePermissionState: MicrophonePermissionState {
-        switch microphoneAuthorizationStatus {
-        case .notDetermined:
-            return .notDetermined
-        case .authorized:
-            return .authorized
-        case .denied, .restricted:
-            return .needsSettings
-        @unknown default:
-            return .unavailable
+    func startObserving() {
+        guard !isOffscreen, observer == nil else { return }
+        observer = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.accessibility.api"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refresh() }
         }
     }
 
-    var isMicrophoneGranted: Bool {
-        microphonePermissionState == .authorized
+    func refresh() {
+        guard !isOffscreen else { return }
+        update(microphone: currentMicrophonePermission, accessibility: isAccessibilityTrusted)
     }
 
-    func promptForAccessibility() {
-        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+    func beginAccessibilityPermissionFlow() {
+        guard !isOffscreen else { return }
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        refresh()
+        openSettings("Accessibility")
+        refresh()
     }
 
-    func openAccessibilitySettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
-            return
+    func beginMicrophonePermissionFlow() {
+        guard !isOffscreen else { return }
+        Task {
+            switch currentMicrophonePermission {
+            case .authorized: break
+            case .notDetermined: _ = await requestMicrophoneAccess()
+            case .needsSettings, .unavailable: openSettings("Microphone")
+            }
+            refresh()
         }
-
-        NSWorkspace.shared.open(url)
     }
 
-    func openMicrophoneSettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") else {
-            return
+    func authorizeRecording() async -> Bool {
+        guard !isOffscreen else { return microphoneGranted }
+        let state = currentMicrophonePermission
+        if state == .notDetermined {
+            microphonePermissionState = await requestMicrophoneAccess() ? .authorized : .needsSettings
+        } else {
+            microphonePermissionState = state
         }
-
-        NSWorkspace.shared.open(url)
+        return microphoneGranted
     }
 
-    func requestMicrophoneAccess() async -> Bool {
-        switch microphonePermissionState {
-        case .authorized:
-            return true
-        case .needsSettings, .unavailable:
-            return false
-        case .notDetermined:
-            return await withCheckedContinuation { continuation in
-                AVCaptureDevice.requestAccess(for: .audio) { granted in
-                    continuation.resume(returning: granted)
-                }
+    private func update(microphone: MicrophonePermissionState, accessibility: Bool) {
+        let hadMicrophone = microphoneGranted, hadAccessibility = accessibilityGranted
+        if microphonePermissionState != microphone { microphonePermissionState = microphone }
+        if accessibilityGranted != accessibility { accessibilityGranted = accessibility }
+        didRefresh?(hadMicrophone, hadAccessibility)
+    }
+
+    private var currentMicrophonePermission: MicrophonePermissionState {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .notDetermined: .notDetermined
+        case .authorized: .authorized
+        case .denied, .restricted: .needsSettings
+        @unknown default: .unavailable
+        }
+    }
+
+    private func openSettings(_ privacyPane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(privacyPane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func requestMicrophoneAccess() async -> Bool {
+        await withCheckedContinuation { continuation in
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                continuation.resume(returning: granted)
             }
         }
     }
+
+#if DEBUG
+    func setFixture(microphone: MicrophonePermissionState, accessibility: Bool) {
+        precondition(isOffscreen)
+        update(microphone: microphone, accessibility: accessibility)
+    }
+#endif
 }

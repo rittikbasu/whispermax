@@ -1,17 +1,12 @@
 import AVFoundation
+import CoreAudio
+import Engine
 import Foundation
 
-struct AudioCaptureConfiguration: Codable, Sendable {
-    let recordingID: UUID
-    let sampleRate: Double
-    let channelCount: UInt32
-}
-
-final class AudioRecorderService {
+final class AudioRecorderService: @unchecked Sendable {
     enum RecorderError: LocalizedError {
         case inputUnavailable(sampleRate: Double, channelCount: AVAudioChannelCount)
         case engineStartFailed(String)
-        case alreadyRecording
         case couldNotStartRecording
 
         var errorDescription: String? {
@@ -20,8 +15,6 @@ final class AudioRecorderService {
                 return "Audio input is still switching. Try again in a moment."
             case .engineStartFailed:
                 return "Audio input could not start. Try again in a moment."
-            case .alreadyRecording:
-                return "A recording is already in progress."
             case .couldNotStartRecording:
                 return "Could not start recording."
             }
@@ -33,260 +26,311 @@ final class AudioRecorderService {
                 return "input unavailable (sampleRate=\(sampleRate), channelCount=\(channelCount))"
             case .engineStartFailed(let message):
                 return "engine start failed (\(message))"
-            case .alreadyRecording:
-                return "recording already in progress"
             case .couldNotStartRecording:
                 return "could not start recording"
             }
         }
     }
 
+    static let targetSampleRate: Double = 16_000
+    private let deviceID: AudioObjectID?
+    private let onMeter: @MainActor @Sendable (Float, TimeInterval) -> Void
+    private let onDeviceLost: @MainActor @Sendable () -> Void
     private let stateLock = NSLock()
 
-    private var engine: AVAudioEngine?
-    private var recordingFile: AVAudioFile?
-    private var recordingURL: URL?
-    private var recordingID: UUID?
-    private var inputTapID: UUID?
-    private var captureConfiguration: AudioCaptureConfiguration?
-    private var shouldDiscardCurrentRecording = false
-    private var isStarting = false
-    private var isRecording = false
+    private var unit: AudioUnit?
+    @MainActor private var listenedDeviceID: AudioObjectID?
+    private static var deviceAliveAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+    private var inputFormat: AVAudioFormat?
+    private var monoFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var samples: [Float] = []
+    private var hasReceivedInput = false
     private var recordedDuration: TimeInterval = 0
     private var lastMeterEmissionTime: TimeInterval = 0
     private var ambientFloorDB: Float = -52
     private var displayedLevel: Float = 0
     private var recentRMSDB: [Float] = []
 
-    var onMeter: (@MainActor @Sendable (UUID, Float, TimeInterval) -> Void)?
-    var onFinish: (@MainActor @Sendable (URL, AudioCaptureConfiguration) -> Void)?
-    var onError: (@MainActor @Sendable (UUID, String) -> Void)?
-
-    func start(recordingID: UUID) throws {
-        stateLock.lock()
-        guard !isStarting, !isRecording else {
-            stateLock.unlock()
-            throw RecorderError.alreadyRecording
-        }
-        isStarting = true
-        stateLock.unlock()
-
-        defer {
-            stateLock.lock()
-            isStarting = false
-            stateLock.unlock()
-        }
-
-        try ModelLocator.prepareDirectories()
-
-        let url = ModelLocator.temporaryRecordingsDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("caf")
-
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-
-        let hardwareFormat = inputNode.outputFormat(forBus: 0)
-        guard hardwareFormat.channelCount > 0, hardwareFormat.sampleRate > 0 else {
-            throw RecorderError.inputUnavailable(
-                sampleRate: hardwareFormat.sampleRate,
-                channelCount: hardwareFormat.channelCount
-            )
-        }
-
-        guard let inputFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: hardwareFormat.sampleRate,
-            channels: hardwareFormat.channelCount,
-            interleaved: false
-        ) else {
-            throw RecorderError.inputUnavailable(
-                sampleRate: hardwareFormat.sampleRate,
-                channelCount: hardwareFormat.channelCount
-            )
-        }
-
-        let recordingFile = try AVAudioFile(
-            forWriting: url,
-            settings: inputFormat.settings,
-            commonFormat: inputFormat.commonFormat,
-            interleaved: inputFormat.isInterleaved
-        )
-        let inputTapID = UUID()
-
-        stateLock.lock()
-        shouldDiscardCurrentRecording = false
-        isRecording = true
-        recordedDuration = 0
-        lastMeterEmissionTime = 0
-        ambientFloorDB = -52
-        displayedLevel = 0
-        recentRMSDB.removeAll(keepingCapacity: true)
-        self.engine = engine
-        self.recordingFile = recordingFile
-        self.recordingURL = url
-        self.recordingID = recordingID
-        self.inputTapID = inputTapID
-        stateLock.unlock()
-
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(
-            onBus: 0,
-            bufferSize: 1_024,
-            format: inputFormat
-        ) { [weak self] buffer, _ in
-            self?.handleInputBuffer(buffer, recordingID: recordingID, tapID: inputTapID)
-        }
-
-        let outputFormat = engine.outputNode.inputFormat(forBus: 0)
-        do {
-            engine.prepare()
-            try engine.start()
-        } catch {
-            let detail = "\(Self.diagnosticDescription(for: error)); input \(Self.formatDescription(hardwareFormat)), output \(Self.formatDescription(outputFormat))"
-            inputNode.removeTap(onBus: 0)
-            engine.stop()
-            try? FileManager.default.removeItem(at: url)
-            stateLock.lock()
-            self.engine = nil
-            self.recordingFile = nil
-            self.recordingURL = nil
-            self.recordingID = nil
-            self.inputTapID = nil
-            self.captureConfiguration = nil
-            self.isRecording = false
-            stateLock.unlock()
-            throw RecorderError.engineStartFailed(detail)
-        }
-
-        stateLock.lock()
-        captureConfiguration = AudioCaptureConfiguration(
-            recordingID: recordingID,
-            sampleRate: hardwareFormat.sampleRate,
-            channelCount: hardwareFormat.channelCount
-        )
-        stateLock.unlock()
-    }
-
-    func stop() {
-        finishRecording(discard: false)
-    }
-
-    func cancel() {
-        finishRecording(discard: true)
-    }
-
-    private func finishRecording(discard: Bool) {
-        let engine: AVAudioEngine?
-        let recordingID: UUID?
-        let captureConfiguration: AudioCaptureConfiguration?
-
-        stateLock.lock()
-        guard isRecording else {
-            stateLock.unlock()
-            return
-        }
-
-        shouldDiscardCurrentRecording = discard
-        engine = self.engine
-        recordingID = self.recordingID
-        captureConfiguration = self.captureConfiguration
-        stateLock.unlock()
-
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-
-        let url: URL?
-        let shouldDiscard: Bool
-
-        stateLock.lock()
-        url = recordingURL
-        shouldDiscard = shouldDiscardCurrentRecording
-        self.engine = nil
-        self.recordingFile = nil
-        self.recordingURL = nil
-        self.recordingID = nil
-        self.inputTapID = nil
-        self.captureConfiguration = nil
-        self.shouldDiscardCurrentRecording = false
-        self.isRecording = false
-        self.recordedDuration = 0
-        self.lastMeterEmissionTime = 0
-        self.ambientFloorDB = -52
-        self.displayedLevel = 0
-        self.recentRMSDB.removeAll(keepingCapacity: true)
-        stateLock.unlock()
-
-        guard let recordingID else {
-            if let url { try? FileManager.default.removeItem(at: url) }
-            return
-        }
-
-        guard let url else {
-            Task { @MainActor [onError] in
-                onError?(recordingID, "Recording file could not be saved. Please try again.")
-            }
-            return
-        }
-
-        if shouldDiscard {
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
-
-        guard let captureConfiguration else {
-            try? FileManager.default.removeItem(at: url)
-            Task { @MainActor [onError] in
-                onError?(recordingID, "Recording details could not be saved. Please try again.")
-            }
-            return
-        }
-
-        Task { @MainActor [onFinish] in
-            onFinish?(url, captureConfiguration)
-        }
-    }
-
-    private static func diagnosticDescription(for error: Error) -> String {
-        let error = error as NSError
-        return "\(error.domain) (\(error.code)): \(error.localizedDescription)"
-    }
-
-    private static func formatDescription(_ format: AVAudioFormat) -> String {
-        "\(format.sampleRate) Hz / \(format.channelCount) ch"
-    }
-
-    private func handleInputBuffer(
-        _ buffer: AVAudioPCMBuffer,
-        recordingID expectedRecordingID: UUID,
-        tapID expectedTapID: UUID
+    init(
+        deviceID: AudioObjectID?,
+        onDeviceLost: @escaping @MainActor @Sendable () -> Void,
+        onMeter: @escaping @MainActor @Sendable (Float, TimeInterval) -> Void
     ) {
+        self.deviceID = deviceID
+        self.onDeviceLost = onDeviceLost
+        self.onMeter = onMeter
+    }
+
+    @MainActor
+    func start(until stop: StopSignal) async throws {
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        var newUnit: AudioUnit?
+        guard let component = AudioComponentFindNext(nil, &description),
+              AudioComponentInstanceNew(component, &newUnit) == noErr,
+              let unit = newUnit else {
+            throw RecorderError.engineStartFailed("input audio unit unavailable")
+        }
+        self.unit = unit
+        var started = false
+        defer {
+            if !started { cancel() }
+        }
+
+        var enable: UInt32 = 1
+        var disable: UInt32 = 0
+        var deviceID = deviceID ?? Self.defaultInputDeviceID()
+        try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enable, 4), "enable input")
+        try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disable, 4), "disable output")
+        try Self.check(AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &deviceID,
+            UInt32(MemoryLayout<AudioObjectID>.size)
+        ), "select input device")
+
+        var hardwareDescription = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        try Self.check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardwareDescription, &size), "read input format")
+        guard hardwareDescription.mChannelsPerFrame > 0, hardwareDescription.mSampleRate > 0 else {
+            throw RecorderError.inputUnavailable(
+                sampleRate: hardwareDescription.mSampleRate,
+                channelCount: hardwareDescription.mChannelsPerFrame
+            )
+        }
+        let hardwareFormat = AVAudioFormat(
+            standardFormatWithSampleRate: hardwareDescription.mSampleRate,
+            channelLayout: AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | hardwareDescription.mChannelsPerFrame)!
+        )
+        var clientDescription = hardwareFormat.streamDescription.pointee
+        try Self.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientDescription, size), "set client format")
+
+        let monoFormat = AVAudioFormat(standardFormatWithSampleRate: hardwareFormat.sampleRate, channels: 1)!
+        let converter: AVAudioConverter?
+        if hardwareFormat.sampleRate == Self.targetSampleRate {
+            converter = nil
+        } else {
+            let targetFormat = AVAudioFormat(standardFormatWithSampleRate: Self.targetSampleRate, channels: 1)!
+            guard let resampler = AVAudioConverter(from: monoFormat, to: targetFormat) else {
+                throw RecorderError.engineStartFailed("could not create sample rate converter")
+            }
+            resampler.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+            converter = resampler
+        }
+
+        stateLock.withLock {
+            self.inputFormat = hardwareFormat
+            self.monoFormat = monoFormat
+            self.converter = converter
+        }
+
+        var callback = AURenderCallbackStruct(
+            inputProc: Self.inputCallback,
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        try Self.check(AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_SetInputCallback,
+            kAudioUnitScope_Global,
+            0,
+            &callback,
+            UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+        ), "set input callback")
+        try Self.check(AudioUnitInitialize(unit), "initialize input")
+        var aliveAddress = Self.deviceAliveAddress
+        if AudioObjectAddPropertyListener(deviceID, &aliveAddress, Self.deviceAliveCallback, Unmanaged.passUnretained(self).toOpaque()) == noErr {
+            listenedDeviceID = deviceID
+        }
+        try Self.check(AudioOutputUnitStart(unit), "start input")
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        while self.unit != nil {
+            try Task.checkCancellation()
+            if stop.firedAt != nil || stateLock.withLock({ hasReceivedInput }) {
+                started = true
+                return
+            }
+            guard clock.now < deadline else {
+                throw RecorderError.couldNotStartRecording
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw CancellationError()
+    }
+
+    @MainActor
+    func stop() -> [Float] {
+        if let listenedDeviceID {
+            self.listenedDeviceID = nil
+            var address = Self.deviceAliveAddress
+            AudioObjectRemovePropertyListener(listenedDeviceID, &address, Self.deviceAliveCallback, Unmanaged.passUnretained(self).toOpaque())
+        }
+        if let unit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            self.unit = nil
+        }
+
+        return stateLock.withLock {
+            monoFormat = nil
+            inputFormat = nil
+            if let converter, hasReceivedInput {
+                let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: 4_096)!
+                var status: AVAudioConverterOutputStatus
+                repeat {
+                    status = converter.convert(to: output, error: nil) { _, outStatus in
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    if status == .error { break }
+                    samples.append(contentsOf: UnsafeBufferPointer(
+                        start: output.floatChannelData![0], count: Int(output.frameLength)
+                    ))
+                } while status == .haveData
+            }
+            converter = nil
+            let capturedSamples = samples
+            samples = []
+            return capturedSamples
+        }
+    }
+
+    @MainActor
+    func cancel() {
+        _ = stop()
+    }
+
+    private static let deviceAliveCallback: AudioObjectPropertyListenerProc = { deviceID, _, _, clientData in
+        let recorder = Unmanaged<AudioRecorderService>.fromOpaque(clientData!).takeUnretainedValue()
+        Task { @MainActor in
+            guard recorder.listenedDeviceID == deviceID else { return }
+            var address = deviceAliveAddress
+            var alive: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive)
+            if (status == noErr && alive == 0) ||
+                status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError {
+                recorder.onDeviceLost()
+            }
+        }
+        return noErr
+    }
+
+    private static func check(_ status: OSStatus, _ step: String) throws {
+        guard status == noErr else {
+            throw RecorderError.engineStartFailed("\(step) (\(status))")
+        }
+    }
+
+    private static func defaultInputDeviceID() -> AudioObjectID {
+        var deviceID = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
+        return deviceID
+    }
+
+    private static let inputCallback: AURenderCallback = { refCon, flags, timeStamp, bus, frameCount, _ in
+        Unmanaged<AudioRecorderService>.fromOpaque(refCon).takeUnretainedValue()
+            .renderInput(flags: flags, timeStamp: timeStamp, bus: bus, frameCount: frameCount)
+    }
+
+    private func renderInput(
+        flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+        timeStamp: UnsafePointer<AudioTimeStamp>,
+        bus: UInt32,
+        frameCount: UInt32
+    ) -> OSStatus {
+        guard let unit, let inputFormat,
+              let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount) else { return noErr }
+        buffer.frameLength = frameCount
+        let status = AudioUnitRender(unit, flags, timeStamp, bus, frameCount, buffer.mutableAudioBufferList)
+        if status == noErr {
+            handleInputBuffer(buffer)
+        }
+        return status
+    }
+
+    private func handleInputBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard let channelData = buffer.floatChannelData, buffer.frameLength > 0 else { return }
         let metrics = Self.signalMetrics(from: buffer)
         let duration: TimeInterval
         let shouldEmitMeter: Bool
         let emittedLevel: Float
 
         stateLock.lock()
-        guard self.recordingID == expectedRecordingID,
-              self.inputTapID == expectedTapID,
-              let recordingFile
-        else {
+        guard let monoFormat else {
             stateLock.unlock()
             return
         }
-        let recordingID = expectedRecordingID
+        let monoBuffer: AVAudioPCMBuffer
+        if buffer.format.channelCount == 1, buffer.format == monoFormat {
+            monoBuffer = buffer
+        } else {
+            monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength)!
+            monoBuffer.frameLength = buffer.frameLength
+            let monoData = monoBuffer.floatChannelData![0]
+            let channelCount = Int(buffer.format.channelCount)
+            let stride = buffer.stride
+            for frame in 0..<Int(buffer.frameLength) {
+                var sample: Float = 0
+                for channel in 0..<channelCount {
+                    sample += channelData[channel][frame * stride]
+                }
+                monoData[frame] = sample / Float(channelCount)
+            }
+        }
 
-        do {
-            try recordingFile.write(from: buffer)
-        } catch {
-            stateLock.unlock()
-            failRecording(
-                message: "Recording failed.",
-                recordingID: recordingID,
-                tapID: expectedTapID
-            )
-            return
+        if let converter {
+            let ratio = converter.outputFormat.sampleRate / monoFormat.sampleRate
+            let capacity = AVAudioFrameCount(ceil(Double(monoBuffer.frameLength) * ratio)) + 1
+            let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity)!
+            nonisolated(unsafe) var input: AVAudioPCMBuffer? = monoBuffer
+            var status: AVAudioConverterOutputStatus
+            repeat {
+                status = converter.convert(to: output, error: nil) { _, outStatus in
+                    guard let buffer = input else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    input = nil
+                    outStatus.pointee = .haveData
+                    return buffer
+                }
+                if status == .error {
+                    stateLock.unlock()
+                    return
+                }
+                samples.append(contentsOf: UnsafeBufferPointer(
+                    start: output.floatChannelData![0], count: Int(output.frameLength)
+                ))
+            } while status == .haveData
+        } else {
+            samples.append(contentsOf: UnsafeBufferPointer(
+                start: monoBuffer.floatChannelData![0], count: Int(monoBuffer.frameLength)
+            ))
         }
+        hasReceivedInput = true
 
         recordedDuration += Double(buffer.frameLength) / buffer.format.sampleRate
         duration = recordedDuration
@@ -305,141 +349,9 @@ final class AudioRecorderService {
             return
         }
 
-        let onMeter = self.onMeter
-        Task { @MainActor in
-            onMeter?(expectedRecordingID, emittedLevel, duration)
-        }
-    }
-
-#if DEBUG
-    func runStaleTapBufferIntegrationCheck() -> Bool {
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: false
-        ), let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512) else {
-            return false
-        }
-        buffer.frameLength = 512
-        if let samples = buffer.floatChannelData?.pointee {
-            for index in 0..<Int(buffer.frameLength) {
-                samples[index] = 0.1
-            }
-        } else {
-            return false
-        }
-
-        let activeRecordingID = UUID()
-        let staleSessionID = UUID()
-        let activeTapID = UUID()
-        let staleTapID = UUID()
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("whispermax-stale-tap-\(activeRecordingID.uuidString).caf")
-        let file: AVAudioFile
-        do {
-            file = try AVAudioFile(
-                forWriting: fileURL,
-                settings: format.settings,
-                commonFormat: format.commonFormat,
-                interleaved: format.isInterleaved
-            )
-        } catch {
-            return false
-        }
-        defer {
-            stateLock.lock()
-            recordingFile = nil
-            recordingURL = nil
-            recordingID = nil
-            inputTapID = nil
-            isRecording = false
-            recordedDuration = 0
-            stateLock.unlock()
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-
-        stateLock.lock()
-        guard !isStarting, !isRecording, recordingFile == nil else {
-            stateLock.unlock()
-            return false
-        }
-        recordingFile = file
-        recordingURL = fileURL
-        recordingID = activeRecordingID
-        inputTapID = activeTapID
-        isRecording = true
-        stateLock.unlock()
-
-        handleInputBuffer(buffer, recordingID: staleSessionID, tapID: activeTapID)
-        handleInputBuffer(buffer, recordingID: activeRecordingID, tapID: staleTapID)
-        failRecording(
-            message: "Stale attempt error",
-            recordingID: activeRecordingID,
-            tapID: staleTapID
-        )
-
-        stateLock.lock()
-        let staleCallbacksWereRejected = recordingID == activeRecordingID
-            && inputTapID == activeTapID
-            && recordingFile === file
-            && recordingURL == fileURL
-            && isRecording
-            && recordedDuration == 0
-            && file.length == 0
-        stateLock.unlock()
-        return staleCallbacksWereRejected
-    }
-#endif
-
-    private func failRecording(
-        message: String,
-        recordingID expectedRecordingID: UUID,
-        tapID expectedTapID: UUID
-    ) {
-        let engine: AVAudioEngine?
-        let recordingURL: URL?
-        let recordingID: UUID?
-        let onError = self.onError
-
-        stateLock.lock()
-        guard isRecording,
-              self.recordingID == expectedRecordingID,
-              self.inputTapID == expectedTapID
-        else {
-            stateLock.unlock()
-            return
-        }
-
-        engine = self.engine
-        recordingURL = self.recordingURL
-        recordingID = self.recordingID
-        self.engine = nil
-        self.recordingFile = nil
-        self.recordingURL = nil
-        self.recordingID = nil
-        self.inputTapID = nil
-        self.captureConfiguration = nil
-        self.shouldDiscardCurrentRecording = false
-        self.isRecording = false
-        self.recordedDuration = 0
-        self.lastMeterEmissionTime = 0
-        self.ambientFloorDB = -52
-        self.displayedLevel = 0
-        self.recentRMSDB.removeAll(keepingCapacity: true)
-        stateLock.unlock()
-
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-
-        if let recordingURL {
-            try? FileManager.default.removeItem(at: recordingURL)
-        }
-
-        if let recordingID {
-            Task { @MainActor in
-                onError?(recordingID, message)
-            }
+        Task { @MainActor [weak self] in
+            guard let self, self.unit != nil else { return }
+            self.onMeter(emittedLevel, duration)
         }
     }
 
@@ -491,6 +403,7 @@ final class AudioRecorderService {
 
         let frameCount = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
+        let stride = buffer.stride
         var sumSquares: Float = 0
         var peak: Float = 0
 
@@ -498,7 +411,7 @@ final class AudioRecorderService {
             var monoSample: Float = 0
 
             for channel in 0..<channelCount {
-                monoSample += channelData[channel][frame]
+                monoSample += channelData[channel][frame * stride]
             }
 
             monoSample /= Float(channelCount)

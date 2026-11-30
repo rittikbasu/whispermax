@@ -1,7 +1,7 @@
 name: WhisperMax
 options:
   deploymentTarget:
-    macOS: "15.0"
+    macOS: "26.0"
   defaultConfig: Release
   createIntermediateGroups: true
 settings:
@@ -9,34 +9,50 @@ settings:
     PRODUCT_NAME: whispermax
     PRODUCT_BUNDLE_IDENTIFIER: com.whispermax.app
     MARKETING_VERSION: 0.1.7
-    CURRENT_PROJECT_VERSION: 8
+    CURRENT_PROJECT_VERSION: 9002
     VERSIONING_SYSTEM: apple-generic
     CODE_SIGN_ENTITLEMENTS: WhisperMax/WhisperMax.entitlements
     SWIFT_VERSION: 6.0
-    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
     ENABLE_DEBUG_DYLIB: NO
     GENERATE_INFOPLIST_FILE: NO
-    INFOPLIST_FILE: WhisperMax/Info.plist
+    REGISTER_PRODUCT_WITH_LAUNCH_SERVICES: NO
     CLANG_CXX_LANGUAGE_STANDARD: "gnu++20"
+  configs:
+    Debug:
+      PRODUCT_NAME: whispermax-fluid-speech-pro-trial
+      PRODUCT_BUNDLE_IDENTIFIER: com.whispermax.fluid-speech-pro-trial
+      CURRENT_PROJECT_VERSION: 9001
+      OTHER_LDFLAGS: "$(inherited) -Wl,-dead_strip_dylibs"
+    Release:
+      ARCHS: arm64
+      ONLY_ACTIVE_ARCH: NO
+      ENABLE_HARDENED_RUNTIME: YES
 packages:
-  PhononCoreML:
-    url: https://github.com/fermionresearch/phonon-coreml
-    exactVersion: 1.1.2
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
-    from: 2.9.1
+    exactVersion: 2.9.1
+  Engine:
+    path: Engine
+  FluidAudio:
+    url: https://github.com/altic-dev/FluidAudio.git
+    revision: 386f7195670b77f2954c7ee143ec63fcb50b6c3b
 targets:
   WhisperMax:
     type: application
     platform: macOS
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: WhisperMax/Audio/AudioInputDeviceListeners.h
+      configs:
+        Debug:
+          INFOPLIST_FILE: WhisperMax/Info.plist
+        Release:
+          INFOPLIST_FILE: WhisperMax/Info-Release.plist
     sources:
       - path: WhisperMax
-        excludes:
-          - "**/__pycache__/**"
-          - "Core/TranscriptionChunkPolicy.swift"
-          - "Transcription/WhisperEngine.swift"
+        excludes: [Info.plist, Info-Release.plist]
     dependencies:
-      - package: PhononCoreML
       - package: Sparkle
-      - framework: Vendor/whisper.xcframework
-        embed: true
+      - package: Engine
+      - package: FluidAudio

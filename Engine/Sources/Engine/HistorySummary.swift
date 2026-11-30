@@ -1,0 +1,83 @@
+import Foundation
+
+public struct HistorySummary {
+    public struct Day {
+        public let date: Date
+        public let words: Int
+        public let level: Int?
+        public let isToday: Bool
+    }
+
+    public let days: [Day]
+    public let words: Int
+    public let savedMinutes: Double
+    public let speakingPace: Int?
+    public let longestRun: Int?
+    private let locale: Locale
+
+    public init(
+        totals: [String: DailyTotal], now: Date, calendar localCalendar: Calendar = .current,
+        locale: Locale = .current
+    ) {
+        self.locale = locale
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = localCalendar.timeZone
+        calendar.firstWeekday = 2
+        calendar.minimumDaysInFirstWeek = 4
+        let today = calendar.startOfDay(for: now)
+        let keyFormat = Date.VerbatimFormatStyle(
+            format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits)",
+            locale: Locale(identifier: "en_US_POSIX"), timeZone: calendar.timeZone, calendar: calendar
+        )
+        let yearAgo = calendar.date(byAdding: .year, value: -1, to: today)!
+        let active = totals.compactMap { key, total -> (Date, DailyTotal)? in
+            guard total.words > 0,
+                  let date = try? Date(key, strategy: keyFormat.parseStrategy),
+                  date <= today else { return nil }
+            return (date, total)
+        }.sorted { $0.0 < $1.0 }
+        let firstDay = active.first?.0 ?? today
+        let useDays = calendar.dateComponents([.day], from: firstDay, to: today).day! + 1
+        let trailing = firstDay <= yearAgo
+        let currentMonday = calendar.dateInterval(of: .weekOfYear, for: today)!.start
+        let start = trailing ? calendar.date(byAdding: .weekOfYear, value: -52, to: currentMonday)!
+            : calendar.dateInterval(of: .weekOfYear, for: firstDay)!.start
+        let counts = Dictionary(active.map { ($0.0, $0.1.words) }, uniquingKeysWith: max)
+        let distribution = active.map { $0.1.words }.sorted()
+        let thresholds = distribution.isEmpty ? [] : [0.25, 0.6, 0.85].map {
+            distribution[Int((Double(distribution.count - 1) * $0).rounded())]
+        }
+        days = (0..<(53 * 7)).map { offset in
+            let date = calendar.date(byAdding: .day, value: offset, to: start)!
+            let words = counts[date, default: 0]
+            let level = words == 0 ? 0 : thresholds.isEmpty || words == distribution[distribution.count / 2] ? 2
+                : 1 + thresholds.filter { words > $0 }.count
+            return Day(date: date, words: words, level: date > today ? nil : level, isToday: date == today)
+        }
+
+        let periodDays = trailing ? active.filter { $0.0 > yearAgo } : active
+        let wordCount = periodDays.reduce(0) { count, day in
+            count + min(Int.max - count, day.1.words)
+        }
+        let seconds = periodDays.reduce(0) { $0 + $1.1.seconds }
+        words = wordCount
+        savedMinutes = max(0, Double(wordCount) / 45 - seconds / 60)
+        speakingPace = useDays > 7 && seconds >= 1 && seconds.isFinite
+            ? Int(exactly: (Double(wordCount) * 60 / seconds).rounded()) : nil
+        var longest = 0
+        var run = 0
+        var previous: Date?
+        for (date, _) in periodDays {
+            run = previous.flatMap { calendar.date(byAdding: .day, value: 1, to: $0) } == date ? run + 1 : 1
+            longest = max(longest, run)
+            previous = date
+        }
+        longestRun = useDays > 7 && longest > 1 ? longest : nil
+    }
+
+    public var savedTime: String? {
+        guard savedMinutes >= 10 else { return nil }
+        let hours = Int((savedMinutes / 60).rounded())
+        return savedMinutes < 60 ? "\(Int(savedMinutes.rounded(.down))) minutes" : "\(hours.formatted(.number.locale(locale))) \(hours == 1 ? "hour" : "hours")"
+    }
+}

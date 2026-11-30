@@ -2,7 +2,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-DIST_DIR="$ROOT_DIR/dist"
+source "$ROOT_DIR/Scripts/verify-release-app.sh"
+case "${1:-}" in
+  "") DIST_DIR="$ROOT_DIR/dist/local" ;;
+  --release) DIST_DIR="$ROOT_DIR/dist/release" ;;
+  *) echo "Usage: $0 [--release]" >&2; exit 2 ;;
+esac
+[[ $# -le 1 ]] || exit 2
 RESOURCE_DIR="$ROOT_DIR/Scripts/Resources"
 
 require_command() {
@@ -13,11 +19,6 @@ require_command() {
   fi
 }
 
-yaml_value() {
-  local key="$1"
-  sed -n "s/^    ${key}: //p" "$ROOT_DIR/project.yml" | head -n 1
-}
-
 require_command ditto
 require_command hdiutil
 require_command osascript
@@ -25,8 +26,9 @@ require_command shasum
 require_command swift
 require_command sips
 
-PRODUCT_NAME="$(yaml_value PRODUCT_NAME)"
-VERSION="$(yaml_value MARKETING_VERSION)"
+PRODUCT_NAME="$(release_yaml_value PRODUCT_NAME)"
+VERSION="$(release_yaml_value MARKETING_VERSION)"
+BUILD_NUMBER="$(release_yaml_value CURRENT_PROJECT_VERSION)"
 
 if [[ -z "$PRODUCT_NAME" || -z "$VERSION" ]]; then
   echo "Failed to read PRODUCT_NAME or MARKETING_VERSION from project.yml" >&2
@@ -46,7 +48,7 @@ ALIAS_BADGE_ICON_PATH="/System/Library/CoreServices/CoreTypes.bundle/Contents/Re
 
 if [[ ! -f "$ZIP_PATH" ]]; then
   echo "Missing release archive: $ZIP_PATH" >&2
-  echo "Run ./Scripts/package-release.sh first." >&2
+  echo "Package the app ZIP in the same mode first." >&2
   exit 1
 fi
 
@@ -72,14 +74,13 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$EXTRACT_DIR" "$STAGING_DIR" "$BACKGROUND_DIR" "$DIST_DIR"
-rm -f "$DMG_PATH" "$DMG_CHECKSUM_PATH" "$STABLE_DMG_PATH" "$STABLE_DMG_CHECKSUM_PATH"
 
 ditto -x -k "$ZIP_PATH" "$EXTRACT_DIR"
 
-APP_PATH="$(find "$EXTRACT_DIR" -maxdepth 1 -name '*.app' -type d | head -n 1)"
-if [[ -z "$APP_PATH" ]]; then
-  echo "No .app bundle found inside $ZIP_PATH" >&2
-  exit 1
+APP_PATH="$EXTRACT_DIR/whispermax.app"
+verify_release_bundle "$APP_PATH" "$VERSION" "$BUILD_NUMBER"
+if [[ "${1:-}" == --release ]]; then
+  verify_distribution_app "$APP_PATH" "$TMP_DIR/entitlements.plist"
 fi
 
 APP_BUNDLE_NAME="$(basename "$APP_PATH")"
@@ -209,3 +210,4 @@ printf '%s  %s\n' "$STABLE_DMG_CHECKSUM" "$(basename "$STABLE_DMG_PATH")" > "$ST
 echo "Created $DMG_PATH"
 echo "Created $STABLE_DMG_PATH"
 echo "SHA256 $DMG_CHECKSUM"
+if [[ "${1:-}" != --release ]]; then echo "Unsigned local artifact for inspection only."; fi
