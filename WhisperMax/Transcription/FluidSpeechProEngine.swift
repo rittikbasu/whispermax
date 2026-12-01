@@ -42,7 +42,13 @@ actor FluidSpeechProEngine {
         let url: URL
     }
 
-    private struct HintOutput {
+    private struct Probabilities: Sendable {
+        let prepared: PreparedHints
+        let result: CtcKeywordSpotter.LogProbabilitiesResult
+        let ms: Int
+    }
+
+    private struct HintOutput: Sendable {
         var text: String?
         var metrics: HintMetrics
         let finishedAt = ContinuousClock.now
@@ -146,19 +152,18 @@ actor FluidSpeechProEngine {
         let paddedSamples = samples.count < 16_000
             ? samples + Array(repeating: 0, count: 16_000 - samples.count)
             : samples
-        let (recognition, recognitionInput) = AsyncStream<ASRResult>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let (hintOutput, hintInput) = AsyncStream<HintOutput>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let hintWork = preparation.map { preparation in
-            Task.detached(priority: .userInitiated) {
-                defer { hintInput.finish() }
-                let output = await Self.rescore(preparation, samples: paddedSamples, recognition: recognition, metrics: metrics)
-                guard !Task.isCancelled else { return }
-                hintInput.yield(output)
+        // CTC hears the same audio while TDT runs; it needs TDT's words only to rescore.
+        let probabilities = preparation.map { preparation in
+            Task.detached(priority: .userInitiated) { () async throws -> Probabilities in
+                let prepared = try await preparation.value
+                try Task.checkCancellation()
+                let start = ContinuousClock.now
+                let result = try await prepared.spotter.computeLogProbabilities(audioSamples: paddedSamples)
+                return Probabilities(prepared: prepared, result: result, ms: Int((ContinuousClock.now - start) / .milliseconds(1)))
             }
         }
         defer {
-            recognitionInput.finish()
-            hintWork?.cancel()
+            probabilities?.cancel()
             preparation?.cancel()
             lastInferenceFinished = .now
         }
@@ -186,29 +191,28 @@ actor FluidSpeechProEngine {
             }
             return Transcript(recognition: result, hintedText: final, hints: metrics)
         }
-        guard hintWork != nil else { return finish(nil, metrics) }
+        guard let probabilities else { return finish(nil, metrics) }
 
-        recognitionInput.yield(result)
-        recognitionInput.finish()
-        // Race the stream reader, not the Core ML work. Core ML can finish a
-        // prediction after cancellation, and waiting for it would defeat the deadline.
-        let output = await withTaskGroup(of: HintOutput?.self) { group in
-            group.addTask {
-                var iterator = hintOutput.makeAsyncIterator()
-                return await iterator.next()
-            }
-            group.addTask {
-                try? await Task.sleep(until: deadline, clock: .continuous)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        // Wait on a stream the deadline closes, not on the Core ML work: a prediction can
+        // finish after cancellation, and waiting for it would defeat the deadline.
+        let (outputs, input) = AsyncStream<HintOutput>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let rescoring = Task.detached(priority: .userInitiated) {
+            input.yield(await Self.rescore(probabilities, result: result, metrics: metrics))
+            input.finish()
         }
-        try Task.checkCancellation()
-        if let output, output.finishedAt <= deadline {
+        let timer = Task.detached {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            input.finish()
+        }
+        defer {
+            rescoring.cancel()
+            timer.cancel()
+        }
+        for await output in outputs where output.finishedAt <= deadline {
+            try Task.checkCancellation()
             return finish(output.text, output.metrics)
         }
+        try Task.checkCancellation()
         var timeout = metrics
         timeout.timedOut = true
         return finish(nil, timeout)
@@ -230,25 +234,17 @@ actor FluidSpeechProEngine {
     }
 
     private static func rescore(
-        _ preparation: Task<PreparedHints, Error>, samples: [Float],
-        recognition: AsyncStream<ASRResult>, metrics: HintMetrics
+        _ probabilities: Task<Probabilities, Error>, result: ASRResult, metrics: HintMetrics
     ) async -> HintOutput {
         var metrics = metrics
         do {
-            let prepared = try await preparation.value
+            let ctc = try await probabilities.value
+            metrics.ctcMs = ctc.ms
             try Task.checkCancellation()
-            let ctcStart = ContinuousClock.now
-            let probabilities = try await prepared.spotter.computeLogProbabilities(audioSamples: samples)
-            metrics.ctcMs = Int((ContinuousClock.now - ctcStart) / .milliseconds(1))
-            try Task.checkCancellation()
-            var iterator = recognition.makeAsyncIterator()
-            guard let result = await iterator.next(), let timings = result.tokenTimings, !timings.isEmpty else {
-                return HintOutput(metrics: metrics)
-            }
-            try Task.checkCancellation()
-            let output = prepared.rescorer.ctcTokenRescore(
-                transcript: result.text, tokenTimings: timings, logProbs: probabilities.logProbs,
-                frameDuration: probabilities.frameDuration, cbw: 0, marginSeconds: 0.5, minSimilarity: 0.7
+            guard let timings = result.tokenTimings, !timings.isEmpty else { return HintOutput(metrics: metrics) }
+            let output = ctc.prepared.rescorer.ctcTokenRescore(
+                transcript: result.text, tokenTimings: timings, logProbs: ctc.result.logProbs,
+                frameDuration: ctc.result.frameDuration, cbw: 0, marginSeconds: 0.5, minSimilarity: 0.7
             )
             let edits = output.replacements.compactMap { edit -> DictionaryHintEdit? in
                 guard edit.shouldReplace, let replacement = edit.replacementWord else { return nil }
