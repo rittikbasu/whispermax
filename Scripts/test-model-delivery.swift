@@ -219,6 +219,8 @@ struct ModelDeliveryTests {
         FixtureProtocol.serve([])
         let installedURL = try await package(version).verifiedInstallation()
         precondition(installedURL != nil)
+        let quickURL = try await package(version).verifiedInstallation(quick: true)
+        precondition(quickURL == installedURL)
         let lock = open(version.appendingPathComponent("delivery.lock").path, O_RDWR)
         precondition(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
         try await verifyInstall(package(version), root: version)
@@ -230,10 +232,27 @@ struct ModelDeliveryTests {
         precondition(unexpected == nil)
         try FileManager.default.removeItem(at: version.appendingPathComponent("pack/Encoder.mlmodelc/unlisted.bin"))
         try write(Data(repeating: 0, count: body.count), to: installed, under: version)
-        let corruptURL = try await package(version).verifiedInstallation()
+        let corruptURL = try await package(version).verifiedInstallation(quick: true)
         precondition(corruptURL == nil)
         FixtureProtocol.serve([Reply(body: body)])
         try await verifyInstall(package(version), root: version)
+
+        // Bytes changed in place with the date put back pass the quick check; install still repairs them.
+        let weightsURL = version.appendingPathComponent(installed)
+        let date = Date(timeIntervalSinceReferenceDate: 800_000_000) // whole seconds survive setAttributes
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: weightsURL.path)
+        let stamped = try await package(version).verifiedInstallation() // records the stamp
+        precondition(stamped != nil)
+        let handle = try FileHandle(forWritingTo: weightsURL)
+        try handle.write(contentsOf: Data(repeating: 0, count: body.count))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: weightsURL.path)
+        let trustedURL = try await package(version).verifiedInstallation(quick: true)
+        precondition(trustedURL != nil)
+        FixtureProtocol.serve([Reply(body: body)])
+        try await verifyInstall(package(version), root: version)
+        let repairedURL = try await package(version).verifiedInstallation()
+        precondition(repairedURL != nil)
         let legacyBytes = try Data(contentsOf: root.appendingPathComponent(legacy))
         precondition(FixtureProtocol.requests.map(\.range) == [nil] && legacyBytes == original)
     }

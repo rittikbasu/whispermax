@@ -1266,7 +1266,7 @@ final class AppController {
     private func prepareInitialModel() async throws {
         transcriptionEngine = try await ModelLocator.prepareModel(
             in: ModelLocator.modelsDirectory,
-            verify: { try await FluidSpeechProModelPackage.publicPack(in: $0).verifiedInstallation() },
+            verify: { try await FluidSpeechProModelPackage.publicPack(in: $0).verifiedInstallation(quick: true) },
             warm: { try await self.warmModel(at: $0) },
             downloadAndWarm: {
                 let package = try FluidSpeechProModelPackage.publicPack(in: $0)
@@ -1359,8 +1359,11 @@ final class AppController {
         let directory = ModelLocator.deliveryDirectory(in: ModelLocator.modelsDirectory)
         let delivery = Task.detached(priority: .background) {
             do {
-                let url = try await FluidSpeechProModelPackage.vocabularyPack(in: directory).install { _ in }
-                try await engine.warmVocabularyModel(at: url)
+                let package = try FluidSpeechProModelPackage.vocabularyPack(in: directory)
+                if let url = try await package.verifiedInstallation(quick: true),
+                   (try? await engine.warmVocabularyModel(at: url)) != nil { return true }
+                // A pack that won't load gets the full check, and a fresh copy if that fails.
+                try await engine.warmVocabularyModel(at: package.install { _ in })
                 return true
             } catch { return false }
         }

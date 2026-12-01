@@ -111,16 +111,35 @@ actor FluidSpeechProModelPackage {
         return try check(root, prefix: "")
     }
 
-    func verifiedInstallation() throws -> URL? {
+    /// `quick` trusts files whose size, date and file number match the last full check; repair always hashes.
+    func verifiedInstallation(quick: Bool = false) throws -> URL? {
         guard try itemType(at: directory.deletingLastPathComponent()) == .typeDirectory,
               try itemType(at: directory) == .typeDirectory,
               try itemType(at: installation) == .typeDirectory,
               try checkContents(of: installation, pruning: false) else { return nil }
+        var stamps: [String: [Double]] = [:]
+        for file in files {
+            guard let url = try fileURL(file, in: installation, createParents: false) else { return nil }
+            stamps[file.path] = try stamp(at: url)
+        }
+        if quick, let data = try? Data(contentsOf: stampURL),
+           (try? JSONDecoder().decode([String: [Double]].self, from: data)) == stamps { return installation }
         for file in files {
             guard let url = try fileURL(file, in: installation, createParents: false),
                   try matches(file, at: url) else { return nil }
         }
+        try? JSONEncoder().encode(stamps).write(to: stampURL, options: .atomic)
         return installation
+    }
+
+    // Beside the pack, which must hold only its own files.
+    private var stampURL: URL { directory.appendingPathComponent("verified.json") }
+
+    private func stamp(at url: URL) throws -> [Double] {
+        let attributes = try manager.attributesOfItem(atPath: url.path)
+        guard let size = attributes[.size] as? Int64, let date = attributes[.modificationDate] as? Date,
+              let number = attributes[.systemFileNumber] as? Int else { return [] }
+        return [Double(size), date.timeIntervalSinceReferenceDate, Double(number)]
     }
 
     func install(progress: @escaping @Sendable (Progress) -> Void) async throws -> URL {
