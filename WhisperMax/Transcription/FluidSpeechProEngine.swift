@@ -19,6 +19,7 @@ actor FluidSpeechProEngine {
         var ctcMs = 0 // No completed CTC prediction when zero.
         var timedOut = false
         var failed = false
+        var soundAlike = 0
     }
 
     struct Transcript: Sendable {
@@ -52,7 +53,7 @@ actor FluidSpeechProEngine {
     private var warmUp: Task<Void, Never>?
     // Reuse the warmed Core ML models so a dictation never waits for a fresh load.
     private var vocabularyModel: VocabularyModel?
-    private var hintTerms = 0
+    private var hintVocabulary: [String] = []
     private var hintPreparation: Task<PreparedHints, Error>?
 
     init(modelURL: URL, hintBudget: Duration = .milliseconds(150)) {
@@ -111,7 +112,7 @@ actor FluidSpeechProEngine {
 
     func prepareHints(vocabulary: [String]) {
         cancelHints()
-        hintTerms = vocabulary.count
+        hintVocabulary = vocabulary
         guard !Task.isCancelled, !vocabulary.isEmpty, let vocabularyModel else { return }
         hintPreparation = Task.detached(priority: .userInitiated) {
             let terms = vocabulary.compactMap { term -> CustomVocabularyTerm? in
@@ -130,14 +131,15 @@ actor FluidSpeechProEngine {
     func cancelHints() {
         hintPreparation?.cancel()
         hintPreparation = nil
-        hintTerms = 0
+        hintVocabulary = []
     }
 
     func transcribe(samples: [Float]) async throws -> Transcript {
         let preparation = hintPreparation
-        let metrics = HintMetrics(terms: hintTerms)
+        let vocabulary = hintVocabulary
+        let metrics = HintMetrics(terms: vocabulary.count)
         hintPreparation = nil
-        hintTerms = 0
+        hintVocabulary = []
 
         let paddedSamples = samples.count < 16_000
             ? samples + Array(repeating: 0, count: 16_000 - samples.count)
@@ -164,7 +166,18 @@ actor FluidSpeechProEngine {
         let result = try await recognize(paddedSamples)
         let deadline = ContinuousClock.now + hintBudget
         try Task.checkCancellation()
-        guard hintWork != nil else { return Transcript(recognition: result, hints: metrics) }
+        // Sound-alike names run last, on what the rescorer left, and need no second model.
+        func finish(_ hinted: String?, _ metrics: HintMetrics) -> Transcript {
+            guard !vocabulary.isEmpty, let timings = result.tokenTimings else {
+                return Transcript(recognition: result, hintedText: hinted, hints: metrics)
+            }
+            let sound = soundAlikeHints(hinted ?? result.text, original: result.text,
+                                        tokens: timings.map { ($0.token, $0.confidence) }, terms: vocabulary)
+            var metrics = metrics
+            metrics.soundAlike = sound.replaced
+            return Transcript(recognition: result, hintedText: sound.replaced > 0 ? sound.text : hinted, hints: metrics)
+        }
+        guard hintWork != nil else { return finish(nil, metrics) }
 
         recognitionInput.yield(result)
         recognitionInput.finish()
@@ -185,11 +198,11 @@ actor FluidSpeechProEngine {
         }
         try Task.checkCancellation()
         if let output, output.finishedAt <= deadline {
-            return Transcript(recognition: result, hintedText: output.text, hints: output.metrics)
+            return finish(output.text, output.metrics)
         }
         var timeout = metrics
         timeout.timedOut = true
-        return Transcript(recognition: result, hints: timeout)
+        return finish(nil, timeout)
     }
 
     private func recognize(_ samples: [Float]) async throws -> ASRResult {

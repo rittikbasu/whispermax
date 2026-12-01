@@ -49,7 +49,7 @@ public func gateDictionaryHints(
     return (output, accepted, edits.count - accepted)
 }
 
-private func dictionaryTimedWords(_ tokens: [(text: String, confidence: Float)]) -> [(text: String, confidences: [Float])] {
+func dictionaryTimedWords(_ tokens: [(text: String, confidence: Float)]) -> [(text: String, confidences: [Float])] {
     var words: [(text: String, confidences: [Float])] = []
     var text = ""
     var confidences: [Float] = []

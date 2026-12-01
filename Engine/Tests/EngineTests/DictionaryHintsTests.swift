@@ -88,3 +88,30 @@ private func entry(_ text: String, created: Double = 0, learned: Double? = nil) 
     WordDictionaryEntry(id: UUID(), text: text, createdAt: Date(timeIntervalSince1970: created),
                         learnedAt: learned.map(Date.init(timeIntervalSince1970:)))
 }
+
+@Test func soundKeysMatchNamesTheModelMisspells() {
+    #expect(soundKey("Zentrik") == soundKey("Sentrick"))
+    #expect(soundKey("Lumabase") == soundKey("Loomerbase"))
+    #expect(soundKey("Vorrel") == soundKey("Forel"))
+    #expect(soundKey("Zentrik") != soundKey("Sandwich"))
+}
+
+@Test func replacesUnsureSoundAlikesWithDictionaryNames() {
+    let text = "Ask Sentrick's team, then Loomer base and Zentra."
+    let tokens: [(text: String, confidence: Float)] = [
+        (" Ask", 0.99), (" Sen", 0.4), ("trick", 0.7), ("'s", 0.9), (" team", 0.98), (",", 0.5),
+        (" then", 0.99), (" Loo", 0.6), ("mer", 0.8), (" base", 0.85), (" and", 0.99), (" Zentra", 0.99), (".", 0.9),
+    ]
+    let output = soundAlikeHints(text, original: text, tokens: tokens, terms: ["Zentrik", "Lumabase", "Zentra"])
+    #expect(output.text == "Ask Zentrik's team, then Lumabase and Zentra.")
+    #expect(output.replaced == 2)
+}
+
+@Test func leavesConfidentWordsShortSpansAndEarlierHintsAlone() {
+    let tokens: [(text: String, confidence: Float)] = [(" Sentrick", 0.95), (" keep", 0.2), (" the", 0.2), (" TDT", 0.2)]
+    let original = "Sentrick keep the TDT"
+    #expect(soundAlikeHints(original, original: original, tokens: tokens, terms: ["Zentrik", "KPT", "TTK"]).replaced == 0)
+    // A word the rescorer already changed has no low confidence to act on.
+    let unsure: [(text: String, confidence: Float)] = [(" Sentrick", 0.2)]
+    #expect(soundAlikeHints("Zentrick", original: "Sentrick", tokens: unsure, terms: ["Zentrik"]).replaced == 0)
+}

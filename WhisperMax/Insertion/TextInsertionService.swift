@@ -214,6 +214,7 @@ final class TextInsertionService {
             entry["hintCtcMs"] = hints.ctcMs
             entry["hintTimedOut"] = hints.timedOut ? 1 : 0
             entry["hintFailed"] = hints.failed ? 1 : 0
+            entry["hintSoundAlike"] = hints.soundAlike
         }
         guard var line = try? JSONSerialization.data(withJSONObject: entry, options: .sortedKeys) else { return nil }
         line.append(0x0A)
