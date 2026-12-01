@@ -1,6 +1,6 @@
 import Foundation
 
-public struct WordDictionaryEntry: Identifiable, Codable, Hashable {
+public struct WordDictionaryEntry: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let text: String
     public let createdAt: Date

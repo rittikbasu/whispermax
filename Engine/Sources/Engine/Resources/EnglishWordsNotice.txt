@@ -1,0 +1,8 @@
+Source: web2, the FreeBSD word list distributed with macOS at /usr/share/dict/web2.
+See /usr/share/dict/README for the source notice:
+https://cgit.freebsd.org/src/tree/share/dict/README
+
+The source is Webster's Second New International Dictionary (1934), supplied
+by James A. Woods. The source notice states that its copyright lapsed.
+This public-domain word list is filtered to lowercase ASCII entries. "sol"
+is omitted because its ordinary English senses are rare and it is used as a name.

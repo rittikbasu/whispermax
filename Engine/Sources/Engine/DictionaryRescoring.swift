@@ -1,0 +1,155 @@
+import Foundation
+
+public struct DictionaryHintEdit: Hashable, Sendable {
+    let original: [Substring]
+    let replacement: [Substring]
+
+    public init(original: String, replacement: String) {
+        self.original = original.split(whereSeparator: \.isWhitespace)
+        self.replacement = replacement.split(whereSeparator: \.isWhitespace)
+    }
+}
+
+public func gateDictionaryHints(
+    original: String, rescored: String, edits: [DictionaryHintEdit], tokens: [(text: String, confidence: Float)]
+) -> (text: String, accepted: Int, rejected: Int) {
+    guard !edits.isEmpty else { return (original, 0, 0) }
+    let words = original.split(whereSeparator: \.isWhitespace)
+    let timedWords = dictionaryTimedWords(tokens)
+    guard timedWords.map(\.text) == words.map(String.init),
+          let spans = alignDictionaryHints(words, to: rescored.split(whereSeparator: \.isWhitespace), edits: edits) else {
+        return (original, 0, edits.count)
+    }
+    var output = ""
+    var cursor = original.startIndex
+    var accepted = 0
+    for (span, edit) in spans {
+        let confidences = timedWords[span].flatMap(\.confidences)
+        guard let minimum = confidences.min(), minimum < 0.9,
+              confidences.allSatisfy({ (0...1).contains($0) }) else { continue }
+
+        let start = words[span.lowerBound].startIndex
+        let end = words[span.upperBound - 1].endIndex
+        let sentenceStart: Bool
+        if span.lowerBound == 0 {
+            sentenceStart = true
+        } else {
+            let previous = words[span.lowerBound - 1]
+            let last = previous.reversed().drop(while: { "\"'”’)]}".contains($0) }).first
+            sentenceStart = last.map { ".!?".contains($0) } == true
+                || original[previous.endIndex..<start].contains(where: \.isNewline)
+        }
+        guard let replacement = formatDictionaryHint(original[start..<end], as: edit.replacement.joined(separator: " "),
+                                                     sentenceStart: sentenceStart) else { continue }
+        output += original[cursor..<start] + replacement
+        cursor = end
+        accepted += 1
+    }
+    output += original[cursor...]
+    return (output, accepted, edits.count - accepted)
+}
+
+private func dictionaryTimedWords(_ tokens: [(text: String, confidence: Float)]) -> [(text: String, confidences: [Float])] {
+    var words: [(text: String, confidences: [Float])] = []
+    var text = ""
+    var confidences: [Float] = []
+    func flush() {
+        let word = text.trimmingCharacters(in: .whitespaces)
+        if !word.isEmpty { words.append((word, confidences)) }
+        text = ""
+        confidences = []
+    }
+    for token in tokens where !token.text.isEmpty && token.text != "<blank>" && token.text != "<pad>" {
+        if token.text.hasPrefix(" ") || token.text.hasPrefix("▁") {
+            flush()
+            text = String(token.text.dropFirst())
+        } else {
+            text += token.text
+        }
+        if token.text.contains(where: { $0.isLetter || $0.isNumber }) { confidences.append(token.confidence) }
+    }
+    flush()
+    return words
+}
+
+private func alignDictionaryHints(
+    _ original: [Substring], to rescored: [Substring], edits: [DictionaryHintEdit]
+) -> [(Range<Int>, DictionaryHintEdit)]? {
+    // The rescorer reports phrases without offsets, in confidence order. Use
+    // both transcripts and reject ambiguous placements before reading confidence.
+    guard edits.allSatisfy({ !$0.original.isEmpty && !$0.replacement.isEmpty }) else { return nil }
+    let byFirstWord = Dictionary(grouping: Set(edits), by: { $0.original[0] })
+    var remaining = Dictionary(edits.map { ($0, 1) }, uniquingKeysWith: +)
+    var path: [(Range<Int>, DictionaryHintEdit)] = []
+    var solution: [(Range<Int>, DictionaryHintEdit)]?
+    var ambiguous = false
+    var branches = 0
+
+    func matches(_ phrase: [Substring], _ words: [Substring], at start: Int) -> Bool {
+        let end = start + phrase.count
+        return end <= words.count && words[start..<end].elementsEqual(phrase)
+    }
+    func search(_ start: Int, _ outputStart: Int) {
+        var i = start, j = outputStart
+        while !ambiguous, !Task.isCancelled {
+            if i == original.count, j == rescored.count {
+                if path.count == edits.count {
+                    if solution == nil { solution = path } else { ambiguous = true }
+                }
+                return
+            }
+            for edit in i < original.count ? byFirstWord[original[i], default: []] : [] {
+                guard remaining[edit, default: 0] > 0, matches(edit.original, original, at: i),
+                      matches(edit.replacement, rescored, at: j) else { continue }
+                branches += 1
+                // A transcript with too many indistinguishable edits is unsafe to align.
+                guard branches <= 1_000 else { ambiguous = true; return }
+                let end = i + edit.original.count
+                remaining[edit, default: 0] -= 1
+                path.append((i..<end, edit))
+                search(end, j + edit.replacement.count)
+                path.removeLast()
+                remaining[edit, default: 0] += 1
+            }
+            guard i < original.count, j < rescored.count, original[i] == rescored[j] else { return }
+            i += 1
+            j += 1
+        }
+    }
+    search(0, 0)
+    return ambiguous || Task.isCancelled ? nil : solution
+}
+
+func formatDictionaryHint(_ original: Substring, as replacement: String, sentenceStart: Bool) -> String? {
+    func endsInPossessive(_ text: Substring) -> Bool {
+        let suffix = text.suffix(2).lowercased()
+        return suffix == "'s" || suffix == "’s"
+    }
+    func parts(_ text: Substring) -> (prefix: Substring, core: Substring, possessive: Substring, suffix: Substring) {
+        let prefix = text.prefix(while: \.isPunctuation)
+        let rest = text.dropFirst(prefix.count)
+        let suffix = rest.reversed().prefix(while: \.isPunctuation)
+        let body = rest.dropLast(suffix.count)
+        let possessive = endsInPossessive(body) ? body.suffix(2) : ""
+        return (prefix, body.dropLast(possessive.count), possessive, rest.suffix(suffix.count))
+    }
+    let before = parts(original)
+    let after = parts(replacement[...])
+    // A span can cross punctuation or another possessive. Leave it alone if
+    // there's no matching punctuation inside the replacement.
+    let punctuation = before.core.filter(\.isPunctuation)
+    if !punctuation.isEmpty {
+        guard punctuation == after.core.filter(\.isPunctuation),
+              before.core.split(whereSeparator: \.isWhitespace).filter({ !parts($0).possessive.isEmpty }).count
+                <= after.core.split(whereSeparator: \.isWhitespace).filter({ !parts($0).possessive.isEmpty }).count else { return nil }
+    }
+    let prefix = before.prefix.isEmpty ? after.prefix : before.prefix
+    let suffix = before.suffix.isEmpty ? after.suffix : before.suffix
+    let possessive = before.possessive.isEmpty ? after.possessive : before.possessive
+    var word = String(after.core)
+    if sentenceStart, before.core.first(where: \.isLetter)?.isUppercase == true,
+       let initial = word.firstIndex(where: \.isLetter), word[initial].isLowercase {
+        word.replaceSubrange(initial...initial, with: word[initial].uppercased())
+    }
+    return String(prefix) + word + possessive + suffix
+}

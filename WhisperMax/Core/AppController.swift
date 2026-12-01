@@ -129,6 +129,7 @@ final class AppController {
 
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var vocabularyPreparationTask: Task<Void, Never>?
     private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationPasteDispatched = false
     private var stopSignal: StopSignal?
@@ -378,7 +379,8 @@ final class AppController {
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
-        if let transcriptionEngine { Task { await transcriptionEngine.warmUpIfIdle() } }
+        let engine = transcriptionEngine
+        let dictionary = wordDictionary
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -389,8 +391,19 @@ final class AppController {
                 disconnectedStop = nil
                 recordingMicrophoneName = nil
             }
-            let pipeline = makeDictation(stop: stop, trialTarget: trialTarget)
+            let hintSetup = engine.map { engine in
+                Task.detached(priority: .userInitiated) {
+                    await engine.warmUpIfIdle()
+                    let vocabulary = dictionaryBoostTerms(from: dictionary)
+                    guard !Task.isCancelled else { return }
+                    await engine.prepareHints(vocabulary: vocabulary)
+                }
+            }
+            let pipeline = makeDictation(stop: stop, trialTarget: trialTarget, hintSetup: hintSetup)
             await finishDictation(pipeline, until: stop, isTrial: trialTarget != nil)
+            hintSetup?.cancel()
+            await hintSetup?.value
+            await engine?.cancelHints()
         }
     }
 
@@ -455,13 +468,15 @@ final class AppController {
     }
 
     private func makeDictation(stop: StopSignal? = nil,
-                               trialTarget: (() -> NSTextView?)? = nil) -> Dictation<TextInsertionService.Result> {
+                               trialTarget: (() -> NSTextView?)? = nil,
+                               hintSetup: Task<Void, Never>? = nil) -> Dictation<TextInsertionService.Result> {
         let id = UUID()
         let privacyEpoch = recordingPrivacyEpoch
         let keptAtStart = historyRetention != .never
         let canSend: (() -> Bool)? = trialTarget == nil ? { self.permissions.isAccessibilityTrusted } : nil
         var audioSeconds = 0.0
         var transcriptionMs = 0
+        var hints = FluidSpeechProEngine.HintMetrics()
         return Dictation(
             record: { signal in
 #if DEBUG
@@ -486,10 +501,13 @@ final class AppController {
                 if self.modelSetup == .ready, let speech = self.trialSpeechFixture { return try await speech() }
 #endif
                 guard let engine = self.transcriptionEngine else { throw RecorderIssue.modelUnavailable }
+                await hintSetup?.value
+                try Task.checkCancellation()
                 audioSeconds = Double(samples.count) / AudioRecorderService.targetSampleRate
                 let start = ContinuousClock.now
                 let output = try await engine.transcribe(samples: samples)
                 transcriptionMs = Int(start.duration(to: .now) / .milliseconds(1))
+                hints = output.hints
                 return output.text
             },
             polish: { polish($0, dictionary: self.wordDictionary) },
@@ -500,6 +518,7 @@ final class AppController {
                     return try await self.insertionService.insert($0, dictionary: self.wordDictionary,
                         log: self.libraryDirectory == ModelLocator.appSupportDirectory,
                         timing: (audioSeconds, transcriptionMs, stop?.firedAt),
+                        hints: hints,
                         mayPaste: canSend,
                         localEditor: trialTarget, onPasteDispatched: {
                         if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
@@ -1279,6 +1298,18 @@ final class AppController {
 #endif
                 guard !Task.isCancelled else { return }
                 modelSetup = prepared ? .ready : .missing
+                if prepared, let engine = transcriptionEngine {
+                    let delivery = ModelLocator.deliveryDirectory(in: ModelLocator.modelsDirectory)
+                    vocabularyPreparationTask = Task.detached(priority: .background) {
+                        do {
+                            let package = try FluidSpeechProModelPackage.vocabularyPack(in: delivery)
+                            let url = try await package.install { _ in }
+                            try await engine.warmVocabularyModel(at: url)
+                        } catch {
+                            // Dictionary hints are optional. The delivery task retries on next launch.
+                        }
+                    }
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 modelSetup = .failed
@@ -1289,6 +1320,7 @@ final class AppController {
 
     func beginShutdown() {
         shuttingDown = true
+        vocabularyPreparationTask?.cancel()
         insertionService.beginShutdown()
         if !dictationPasteDispatched { cancelRecording() }
     }

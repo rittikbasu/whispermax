@@ -1,4 +1,5 @@
 import CoreML
+import Engine
 import FluidAudio
 import Foundation
 
@@ -11,42 +12,74 @@ actor FluidSpeechProEngine {
         }
     }
 
+    struct HintMetrics: Sendable {
+        var terms = 0
+        var accepted = 0
+        var rejected = 0
+        var ctcMs = 0 // No completed CTC prediction when zero.
+        var timedOut = false
+        var failed = false
+    }
+
+    struct Transcript: Sendable {
+        let recognition: ASRResult
+        var hintedText: String?
+        var hints: HintMetrics
+        var text: String { hintedText ?? recognition.text }
+    }
+
+    private struct PreparedHints {
+        let spotter: CtcKeywordSpotter
+        let rescorer: VocabularyRescorer
+    }
+
+    private struct HintOutput {
+        var text: String?
+        var metrics: HintMetrics
+        let finishedAt = ContinuousClock.now
+    }
+
     private let modelURL: URL
+    private let hintBudget: Duration
     private var manager: AsrManager?
     private var lastInferenceFinished = ContinuousClock.now
     private var warmUp: Task<Void, Never>?
+    private var vocabularyURL: URL?
+    private var hintTerms = 0
+    private var hintPreparation: Task<PreparedHints, Error>?
 
-    init(modelURL: URL) {
+    init(modelURL: URL, hintBudget: Duration = .milliseconds(150)) {
         self.modelURL = modelURL
+        self.hintBudget = hintBudget
     }
 
     func prepare() async throws {
         guard manager == nil else { return }
+        let asrManager = try await loadManager()
+        _ = try await asrManager.transcribe(Self.warmUpSamples, source: .microphone)
         try Task.checkCancellation()
+        lastInferenceFinished = .now
+        manager = asrManager
+    }
 
+    private func loadManager() async throws -> AsrManager {
+        try Task.checkCancellation()
         let version = AsrModelVersion.fluidParakeetPro
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
-
         let models = try await AsrModels.loadLocalOnly(
-            from: modelURL,
-            version: version,
-            configuration: configuration
+            from: modelURL, version: version, configuration: configuration
         )
         try Task.checkCancellation()
-
         let asrManager = AsrManager(
             config: ASRConfig(
-                tdtConfig: TdtConfig(blankId: version.blankId),
+                tdtConfig: TdtConfig(blankId: version.blankId, maxTokensPerChunk: 300),
                 encoderHiddenSize: version.encoderHiddenSize
             )
         )
         try await asrManager.initialize(models: models)
         try Task.checkCancellation()
-        _ = try await asrManager.transcribe(Self.warmUpSamples, source: .microphone)
-        lastInferenceFinished = .now
-        try Task.checkCancellation()
-        manager = asrManager
+        return asrManager
     }
 
     func warmUpIfIdle() {
@@ -55,24 +88,162 @@ actor FluidSpeechProEngine {
         warmUp = Task { _ = try? await manager.transcribe(Self.warmUpSamples, source: .microphone) }
     }
 
-    func transcribe(samples: [Float]) async throws -> (text: String, inferenceDuration: TimeInterval) {
-        await warmUp?.value // Both use the same decoder state.
+    nonisolated func warmVocabularyModel(at url: URL) async throws {
+        let models = try await CtcModels.loadDirect(from: url, variant: .ctc110m)
         try Task.checkCancellation()
-        guard let manager else { throw EngineError.notPrepared }
+        _ = try await CtcKeywordSpotter(models: models).computeLogProbabilities(audioSamples: Self.warmUpSamples)
+        try await rememberVocabularyModel(at: url)
+    }
+
+    private func rememberVocabularyModel(at url: URL) throws {
+        try Task.checkCancellation()
+        vocabularyURL = url
+    }
+
+    func prepareHints(vocabulary: [String]) {
+        cancelHints()
+        hintTerms = vocabulary.count
+        guard !Task.isCancelled, !vocabulary.isEmpty, let vocabularyURL else { return }
+        hintPreparation = Task.detached(priority: .userInitiated) {
+            let models = try await CtcModels.loadDirect(from: vocabularyURL, variant: .ctc110m)
+            try Task.checkCancellation()
+            let spotter = CtcKeywordSpotter(models: models)
+            let tokenizer = try await CtcTokenizer.load(from: vocabularyURL)
+            let terms = vocabulary.compactMap { term -> CustomVocabularyTerm? in
+                let ids = tokenizer.encode(term.lowercased())
+                return ids.isEmpty ? nil : CustomVocabularyTerm(text: term, ctcTokenIds: ids)
+            }
+            let rescorer = try await VocabularyRescorer.create(
+                spotter: spotter, vocabulary: CustomVocabularyContext(terms: terms), config: .default,
+                ctcModelDirectory: vocabularyURL
+            )
+            try Task.checkCancellation()
+            return PreparedHints(spotter: spotter, rescorer: rescorer)
+        }
+    }
+
+    func cancelHints() {
+        hintPreparation?.cancel()
+        hintPreparation = nil
+        hintTerms = 0
+    }
+
+    func transcribe(samples: [Float]) async throws -> Transcript {
+        let preparation = hintPreparation
+        let metrics = HintMetrics(terms: hintTerms)
+        hintPreparation = nil
+        hintTerms = 0
 
         let paddedSamples = samples.count < 16_000
             ? samples + Array(repeating: 0, count: 16_000 - samples.count)
             : samples
-        let startedAt = DispatchTime.now().uptimeNanoseconds
-        defer { lastInferenceFinished = .now }
-        let result = try await manager.transcribe(paddedSamples, source: .microphone)
+        let (recognition, recognitionInput) = AsyncStream<ASRResult>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (hintOutput, hintInput) = AsyncStream<HintOutput>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let hintWork = preparation.map { preparation in
+            Task.detached(priority: .userInitiated) {
+                defer { hintInput.finish() }
+                let output = await Self.rescore(preparation, samples: paddedSamples, recognition: recognition, metrics: metrics)
+                guard !Task.isCancelled else { return }
+                hintInput.yield(output)
+            }
+        }
+        defer {
+            recognitionInput.finish()
+            hintWork?.cancel()
+            preparation?.cancel()
+            lastInferenceFinished = .now
+        }
+
+        await warmUp?.value // Both use the same decoder state.
         try Task.checkCancellation()
-        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000_000
-        return (text: result.text, inferenceDuration: elapsed)
+        let result = try await recognize(paddedSamples)
+        let deadline = ContinuousClock.now + hintBudget
+        try Task.checkCancellation()
+        guard hintWork != nil else { return Transcript(recognition: result, hints: metrics) }
+
+        recognitionInput.yield(result)
+        recognitionInput.finish()
+        // Race the stream reader, not the Core ML work. Core ML can finish a
+        // prediction after cancellation, and waiting for it would defeat the deadline.
+        let output = await withTaskGroup(of: HintOutput?.self) { group in
+            group.addTask {
+                var iterator = hintOutput.makeAsyncIterator()
+                return await iterator.next()
+            }
+            group.addTask {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        try Task.checkCancellation()
+        if let output, output.finishedAt <= deadline {
+            return Transcript(recognition: result, hintedText: output.text, hints: output.metrics)
+        }
+        var timeout = metrics
+        timeout.timedOut = true
+        return Transcript(recognition: result, hints: timeout)
+    }
+
+    private func recognize(_ samples: [Float]) async throws -> ASRResult {
+        guard let manager else { throw EngineError.notPrepared }
+        do {
+            return try await manager.transcribe(samples, source: .microphone)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            await manager.cleanup()
+            let replacement = try await loadManager()
+            self.manager = replacement
+            return try await replacement.transcribe(samples, source: .microphone)
+        }
+    }
+
+    private static func rescore(
+        _ preparation: Task<PreparedHints, Error>, samples: [Float],
+        recognition: AsyncStream<ASRResult>, metrics: HintMetrics
+    ) async -> HintOutput {
+        var metrics = metrics
+        do {
+            let prepared = try await preparation.value
+            try Task.checkCancellation()
+            let ctcStart = ContinuousClock.now
+            let probabilities = try await prepared.spotter.computeLogProbabilities(audioSamples: samples)
+            metrics.ctcMs = Int((ContinuousClock.now - ctcStart) / .milliseconds(1))
+            try Task.checkCancellation()
+            var iterator = recognition.makeAsyncIterator()
+            guard let result = await iterator.next(), let timings = result.tokenTimings, !timings.isEmpty else {
+                return HintOutput(metrics: metrics)
+            }
+            try Task.checkCancellation()
+            let output = prepared.rescorer.ctcTokenRescore(
+                transcript: result.text, tokenTimings: timings, logProbs: probabilities.logProbs,
+                frameDuration: probabilities.frameDuration, cbw: 0, marginSeconds: 0.5, minSimilarity: 0.7
+            )
+            let edits = output.replacements.compactMap { edit -> DictionaryHintEdit? in
+                guard edit.shouldReplace, let replacement = edit.replacementWord else { return nil }
+                return DictionaryHintEdit(original: edit.originalWord, replacement: replacement)
+            }
+            let gated = gateDictionaryHints(original: result.text, rescored: output.text, edits: edits,
+                                            tokens: timings.map { ($0.token, $0.confidence) })
+            metrics.accepted = gated.accepted
+            metrics.rejected = gated.rejected
+            return HintOutput(text: gated.accepted > 0 ? gated.text : nil, metrics: metrics)
+        } catch {
+            metrics.failed = true
+            return HintOutput(metrics: metrics)
+        }
     }
 
     func shutdown() async {
+        cancelHints()
+        warmUp?.cancel()
+        await warmUp?.value
         manager = nil
+        vocabularyURL = nil
     }
 
     private static let warmUpSamples: [Float] = {

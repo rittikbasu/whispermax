@@ -12,7 +12,10 @@ enum ModelLocator {
     static let audioInputPreferenceFileURL = appSupportDirectory.appendingPathComponent("audio-input-preference.json")
     static let onboardingCompleteFileURL = appSupportDirectory.appendingPathComponent("onboarding-complete")
     static let modelsDirectory = appSupportDirectory.appendingPathComponent("Models", isDirectory: true)
-    private static let deliveryName = ".fluid-speech-pro-delivery"
+
+    static func deliveryDirectory(in models: URL) -> URL {
+        models.appendingPathComponent(".fluid-speech-pro-delivery", isDirectory: true)
+    }
 
     struct ModelPreparationFailure: LocalizedError {
         let terminal: Error
@@ -27,7 +30,7 @@ enum ModelLocator {
         verify: (URL) async throws -> URL?, warm: (URL) async throws -> Model,
         downloadAndWarm: (URL) async throws -> Model
     ) async throws -> Model {
-        let delivery = models.appendingPathComponent(deliveryName, isDirectory: true)
+        let delivery = deliveryDirectory(in: models)
         var localFailure: String?
         try Task.checkCancellation()
         do {
