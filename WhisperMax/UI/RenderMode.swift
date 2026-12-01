@@ -1671,6 +1671,7 @@ enum RenderMode {
         precondition(!monitor.handleEscape(plainEscape))
         print("Recorder hit-through and Escape: actions, clipboard revocation, passive dismissal, active consumption, idle and onboarding scope passed")
         checkRecordingWhilePreparing(in: scratch, geometry: geometries[0].1, escape: plainEscape)
+        checkLongRecordingKeptEarly(in: scratch)
 
         var completion: Result<Void, Error>?
         Task { @MainActor in
@@ -1758,6 +1759,39 @@ enum RenderMode {
         }
         runLoop(timeout: 12) { completion != nil }
         try completion!.get()
+    }
+
+    private static func checkLongRecordingKeptEarly(in directory: URL) {
+        enum Outcome: String, CaseIterable { case success, failure, cancelled }
+        for outcome in Outcome.allCases {
+            let service = TextInsertionService(isOffscreen: true)
+            service.insertFixture = { _ in .init(landing: .landed) }
+            let container = directory.appendingPathComponent("long-\(outcome.rawValue)")
+            let controller = AppController(libraryDirectory: container, isRender: true, insertionService: service)
+            controller.permissions.setFixture(microphone: .authorized, accessibility: true)
+            let recordings = Library(directory: container).recordingsDirectory
+            func wavs() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: recordings.path)) ?? []).filter { $0.hasSuffix(".wav") }.count }
+            var keptWhileTranscribing = false
+            var finished = false
+            Task {
+                await controller.runRecorderRecognitionFixture(samples: Array(repeating: 0.25, count: 16_000 * 31)) { _ in
+                    keptWhileTranscribing = wavs() == 1
+                    switch outcome {
+                    case .success: return "A long dictation."
+                    case .failure: throw RecorderIssue.modelUnavailable
+                    case .cancelled: throw CancellationError()
+                    }
+                }
+                finished = true
+            }
+            runLoop { finished }
+            precondition(finished && keptWhileTranscribing)
+            precondition(controller.recognitionRecordings.count == (outcome == .failure ? 1 : 0)
+                         && wavs() == (outcome == .failure ? 1 : 0))
+            precondition(controller.historyCount == (outcome == .success ? 1 : 0))
+            if outcome == .failure { precondition(controller.phase == .error(.recognitionFailed(saved: true))) }
+        }
+        print("Long recording: kept while transcribing, removed on success and cancel, kept once on failure passed")
     }
 
     private static func checkRecordingWhilePreparing(in directory: URL, geometry: RecorderPanelGeometry, escape: NSEvent) {
@@ -1996,11 +2030,11 @@ enum RenderMode {
         for posted in [stop + .milliseconds(27), nil] as [ContinuousClock.Instant?] {
             result.postedAt = posted
             let hints = FluidSpeechProEngine.HintMetrics(terms: 4, accepted: 1, rejected: 2, ctcMs: 17, timedOut: true, soundAlike: 3)
-            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text, timing: (2.5, 11, stop), hints: hints)!
+            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text, timing: (2.5, 11, stop, 64), hints: hints)!
             let record = try JSONSerialization.jsonObject(with: line) as! [String: Any]
             precondition(record["audioSeconds"] as? Double == 2.5 && record["wordCount"] as? Int == 3)
             precondition(record["transcriptionMs"] as? Int == 11 && record["insertMs"] as? Int == 296)
-            precondition(record["stopToPasteMs"] as? Int == (posted == nil ? nil : 27))
+            precondition(record["stopToPasteMs"] as? Int == (posted == nil ? nil : 27) && record["micStartMs"] as? Int == 64)
             precondition(record["hintTerms"] as? Int == 4 && record["hintAccepted"] as? Int == 1
                          && record["hintRejected"] as? Int == 2 && record["hintCtcMs"] as? Int == 17
                          && record["hintTimedOut"] as? Int == 1 && record["hintFailed"] as? Int == 0

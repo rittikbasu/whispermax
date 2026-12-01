@@ -134,6 +134,9 @@ final class AppController {
     @ObservationIgnored private var vocabularyAttemptedAt: ContinuousClock.Instant?
     private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationPasteDispatched = false
+    @ObservationIgnored private var startQueued = false
+    @ObservationIgnored private var startedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var micStartMs: Int?
     private var stopSignal: StopSignal?
     private weak var disconnectedStop: StopSignal?
     private var recordingMicrophoneName: String?
@@ -349,7 +352,10 @@ final class AppController {
         switch phase {
         case .starting:
             cancelRecording()
-        case .cancellingStart, .transcribing:
+        case .transcribing:
+            // The text is in; only the paste check is left, so start again as soon as it ends.
+            if dictationPasteDispatched { startQueued = true }
+        case .cancellingStart:
             return
         case .recording:
             stopRecording()
@@ -377,6 +383,8 @@ final class AppController {
         let trialTarget = onboarding.beginTrial(at: editor)
         if canUndoLearnedCorrection { setLearnedNotice() }
         phase = .starting
+        startedAt = .now
+        micStartMs = nil
         insertionService.corrections.stop()
         statusText = "Starting…"
         let stop = StopSignal()
@@ -393,6 +401,10 @@ final class AppController {
                 stopSignal = nil
                 disconnectedStop = nil
                 recordingMicrophoneName = nil
+                if startQueued {
+                    startQueued = false
+                    Task { await self.startRecording() }
+                }
             }
             let hintSetup = engine.map { engine in
                 Task.detached(priority: .userInitiated) {
@@ -426,13 +438,25 @@ final class AppController {
             return []
         }
         let transcribe = dictation.transcribe
+        var keptEarly = false
         dictation.transcribe = { samples in
             guard !samples.isEmpty else { return "" }
-            return try await transcribe(samples)
+            // A crash or hang while transcribing would lose a long recording; keep it until the text is back.
+            keptEarly = samples.count >= Self.keepEarlySamples && keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
+                && self.canReadHistory && self.library.keepRecognitionRecording(samples, id: id, at: self.historyClock())
+            do {
+                let text = try await transcribe(samples)
+                self.discardEarlyRecording(keptEarly, id: id)
+                return text
+            } catch {
+                if error is CancellationError || Task.isCancelled { self.discardEarlyRecording(keptEarly, id: id) }
+                throw error
+            }
         }
         dictation.recognitionFailed = { samples in
             let canKeep = keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
-            let saved = canKeep && self.saveRecognitionRecording(samples, id: id, at: self.historyClock())
+            let saved = keptEarly || (canKeep && self.saveRecognitionRecording(samples, id: id, at: self.historyClock()))
+            if keptEarly { self.updateHistoryStorageStatus() }
             if !saved, canKeep {
                 recognitionIssue = .generic("Couldn’t transcribe or save the recording.")
             } else {
@@ -520,7 +544,7 @@ final class AppController {
                 do {
                     return try await self.insertionService.insert($0, dictionary: self.wordDictionary,
                         log: self.libraryDirectory == ModelLocator.appSupportDirectory,
-                        timing: (audioSeconds, transcriptionMs, stop?.firedAt),
+                        timing: (audioSeconds, transcriptionMs, stop?.firedAt, stop == nil ? nil : self.micStartMs),
                         hints: hints,
                         mayPaste: canSend,
                         localEditor: trialTarget, onPasteDispatched: {
@@ -723,6 +747,7 @@ final class AppController {
     }
 
     func cancelRecording() {
+        startQueued = false
         guard phase.canCancelDictation else { return }
         phase = .cancellingStart
         dictationTask?.cancel()
@@ -786,6 +811,13 @@ final class AppController {
         guard storageReady else { return }
         library.append(entry, retention: historyRetention, now: now, retainingText: retainingText)
         updateHistoryStorageStatus()
+    }
+
+    private static let keepEarlySamples = Int(AudioRecorderService.targetSampleRate) * 30
+
+    private func discardEarlyRecording(_ kept: Bool, id: UUID) {
+        guard kept, let recording = library.recognitionRecordings().first(where: { $0.id == id }) else { return }
+        _ = library.deleteRecognitionRecording(recording)
     }
 
     private func saveRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
@@ -1367,6 +1399,7 @@ final class AppController {
         if phase == .starting {
             statusText = "Listening…"
             phase = .recording
+            micStartMs = startedAt.map { Int($0.duration(to: .now) / .milliseconds(1)) }
         }
         recorderMeterDidChange?()
     }

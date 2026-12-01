@@ -1,5 +1,8 @@
 import Foundation
 
+/// Hints only touch words the speech model scored below this; it is rarely wrong above it.
+public let dictionaryHintConfidence: Float = 0.9
+
 public struct DictionaryHintEdit: Hashable, Sendable {
     let original: [Substring]
     let replacement: [Substring]
@@ -25,7 +28,7 @@ public func gateDictionaryHints(
     var accepted = 0
     for (span, edit) in spans {
         let confidences = timedWords[span].flatMap(\.confidences)
-        guard let minimum = confidences.min(), minimum < 0.9,
+        guard let minimum = confidences.min(), minimum < dictionaryHintConfidence,
               confidences.allSatisfy({ (0...1).contains($0) }) else { continue }
 
         let span = absorbingSpelledNeighbours(span, of: words, into: edit.replacement, after: cursor,

@@ -18,7 +18,7 @@ public func soundAlikeHints(
     let lowercasedTerms = Set(terms.map { $0.lowercased() })
 
     func match(_ span: ArraySlice<Substring>) -> String? {
-        guard (confidences[span.indices].min() ?? 1) < 0.9 else { return nil }
+        guard (confidences[span.indices].min() ?? 1) < dictionaryHintConfidence else { return nil }
         let bodies = span.map { word -> String in
             var body = word.trimmingCharacters(in: .punctuationCharacters)
             if body.lowercased().hasSuffix("'s") || body.lowercased().hasSuffix("’s") { body.removeLast(2) }

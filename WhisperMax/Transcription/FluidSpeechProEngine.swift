@@ -193,7 +193,9 @@ actor FluidSpeechProEngine {
             }
             return Transcript(recognition: result, hintedText: final, hints: metrics)
         }
-        guard let probabilities else { return finish(nil, metrics) }
+        // Every hint needs a word the model was unsure of; when it was sure of them all, don't wait.
+        let unsure = result.tokenTimings?.contains { $0.confidence < dictionaryHintConfidence } ?? true
+        guard let probabilities, unsure else { return finish(nil, metrics) }
 
         // Wait on a stream the deadline closes, not on the Core ML work: a prediction can
         // finish after cancellation, and waiting for it would defeat the deadline.
