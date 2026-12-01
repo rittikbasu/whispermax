@@ -30,15 +30,7 @@ public func gateDictionaryHints(
 
         let start = words[span.lowerBound].startIndex
         let end = words[span.upperBound - 1].endIndex
-        let sentenceStart: Bool
-        if span.lowerBound == 0 {
-            sentenceStart = true
-        } else {
-            let previous = words[span.lowerBound - 1]
-            let last = previous.reversed().drop(while: { "\"'”’)]}".contains($0) }).first
-            sentenceStart = last.map { ".!?".contains($0) } == true
-                || original[previous.endIndex..<start].contains(where: \.isNewline)
-        }
+        let sentenceStart = startsSentence(original, at: start, after: span.lowerBound > 0 ? words[span.lowerBound - 1] : nil)
         guard let replacement = formatDictionaryHint(original[start..<end], as: edit.replacement.joined(separator: " "),
                                                      sentenceStart: sentenceStart) else { continue }
         output += original[cursor..<start] + replacement
@@ -120,6 +112,12 @@ private func alignDictionaryHints(
     return ambiguous || Task.isCancelled ? nil : solution
 }
 
+func startsSentence(_ text: String, at start: String.Index, after previous: Substring?) -> Bool {
+    guard let previous else { return true }
+    let last = previous.reversed().drop(while: { "\"'”’)]}".contains($0) }).first
+    return last.map { ".!?".contains($0) } == true || text[previous.endIndex..<start].contains(where: \.isNewline)
+}
+
 func formatDictionaryHint(_ original: Substring, as replacement: String, sentenceStart: Bool) -> String? {
     func endsInPossessive(_ text: Substring) -> Bool {
         let suffix = text.suffix(2).lowercased()
@@ -135,6 +133,9 @@ func formatDictionaryHint(_ original: Substring, as replacement: String, sentenc
     }
     let before = parts(original)
     let after = parts(replacement[...])
+    // "that's" is a contraction, not a possessive; a name never stands in for it.
+    if ["that", "let", "it", "he", "she", "what", "there", "here", "who", "where", "how"]
+        .contains(before.core.lowercased()) && !before.possessive.isEmpty { return nil }
     // A span can cross punctuation or another possessive. Leave it alone if
     // there's no matching punctuation inside the replacement.
     let punctuation = before.core.filter(\.isPunctuation)
@@ -147,7 +148,8 @@ func formatDictionaryHint(_ original: Substring, as replacement: String, sentenc
     let suffix = before.suffix.isEmpty ? after.suffix : before.suffix
     let possessive = before.possessive.isEmpty ? after.possessive : before.possessive
     var word = String(after.core)
-    if sentenceStart, before.core.first(where: \.isLetter)?.isUppercase == true,
+    // Only a plain lowercase name gains a capital; "iPhone" keeps its own casing.
+    if sentenceStart, before.core.first(where: \.isLetter)?.isUppercase == true, !word.contains(where: \.isUppercase),
        let initial = word.firstIndex(where: \.isLetter), word[initial].isLowercase {
         word.replaceSubrange(initial...initial, with: word[initial].uppercased())
     }

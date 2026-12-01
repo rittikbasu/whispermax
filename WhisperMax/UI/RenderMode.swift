@@ -1995,7 +1995,7 @@ enum RenderMode {
         let text = "Synthetic fixture words"
         for posted in [stop + .milliseconds(27), nil] as [ContinuousClock.Instant?] {
             result.postedAt = posted
-            let hints = FluidSpeechProEngine.HintMetrics(terms: 4, accepted: 1, rejected: 2, ctcMs: 17, timedOut: true)
+            let hints = FluidSpeechProEngine.HintMetrics(terms: 4, accepted: 1, rejected: 2, ctcMs: 17, timedOut: true, soundAlike: 3)
             let line = TextInsertionService.logLine(result, looksLikeText: true, text: text, timing: (2.5, 11, stop), hints: hints)!
             let record = try JSONSerialization.jsonObject(with: line) as! [String: Any]
             precondition(record["audioSeconds"] as? Double == 2.5 && record["wordCount"] as? Int == 3)
@@ -2003,7 +2003,8 @@ enum RenderMode {
             precondition(record["stopToPasteMs"] as? Int == (posted == nil ? nil : 27))
             precondition(record["hintTerms"] as? Int == 4 && record["hintAccepted"] as? Int == 1
                          && record["hintRejected"] as? Int == 2 && record["hintCtcMs"] as? Int == 17
-                         && record["hintTimedOut"] as? Int == 1 && record["hintFailed"] as? Int == 0)
+                         && record["hintTimedOut"] as? Int == 1 && record["hintFailed"] as? Int == 0
+                         && record["hintSoundAlike"] as? Int == 3)
             precondition(!String(decoding: line, as: UTF8.self).contains(text))
         }
         print("Insertion log: numeric additions and paste-post boundary passed without using the clipboard")

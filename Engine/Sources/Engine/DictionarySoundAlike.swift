@@ -10,7 +10,10 @@ public func soundAlikeHints(
     let timed = dictionaryTimedWords(tokens)
     guard !terms.isEmpty, timed.map(\.text) == originalWords.map(String.init) else { return (text, 0) }
     let words = text.split(whereSeparator: \.isWhitespace)
-    let confidences = inheritedConfidences(originalWords, timed.map { $0.confidences.min() ?? 1 }, words)
+    let wordConfidences = timed.map { $0.confidences.min() ?? 1 }
+    // Usually nothing changed before this pass; align only when the rescorer edited, and only short texts.
+    guard text == original || originalWords.count * words.count <= 250_000 else { return (text, 0) }
+    let confidences = text == original ? wordConfidences : inheritedConfidences(originalWords, wordConfidences, words)
     let keyed = terms.map { ($0, soundKey($0)) }.filter { $0.1.count >= 3 }
     let lowercasedTerms = Set(terms.map { $0.lowercased() })
 
@@ -26,10 +29,13 @@ public func soundAlikeHints(
                                || bodies.contains { $0.count <= 3 }) { return nil }
         let joined = bodies.joined()
         if lowercasedTerms.contains(bodies.joined(separator: " ").lowercased()) || lowercasedTerms.contains(joined.lowercased()) { return nil }
+        // Real words that sound like a name ("space", "vessel") stay; so do spellings far from the name.
+        if bodies.allSatisfy(isEnglishWord) { return nil }
         let key = soundKey(joined)
         if span.count == 2 && key.count < 4 { return nil }
         let matches = keyed.filter { $0.1 == key }
-        return matches.count == 1 ? matches[0].0 : nil
+        guard matches.count == 1, spellingDistance(joined.lowercased(), matches[0].0.lowercased()) <= 0.5 else { return nil }
+        return matches[0].0
     }
 
     var output = ""
@@ -43,8 +49,7 @@ public func soundAlikeHints(
             continue
         }
         let start = words[i].startIndex, end = words[i + length - 1].endIndex
-        let previous = i > 0 ? words[i - 1].last : nil
-        let sentenceStart = i == 0 || previous.map { ".!?".contains($0) } == true
+        let sentenceStart = startsSentence(text, at: start, after: i > 0 ? words[i - 1] : nil)
         if let replacement = formatDictionaryHint(text[start..<end].split(whereSeparator: \.isWhitespace).joined(separator: " ")[...],
                                                   as: term, sentenceStart: sentenceStart) {
             output += text[cursor..<start] + replacement
@@ -109,4 +114,20 @@ private func inheritedConfidences(_ original: [Substring], _ confidences: [Float
         } else if common[i + 1][j] >= common[i][j + 1] { i += 1 } else { j += 1 }
     }
     return result
+}
+
+private func spellingDistance(_ a: String, _ b: String) -> Double {
+    let x = Array(a.filter(\.isLetter)), y = Array(b.filter(\.isLetter))
+    guard !x.isEmpty, !y.isEmpty else { return 1 }
+    var row = Array(0...y.count)
+    for i in 1...x.count {
+        var diagonal = row[0]
+        row[0] = i
+        for j in 1...y.count {
+            let above = row[j]
+            row[j] = min(row[j] + 1, row[j - 1] + 1, diagonal + (x[i - 1] == y[j - 1] ? 0 : 1))
+            diagonal = above
+        }
+    }
+    return Double(row[y.count]) / Double(max(x.count, y.count))
 }

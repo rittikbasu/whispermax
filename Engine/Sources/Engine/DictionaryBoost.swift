@@ -1,6 +1,6 @@
 import Foundation
 
-private let englishWords: Set<Substring> = {
+let englishWords: Set<Substring> = {
     guard let url = Bundle.module.url(forResource: "EnglishWords", withExtension: "txt"),
           let words = try? String(contentsOf: url, encoding: .utf8) else { return [] }
     return Set(words.split(separator: "\n"))
@@ -23,4 +23,14 @@ public func dictionaryBoostTerms(from dictionary: [WordDictionaryEntry]) -> [Str
         if terms.count == 200 { break }
     }
     return terms
+}
+
+/// An ordinary English word, allowing for simple endings the list doesn't carry ("makes", "spaced").
+func isEnglishWord(_ word: String) -> Bool {
+    let word = word.lowercased()
+    if englishWords.contains(word[...]) { return true }
+    for ending in ["s", "es", "ed", "d", "ing", "er", "ly"] where word.count > ending.count + 2 && word.hasSuffix(ending) {
+        if englishWords.contains(word.dropLast(ending.count)) { return true }
+    }
+    return false
 }

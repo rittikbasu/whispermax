@@ -130,6 +130,8 @@ final class AppController {
     private var transcriptionEngine: FluidSpeechProEngine?
     private var modelPreparationTask: Task<Void, Never>?
     @ObservationIgnored private var vocabularyPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var vocabularyModelReady = false
+    @ObservationIgnored private var vocabularyAttemptedAt: ContinuousClock.Instant?
     private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationPasteDispatched = false
     private var stopSignal: StopSignal?
@@ -379,6 +381,7 @@ final class AppController {
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
+        prepareVocabularyModel()
         let engine = transcriptionEngine
         let dictionary = wordDictionary
         dictationTask = Task { @MainActor [weak self] in
@@ -1298,23 +1301,33 @@ final class AppController {
 #endif
                 guard !Task.isCancelled else { return }
                 modelSetup = prepared ? .ready : .missing
-                if prepared, let engine = transcriptionEngine {
-                    let delivery = ModelLocator.deliveryDirectory(in: ModelLocator.modelsDirectory)
-                    vocabularyPreparationTask = Task.detached(priority: .background) {
-                        do {
-                            let package = try FluidSpeechProModelPackage.vocabularyPack(in: delivery)
-                            let url = try await package.install { _ in }
-                            try await engine.warmVocabularyModel(at: url)
-                        } catch {
-                            // Dictionary hints are optional. The delivery task retries on next launch.
-                        }
-                    }
-                }
+                if prepared { prepareVocabularyModel() }
             } catch {
                 guard !Task.isCancelled else { return }
                 modelSetup = .failed
                 setModelFailure(error)
             }
+        }
+    }
+
+    // Dictionary hints are optional. A failed delivery tries again at a dictation ten minutes later.
+    private func prepareVocabularyModel() {
+        guard !vocabularyModelReady, vocabularyPreparationTask == nil, !shuttingDown,
+              vocabularyAttemptedAt.map({ $0.duration(to: .now) > .seconds(600) }) ?? true,
+              let engine = transcriptionEngine else { return }
+        vocabularyAttemptedAt = .now
+        let directory = ModelLocator.deliveryDirectory(in: ModelLocator.modelsDirectory)
+        let delivery = Task.detached(priority: .background) {
+            do {
+                let url = try await FluidSpeechProModelPackage.vocabularyPack(in: directory).install { _ in }
+                try await engine.warmVocabularyModel(at: url)
+                return true
+            } catch { return false }
+        }
+        vocabularyPreparationTask = Task { @MainActor [weak self] in
+            let ready = await withTaskCancellationHandler { await delivery.value } onCancel: { delivery.cancel() }
+            self?.vocabularyModelReady = ready
+            self?.vocabularyPreparationTask = nil
         }
     }
 
