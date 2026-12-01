@@ -33,6 +33,12 @@ actor FluidSpeechProEngine {
         let rescorer: VocabularyRescorer
     }
 
+    private struct VocabularyModel: Sendable {
+        let spotter: CtcKeywordSpotter
+        let tokenizer: CtcTokenizer
+        let url: URL
+    }
+
     private struct HintOutput {
         var text: String?
         var metrics: HintMetrics
@@ -44,7 +50,8 @@ actor FluidSpeechProEngine {
     private var manager: AsrManager?
     private var lastInferenceFinished = ContinuousClock.now
     private var warmUp: Task<Void, Never>?
-    private var vocabularyURL: URL?
+    // Reuse the warmed Core ML models so a dictation never waits for a fresh load.
+    private var vocabularyModel: VocabularyModel?
     private var hintTerms = 0
     private var hintPreparation: Task<PreparedHints, Error>?
 
@@ -91,34 +98,32 @@ actor FluidSpeechProEngine {
     nonisolated func warmVocabularyModel(at url: URL) async throws {
         let models = try await CtcModels.loadDirect(from: url, variant: .ctc110m)
         try Task.checkCancellation()
-        _ = try await CtcKeywordSpotter(models: models).computeLogProbabilities(audioSamples: Self.warmUpSamples)
-        try await rememberVocabularyModel(at: url)
+        let spotter = CtcKeywordSpotter(models: models)
+        let tokenizer = try await CtcTokenizer.load(from: url)
+        _ = try await spotter.computeLogProbabilities(audioSamples: Self.warmUpSamples)
+        try await rememberVocabularyModel(VocabularyModel(spotter: spotter, tokenizer: tokenizer, url: url))
     }
 
-    private func rememberVocabularyModel(at url: URL) throws {
+    private func rememberVocabularyModel(_ model: VocabularyModel) throws {
         try Task.checkCancellation()
-        vocabularyURL = url
+        vocabularyModel = model
     }
 
     func prepareHints(vocabulary: [String]) {
         cancelHints()
         hintTerms = vocabulary.count
-        guard !Task.isCancelled, !vocabulary.isEmpty, let vocabularyURL else { return }
+        guard !Task.isCancelled, !vocabulary.isEmpty, let vocabularyModel else { return }
         hintPreparation = Task.detached(priority: .userInitiated) {
-            let models = try await CtcModels.loadDirect(from: vocabularyURL, variant: .ctc110m)
-            try Task.checkCancellation()
-            let spotter = CtcKeywordSpotter(models: models)
-            let tokenizer = try await CtcTokenizer.load(from: vocabularyURL)
             let terms = vocabulary.compactMap { term -> CustomVocabularyTerm? in
-                let ids = tokenizer.encode(term.lowercased())
+                let ids = vocabularyModel.tokenizer.encode(term.lowercased())
                 return ids.isEmpty ? nil : CustomVocabularyTerm(text: term, ctcTokenIds: ids)
             }
             let rescorer = try await VocabularyRescorer.create(
-                spotter: spotter, vocabulary: CustomVocabularyContext(terms: terms), config: .default,
-                ctcModelDirectory: vocabularyURL
+                spotter: vocabularyModel.spotter, vocabulary: CustomVocabularyContext(terms: terms), config: .default,
+                ctcModelDirectory: vocabularyModel.url
             )
             try Task.checkCancellation()
-            return PreparedHints(spotter: spotter, rescorer: rescorer)
+            return PreparedHints(spotter: vocabularyModel.spotter, rescorer: rescorer)
         }
     }
 
@@ -243,7 +248,7 @@ actor FluidSpeechProEngine {
         warmUp?.cancel()
         await warmUp?.value
         manager = nil
-        vocabularyURL = nil
+        vocabularyModel = nil
     }
 
     private static let warmUpSamples: [Float] = {
