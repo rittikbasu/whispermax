@@ -25,12 +25,5 @@ public func dictionaryBoostTerms(from dictionary: [WordDictionaryEntry]) -> [Str
     return terms
 }
 
-/// An ordinary English word, allowing for simple endings the list doesn't carry ("makes", "spaced").
-func isEnglishWord(_ word: String) -> Bool {
-    let word = word.lowercased()
-    if englishWords.contains(word[...]) { return true }
-    for ending in ["s", "es", "ed", "d", "ing", "er", "ly"] where word.count > ending.count + 2 && word.hasSuffix(ending) {
-        if englishWords.contains(word.dropLast(ending.count)) { return true }
-    }
-    return false
-}
+/// An ordinary English word. The list already carries endings ("makes", "spaced").
+func isEnglishWord(_ word: String) -> Bool { englishWords.contains(word.lowercased()[...]) }

@@ -128,7 +128,7 @@ final class TextInsertionService {
                 if shuttingDown || !corrections.enabled || onCorrection == nil {
                     learningLog.append(.disabled)
                 } else if field != nil, let app, let onCorrection {
-                    corrections.start(pasted: payload, selection: before?.selection, log: learningLog,
+                    corrections.start(pasted: payload, selection: before?.selection, log: learningLog, hinted: hints?.introduced ?? [],
                         observation: { ($0, app.processIdentifier) }, focus: { $0.focused(in: app) },
                         permits: { $0.permitsTextRead($1, in: app) }, selected: { $0.selection(in: $1) },
                         value: { $0.value(in: $1, app: app, verify: $2) }, complete: onCorrection)

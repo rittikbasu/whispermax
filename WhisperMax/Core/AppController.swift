@@ -975,16 +975,24 @@ final class AppController {
             return
         }
         let recognize: ([Float]) async throws -> String
+        let dictionary = wordDictionary
+        // A retry hears the same hints as live dictation, so the same audio gives the same text.
+        func hinted(_ engine: FluidSpeechProEngine) -> ([Float]) async throws -> String {
+            { samples in
+                await engine.prepareHints(vocabulary: dictionaryBoostTerms(from: dictionary))
+                return try await engine.transcribe(samples: samples).text
+            }
+        }
 #if DEBUG
         if let retryRecognitionFixture { recognize = retryRecognitionFixture }
-        else if let engine = transcriptionEngine { recognize = { try await engine.transcribe(samples: $0).text } }
+        else if let engine = transcriptionEngine { recognize = hinted(engine) }
         else { recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."; return }
 #else
         guard let engine = transcriptionEngine else {
             recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."
             return
         }
-        recognize = { try await engine.transcribe(samples: $0).text }
+        recognize = hinted(engine)
 #endif
         retryingRecording = recording.id
         let isTrial = !onboarding.isComplete

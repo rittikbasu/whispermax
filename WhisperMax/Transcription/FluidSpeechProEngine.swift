@@ -20,6 +20,8 @@ actor FluidSpeechProEngine {
         var timedOut = false
         var failed = false
         var soundAlike = 0
+        // Names the hints put in, kept in memory only to notice when the user corrects one.
+        var introduced: [String] = []
     }
 
     struct Transcript: Sendable {
@@ -163,8 +165,10 @@ actor FluidSpeechProEngine {
 
         await warmUp?.value // Both use the same decoder state.
         try Task.checkCancellation()
+        let recognitionStart = ContinuousClock.now
         let result = try await recognize(paddedSamples)
-        let deadline = ContinuousClock.now + hintBudget
+        // Long dictations already wait seconds for text, so hints may take a tenth of that.
+        let deadline = ContinuousClock.now + max(hintBudget, recognitionStart.duration(to: .now) / 10)
         try Task.checkCancellation()
         // Sound-alike names run last, on what the rescorer left, and need no second model.
         func finish(_ hinted: String?, _ metrics: HintMetrics) -> Transcript {
@@ -175,7 +179,12 @@ actor FluidSpeechProEngine {
                                         tokens: timings.map { ($0.token, $0.confidence) }, terms: vocabulary)
             var metrics = metrics
             metrics.soundAlike = sound.replaced
-            return Transcript(recognition: result, hintedText: sound.replaced > 0 ? sound.text : hinted, hints: metrics)
+            let final = sound.replaced > 0 ? sound.text : hinted
+            if let final {
+                func count(_ term: String, _ text: String) -> Int { text.components(separatedBy: term).count - 1 }
+                metrics.introduced = vocabulary.filter { count($0, final) > count($0, result.text) }
+            }
+            return Transcript(recognition: result, hintedText: final, hints: metrics)
         }
         guard hintWork != nil else { return finish(nil, metrics) }
 
