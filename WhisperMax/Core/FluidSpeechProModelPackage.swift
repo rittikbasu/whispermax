@@ -207,6 +207,7 @@ actor FluidSpeechProModelPackage {
             try Task.checkCancellation()
             // Both paths are on the same volume. Repair by swapping only this revision's
             // app-owned destination; a previously verified pack is never replaced.
+            try? manager.removeItem(at: stampURL) // the next launch checks the new files in full
             let replacing = try itemType(at: installation) != nil
             let flags = UInt32(replacing ? RENAME_SWAP : RENAME_EXCL)
             guard renameatx_np(AT_FDCWD, staging.path, AT_FDCWD, installation.path, flags) == 0 else {

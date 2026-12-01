@@ -455,8 +455,11 @@ final class AppController {
         }
         dictation.recognitionFailed = { samples in
             let canKeep = keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
-            let saved = keptEarly || (canKeep && self.saveRecognitionRecording(samples, id: id, at: self.historyClock()))
-            if keptEarly { self.updateHistoryStorageStatus() }
+            // History may have been turned off or cleared while this ran; only report what is really on disk.
+            if keptEarly, !canKeep { self.discardEarlyRecording(true, id: id) }
+            let keptStill = keptEarly && canKeep && self.library.recognitionRecordings().contains { $0.id == id }
+            let saved = keptStill || (canKeep && self.saveRecognitionRecording(samples, id: id, at: self.historyClock()))
+            if keptStill { self.updateHistoryStorageStatus() }
             if !saved, canKeep {
                 recognitionIssue = .generic("Couldn’t transcribe or save the recording.")
             } else {
@@ -817,7 +820,7 @@ final class AppController {
 
     private func discardEarlyRecording(_ kept: Bool, id: UUID) {
         guard kept, let recording = library.recognitionRecordings().first(where: { $0.id == id }) else { return }
-        _ = library.deleteRecognitionRecording(recording)
+        if !library.deleteRecognitionRecording(recording) { updateHistoryStorageStatus() } // shows the cleanup failure
     }
 
     private func saveRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {

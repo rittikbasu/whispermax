@@ -1762,7 +1762,7 @@ enum RenderMode {
     }
 
     private static func checkLongRecordingKeptEarly(in directory: URL) {
-        enum Outcome: String, CaseIterable { case success, failure, cancelled }
+        enum Outcome: String, CaseIterable { case success, failure, cancelled, historyOff }
         for outcome in Outcome.allCases {
             let service = TextInsertionService(isOffscreen: true)
             service.insertFixture = { _ in .init(landing: .landed) }
@@ -1780,6 +1780,9 @@ enum RenderMode {
                     case .success: return "A long dictation."
                     case .failure: throw RecorderIssue.modelUnavailable
                     case .cancelled: throw CancellationError()
+                    case .historyOff:
+                        controller.setHistoryRetention(.never, defaults: UserDefaults(suiteName: "render-long-recording")!)
+                        throw RecorderIssue.modelUnavailable
                     }
                 }
                 finished = true
@@ -1790,8 +1793,9 @@ enum RenderMode {
                          && wavs() == (outcome == .failure ? 1 : 0))
             precondition(controller.historyCount == (outcome == .success ? 1 : 0))
             if outcome == .failure { precondition(controller.phase == .error(.recognitionFailed(saved: true))) }
+            if outcome == .historyOff { precondition(controller.phase != .error(.recognitionFailed(saved: true))) }
         }
-        print("Long recording: kept while transcribing, removed on success and cancel, kept once on failure passed")
+        print("Long recording: kept while transcribing, removed on success, cancel and history off, kept once on failure passed")
     }
 
     private static func checkRecordingWhilePreparing(in directory: URL, geometry: RecorderPanelGeometry, escape: NSEvent) {
