@@ -132,3 +132,19 @@ private func entry(_ text: String, created: Double = 0, learned: Double? = nil) 
     #expect(formatDictionaryHint("Zentric.", as: "zentrik", sentenceStart: true) == "Zentrik.")
     #expect(formatDictionaryHint("Sentrick's,", as: "Zentrik", sentenceStart: false) == "Zentrik's,")
 }
+
+@Test func takesInTheSpokenWordsANamePartlyReplaced() {
+    let before = gateDictionaryHints(original: "use CLI proxy API now", rescored: "use CLI CLIProxyAPI now",
+                                     edits: [.init(original: "proxy API", replacement: "CLIProxyAPI")],
+                                     tokens: [("use", 0.99), (" CLI", 0.95), (" proxy", 0.6), (" API", 0.8), (" now", 0.99)])
+    #expect(before.text == "use CLIProxyAPI now")
+    let after = gateDictionaryHints(original: "the rail one app.", rescored: "the RailOne one app.",
+                                    edits: [.init(original: "rail", replacement: "RailOne")],
+                                    tokens: [("the", 0.99), (" rail", 0.5), (" one", 0.97), (" app.", 0.99)])
+    #expect(after.text == "the RailOne app.")
+    // A sentence break between them means they were never one name.
+    let split = gateDictionaryHints(original: "it's CLI. proxy API", rescored: "it's CLI. CLIProxyAPI",
+                                    edits: [.init(original: "proxy API", replacement: "CLIProxyAPI")],
+                                    tokens: [("it's", 0.99), (" CLI.", 0.95), (" proxy", 0.6), (" API", 0.8)])
+    #expect(split.text == "it's CLI. CLIProxyAPI")
+}

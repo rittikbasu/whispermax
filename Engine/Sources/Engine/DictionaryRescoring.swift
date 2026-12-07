@@ -28,6 +28,8 @@ public func gateDictionaryHints(
         guard let minimum = confidences.min(), minimum < 0.9,
               confidences.allSatisfy({ (0...1).contains($0) }) else { continue }
 
+        let span = absorbingSpelledNeighbours(span, of: words, into: edit.replacement, after: cursor,
+                                              before: spans.first { $0.0.lowerBound >= span.upperBound }?.0.lowerBound)
         let start = words[span.lowerBound].startIndex
         let end = words[span.upperBound - 1].endIndex
         let sentenceStart = startsSentence(original, at: start, after: span.lowerBound > 0 ? words[span.lowerBound - 1] : nil)
@@ -39,6 +41,32 @@ public func gateDictionaryHints(
     }
     output += original[cursor...]
     return (output, accepted, edits.count - accepted)
+}
+
+/// The rescorer can swap only part of a spoken name ("CLI proxy API" -> "CLI CLIProxyAPI").
+/// Take in a neighbouring word when the name spells it out, so it isn't left behind.
+func absorbingSpelledNeighbours(
+    _ span: Range<Int>, of words: [Substring], into replacement: [Substring], after cursor: String.Index, before limit: Int?
+) -> Range<Int> {
+    func letters<S: Sequence>(_ text: S) -> String where S.Element == Character {
+        String(text.filter { $0.isLetter || $0.isNumber }).lowercased()
+    }
+    func endsInLetter(_ word: Substring) -> Bool { word.last.map { $0.isLetter || $0.isNumber } ?? false }
+    let name = letters(replacement.joined())
+    var span = span
+    var spoken = letters(words[span].joined())
+    let previous = span.lowerBound - 1
+    if previous >= 0, words[previous].startIndex >= cursor, endsInLetter(words[previous]),
+       !letters(words[previous]).isEmpty, name == letters(words[previous]) + spoken {
+        span = previous..<span.upperBound
+        spoken = name
+    }
+    let next = span.upperBound
+    if next < words.count, next < (limit ?? words.count), endsInLetter(words[next - 1]),
+       !letters(words[next]).isEmpty, name == spoken + letters(words[next]) {
+        span = span.lowerBound..<next + 1
+    }
+    return span
 }
 
 func dictionaryTimedWords(_ tokens: [(text: String, confidence: Float)]) -> [(text: String, confidences: [Float])] {
