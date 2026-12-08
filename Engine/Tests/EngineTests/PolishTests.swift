@@ -210,3 +210,16 @@ func keepsWordsApartWhenInsertingBeforeAWord() {
     // Said as everyday words, a name with digits stays as said.
     #expect(polish("I keep one ledger and three apples.", dictionary: dictionary) == "I keep one ledger and three apples.")
 }
+
+@Test
+func joinsSpokenWordsThatSpellADictionaryName() {
+    let dictionary = ["DraxCloud", "Zentrabase", "Q7Studio", "Anyway"].map {
+        WordDictionaryEntry(id: UUID(), text: $0, createdAt: Date())
+    }
+
+    #expect(polish("open drax cloud now", dictionary: dictionary) == "open DraxCloud now")
+    #expect(polish("ask zen tra base.", dictionary: dictionary) == "ask Zentrabase.")
+    #expect(polish("\"Drax cloud's\" plan", dictionary: dictionary) == "\"DraxCloud's\" plan")
+    #expect(polish("q7 studio is up", dictionary: dictionary) == "Q7Studio is up")
+    #expect(polish("drax, cloud and any way", dictionary: dictionary) == "drax, cloud and any way")
+}

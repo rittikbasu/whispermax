@@ -46,7 +46,7 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     let withoutCaptions = replaced.replacingOccurrences(
         of: #"\*[^*\n]{1,48}\*"#, with: " ", options: .regularExpression
     )
-    var result = collapseWhitespace(in: withoutCaptions)
+    var result = joinSpelledWords(in: collapseWhitespace(in: withoutCaptions), dictionary: dictionary)
 
     // Learned names are fixed through their heard forms only, so "Mint" never recases "fresh mint".
     for term in dictionary.filter({ !$0.wasLearned }).map({ collapseWhitespace(in: $0.text) })
@@ -125,6 +125,58 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry])
         result.replaceCharacters(in: range, with: term)
     }
     return result as String
+}
+
+/// Two to four words that spell a one-word name between them become that name: "vex cloud" → "VexCloud".
+/// Runs of plain English words are left alone, so a name like "Anyway" never swallows "any way".
+func joinSpelledWords(in text: String, dictionary: [WordDictionaryEntry]) -> String {
+    func key(_ text: Substring) -> String {
+        String(text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) && $0.isASCII }.map(Character.init))
+    }
+    var names: [String: String] = [:]
+    for entry in dictionary {
+        let name = collapseWhitespace(in: entry.text)
+        let nameKey = key(name[...])
+        guard !name.contains(" "), nameKey.count >= 4, names[nameKey] == nil else { continue }
+        names[nameKey] = name
+    }
+    guard !names.isEmpty else { return text }
+
+    let words = text.split(separator: " ", omittingEmptySubsequences: true)
+    func isLetterOrDigit(_ c: Character) -> Bool { c.isLetter || c.isNumber }
+    var output: [String] = []
+    var index = 0
+    while index < words.count {
+        var joined = false
+        for length in stride(from: 4, through: 2, by: -1) where index + length <= words.count {
+            let span = Array(words[index..<index + length])
+            // Only the first word may open with a quote and only the last may close with punctuation.
+            guard span.dropFirst().allSatisfy({ $0.first.map(isLetterOrDigit) == true }),
+                  span.dropLast().allSatisfy({ $0.last.map(isLetterOrDigit) == true }) else { continue }
+            let first = span[0], last = span[length - 1]
+            let opening = first.prefix { !isLetterOrDigit($0) }
+            var closing = String(last.reversed().prefix { !isLetterOrDigit($0) }.reversed())
+            var lastCore = last.dropLast(closing.count)
+            if let possessive = ["'s", "’s"].first(where: { lastCore.lowercased().hasSuffix($0) }) {
+                lastCore = lastCore.dropLast(possessive.count)
+                closing = possessive + closing
+            }
+            let cores = [first.dropFirst(opening.count)] + span.dropFirst().dropLast() + [lastCore]
+            let spanKey = cores.map(key).joined()
+            guard let name = names[spanKey] else { continue }
+            let everyday = cores.allSatisfy { $0.count > 1 && !$0.contains(where: \.isNumber) && isEnglishWord(String($0)) }
+            guard !everyday else { continue }
+            output.append(opening + name + closing)
+            index += length
+            joined = true
+            break
+        }
+        if !joined {
+            output.append(String(words[index]))
+            index += 1
+        }
+    }
+    return output.joined(separator: " ")
 }
 
 private func wholeWordPattern(_ escaped: String) -> String {

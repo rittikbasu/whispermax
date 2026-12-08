@@ -56,7 +56,7 @@ final class TextInsertionService {
     }
     func insert(
         _ text: String, dictionary: [WordDictionaryEntry], log: Bool = false,
-        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)? = nil,
+        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?, micStartMs: Int?)? = nil,
         hints: FluidSpeechProEngine.HintMetrics? = nil,
         mayPaste: (() -> Bool)? = nil, localEditor: (() -> NSTextView?)? = nil,
         onPasteDispatched: (() -> Void)? = nil, onCorrection: CorrectionWatch.Completion? = nil
@@ -192,7 +192,7 @@ final class TextInsertionService {
         if !isOffscreen || pasteboard != nil { clipboard.restoreNow() }
     }
     static func logLine(_ result: Result, looksLikeText: Bool, text: String,
-                        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?)?,
+                        timing: (audioSeconds: Double, transcriptionMs: Int, stoppedAt: ContinuousClock.Instant?, micStartMs: Int?)?,
                         hints: FluidSpeechProEngine.HintMetrics? = nil) -> Data? {
         var entry: [String: Any] = [
             "time": Date.now.ISO8601Format(), "bundleID": result.bundleID as Any? ?? NSNull(),
@@ -203,6 +203,7 @@ final class TextInsertionService {
             entry["audioSeconds"] = timing.audioSeconds
             entry["transcriptionMs"] = timing.transcriptionMs
             entry["wordCount"] = text.split(whereSeparator: \.isWhitespace).count
+            if let micStartMs = timing.micStartMs { entry["micStartMs"] = micStartMs }
             if let stoppedAt = timing.stoppedAt, let postedAt = result.postedAt {
                 entry["stopToPasteMs"] = (stoppedAt.duration(to: postedAt) / .milliseconds(1)).rounded()
             }

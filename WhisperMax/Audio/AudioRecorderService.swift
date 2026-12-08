@@ -133,6 +133,8 @@ final class AudioRecorderService: @unchecked Sendable {
         }
 
         stateLock.withLock {
+            // Room for a minute up front, so the audio thread rarely has to grow the buffer.
+            self.samples.reserveCapacity(Int(Self.targetSampleRate) * 60)
             self.inputFormat = hardwareFormat
             self.monoFormat = monoFormat
             self.converter = converter
@@ -180,11 +182,19 @@ final class AudioRecorderService: @unchecked Sendable {
             var address = Self.deviceAliveAddress
             AudioObjectRemovePropertyListener(listenedDeviceID, &address, Self.deviceAliveCallback, Unmanaged.passUnretained(self).toOpaque())
         }
-        if let unit {
-            AudioOutputUnitStop(unit)
-            AudioUnitUninitialize(unit)
-            AudioComponentInstanceDispose(unit)
-            self.unit = nil
+        // Stop returns only once no callback is running, so the samples are final after it.
+        let stopped = unit
+        if let stopped { AudioOutputUnitStop(stopped) }
+        unit = nil
+        defer {
+            if let stopped {
+                // Tearing the unit down can be slow on some devices; the transcript needn't wait for it.
+                nonisolated(unsafe) let unit = stopped
+                DispatchQueue.global(qos: .utility).async {
+                    AudioUnitUninitialize(unit)
+                    AudioComponentInstanceDispose(unit)
+                }
+            }
         }
 
         return stateLock.withLock {
