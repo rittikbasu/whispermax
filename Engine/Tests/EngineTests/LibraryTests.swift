@@ -260,7 +260,7 @@ func rejectsUnsupportedDatabaseVersions(version: Int) throws {
     let id = UUID(), samples = [Float](repeating: 0.1, count: 16_000)
     #expect(!library.keepRecognitionRecording(samples, id: id, at: f.now))
     #expect(!library.keepRecognitionRecording(samples, id: id, at: f.now)) // no second write queued
-    #expect(!library.discardRecognitionRecording(id: id) && library.cleanupFailed)
+    #expect(library.discardRecognitionRecording(id: id))
     try other.run("ROLLBACK")
     library.prune(retention: .forever)
     #expect(!library.appendFailed && library.recognitionRecordings().isEmpty && !f.exists("Recordings/\(id.uuidString).wav"))
@@ -289,8 +289,13 @@ func rejectsUnsupportedDatabaseVersions(version: Int) throws {
     #expect(library.keepRecognitionRecording([Float](repeating: 0.1, count: 16_000), id: id, at: f.now))
     let other = try HistoryStorage(f.database)
     try other.run("BEGIN EXCLUSIVE")
-    #expect(!library.discardRecognitionRecording(id: id) && library.cleanupFailed)
+    #expect(library.discardRecognitionRecording(id: id) && library.cleanupFailed)
+    #expect(library.recognitionRecordings().isEmpty && !f.exists("Recordings/\(id.uuidString).wav"))
     try other.run("ROLLBACK")
-    library.prune(retention: .forever)
-    #expect(!library.cleanupFailed && library.recognitionRecordings().isEmpty && !f.exists("Recordings/\(id.uuidString).wav"))
+    let relaunched = f.library
+    relaunched.load()
+    #expect(relaunched.recognitionRecordings().isEmpty)
+    relaunched.prune(retention: .forever)
+    let rows = try HistoryStorage(f.database).recordings(-.infinity)
+    #expect(!relaunched.cleanupFailed && rows.isEmpty)
 }

@@ -248,4 +248,10 @@ func joinLeavesOrdinarySpeechAndExplicitFixesAlone() {
     let starred = [WordDictionaryEntry(id: UUID(), text: "*DraxCloud*", createdAt: Date())]
     #expect(polish("drax cloud", dictionary: starred) == "*DraxCloud*")
     #expect(polish("drax *cough* cloud", dictionary: entries) == "DraxCloud")
+    #expect(polish("start *background\nnoise* now", dictionary: entries) == "start now")
+    let phrase = [
+        WordDictionaryEntry(id: UUID(), text: "DraxCloud", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "Contact drax cloud Support", createdAt: Date(), heardAs: ["the vendor"]),
+    ]
+    #expect(polish("ask the vendor", dictionary: phrase) == "ask Contact drax cloud Support")
 }

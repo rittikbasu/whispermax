@@ -43,7 +43,7 @@ public func recordCorrection(
 
 public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String {
     // Captions go first, so a dictionary term that looks like one survives.
-    let withoutCaptions = collapseWhitespace(in: text.replacingOccurrences(
+    let withoutCaptions = collapseWhitespace(in: collapseWhitespace(in: text).replacingOccurrences(
         of: #"\*[^*\n]{1,48}\*"#, with: " ", options: .regularExpression
     ))
     // Explicit heard-as fixes win; the words they produce are marked so no inferred join reaches them.
@@ -128,7 +128,8 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry],
 
     let result = NSMutableString(string: text)
     for (range, term) in replacements.sorted(by: { $0.range.location > $1.range.location }) {
-        result.replaceCharacters(in: range, with: "\(mark)\(term)\(mark)")
+        // Every word is marked, so no join reaches inside a fix either.
+        result.replaceCharacters(in: range, with: term.split(separator: " ").map { "\(mark)\($0)\(mark)" }.joined(separator: " "))
     }
     return result as String
 }

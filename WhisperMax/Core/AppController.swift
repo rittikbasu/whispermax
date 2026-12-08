@@ -827,7 +827,8 @@ final class AppController {
 
     private func discardEarlyRecording(_ kept: Bool, id: UUID) {
         guard kept else { return }
-        if !library.discardRecognitionRecording(id: id) { updateHistoryStorageStatus() } // shows the cleanup failure
+        library.discardRecognitionRecording(id: id)
+        updateHistoryStorageStatus() // the prune may have saved queued text or hit a cleanup failure
     }
 
     private func saveRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {

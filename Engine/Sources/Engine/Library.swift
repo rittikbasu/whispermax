@@ -13,7 +13,7 @@ public final class Library {
     private var historyVersion = 0
     private var pages: [Int: [TranscriptEntry]] = [:]
     private var pending: [Save] = []
-    /// Recordings to delete, kept until both the row and the file are gone.
+    /// Recordings whose audio could not be deleted yet; retried on every prune.
     private var discards: Set<UUID> = []
     private enum Save {
         case dictation(TranscriptEntry, retry: Bool)
@@ -235,6 +235,10 @@ public final class Library {
                 try db.run("DELETE FROM history WHERE created < ?", [cutoff])
                 try db.run("DELETE FROM failed WHERE created < ?", [cutoff])
                 for id in discards { try db.run("DELETE FROM failed WHERE id=?", [id.uuidString]) }
+                // A row whose audio is gone has nothing left to recover.
+                for recording in try db.recordings(-.infinity) where !files.fileExists(atPath: wav(recording.id).path) {
+                    try db.run("DELETE FROM failed WHERE id=?", [recording.id.uuidString])
+                }
                 for url in try listing(recordingsDirectory) where url.pathExtension.lowercased() == "wav" {
                     let id = url.deletingPathExtension().lastPathComponent
                     if try db.integer("SELECT EXISTS(SELECT 1 FROM failed WHERE id=?)", [id]) == 0 { try remove(url) }
@@ -332,8 +336,9 @@ public final class Library {
     @discardableResult
     public func discardRecognitionRecording(id: UUID) -> Bool {
         pending.removeAll { if case let .failed(row, _) = $0 { row.id == id } else { false } }
-        discards.insert(id)
-        prune(retention: retention) // retried on every later prune until it lands
+        // The audio goes first, straight from disk, so a busy database can't keep it; prune drops the row.
+        do { try remove(wav(id)) } catch { discards.insert(id) }
+        prune(retention: retention)
         return discards.isEmpty
     }
 
