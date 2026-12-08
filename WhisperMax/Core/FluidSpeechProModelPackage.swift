@@ -117,29 +117,45 @@ actor FluidSpeechProModelPackage {
               try itemType(at: directory) == .typeDirectory,
               try itemType(at: installation) == .typeDirectory,
               try checkContents(of: installation, pruning: false) else { return nil }
-        var stamps: [String: [Double]] = [:]
+        var stamps: [String: [Int64]] = [:]
         for file in files {
-            guard let url = try fileURL(file, in: installation, createParents: false) else { return nil }
-            stamps[file.path] = try stamp(at: url)
+            // A missing file means the pack needs repair, not that storage failed.
+            guard let url = try fileURL(file, in: installation, createParents: false),
+                  let stamp = stamp(at: url) else { return nil }
+            stamps[file.path] = stamp
         }
+        let current = Stamp(inventory: inventoryDigest, files: stamps)
         if quick, let data = try? Data(contentsOf: stampURL),
-           (try? JSONDecoder().decode([String: [Double]].self, from: data)) == stamps { return installation }
+           (try? JSONDecoder().decode(Stamp.self, from: data)) == current { return installation }
         for file in files {
             guard let url = try fileURL(file, in: installation, createParents: false),
                   try matches(file, at: url) else { return nil }
         }
-        try? JSONEncoder().encode(stamps).write(to: stampURL, options: .atomic)
+        try? JSONEncoder().encode(current).write(to: stampURL, options: .atomic)
         return installation
     }
 
     // Beside the pack, which must hold only its own files.
     private var stampURL: URL { directory.appendingPathComponent("verified.json") }
 
-    private func stamp(at url: URL) throws -> [Double] {
-        let attributes = try manager.attributesOfItem(atPath: url.path)
-        guard let size = attributes[.size] as? Int64, let date = attributes[.modificationDate] as? Date,
-              let number = attributes[.systemFileNumber] as? Int else { return [] }
-        return [Double(size), date.timeIntervalSinceReferenceDate, Double(number)]
+    private struct Stamp: Codable, Equatable {
+        let inventory: String
+        let files: [String: [Int64]]
+    }
+
+    // The quick check is only valid for this exact file list.
+    private var inventoryDigest: String {
+        let listing = files.map { "\($0.path)\u{0}\($0.bytes)\u{0}\($0.sha256)" }.joined(separator: "\n")
+        return SHA256.hash(data: Data(listing.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // Change time moves on any write or attribute change and can't be set back, unlike the modification date.
+    private func stamp(at url: URL) -> [Int64]? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return [Int64(info.st_size), Int64(info.st_dev), Int64(bitPattern: UInt64(info.st_ino)),
+                Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec),
+                Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec)]
     }
 
     func install(progress: @escaping @Sendable (Progress) -> Void) async throws -> URL {

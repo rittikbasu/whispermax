@@ -237,7 +237,14 @@ struct ModelDeliveryTests {
         FixtureProtocol.serve([Reply(body: body)])
         try await verifyInstall(package(version), root: version)
 
-        // Bytes changed in place with the date put back pass the quick check; install still repairs them.
+        // A missing file is a pack to repair, not a storage error.
+        try FileManager.default.removeItem(at: version.appendingPathComponent(installed))
+        let missingURL = try await package(version).verifiedInstallation(quick: true)
+        precondition(missingURL == nil)
+        FixtureProtocol.serve([Reply(body: body)])
+        try await verifyInstall(package(version), root: version)
+
+        // Bytes changed in place with the date put back still fail the quick check: the change time moved.
         let weightsURL = version.appendingPathComponent(installed)
         let date = Date(timeIntervalSinceReferenceDate: 800_000_000) // whole seconds survive setAttributes
         try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: weightsURL.path)
@@ -248,7 +255,7 @@ struct ModelDeliveryTests {
         try handle.close()
         try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: weightsURL.path)
         let trustedURL = try await package(version).verifiedInstallation(quick: true)
-        precondition(trustedURL != nil)
+        precondition(trustedURL == nil)
         FixtureProtocol.serve([Reply(body: body)])
         try await verifyInstall(package(version), root: version)
         let repairedURL = try await package(version).verifiedInstallation()

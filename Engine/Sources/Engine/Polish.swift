@@ -42,11 +42,16 @@ public func recordCorrection(
 }
 
 public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String {
-    let replaced = replaceVariants(in: text, dictionary: dictionary)
-    let withoutCaptions = replaced.replacingOccurrences(
+    // Captions go first, so a dictionary term that looks like one survives.
+    let withoutCaptions = collapseWhitespace(in: collapseWhitespace(in: text).replacingOccurrences(
         of: #"\*[^*\n]{1,48}\*"#, with: " ", options: .regularExpression
-    )
-    var result = joinSpelledWords(in: collapseWhitespace(in: withoutCaptions), dictionary: dictionary)
+    ))
+    // Explicit heard-as fixes win; the words they produce are marked so no inferred join reaches them.
+    let replaced = replaceVariants(in: withoutCaptions, dictionary: dictionary, marking: replacementMark)
+    let joined = joinSpelledWords(in: replaced, dictionary: dictionary)
+    // Drop the marks scalar by scalar; a mark can share a character with an accent that follows it.
+    let mark = replacementMark.unicodeScalars.first!
+    var result = collapseWhitespace(in: String(String.UnicodeScalarView(joined.unicodeScalars.filter { $0 != mark })))
 
     // Learned names are fixed through their heard forms only, so "Mint" never recases "fresh mint".
     for term in dictionary.filter({ !$0.wasLearned }).map({ collapseWhitespace(in: $0.text) })
@@ -59,6 +64,9 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     }
     return result
 }
+
+/// Brackets text a heard-as fix wrote, for the length of one polish.
+private let replacementMark: Character = "\u{E000}"
 
 let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#)
 
@@ -91,7 +99,7 @@ public func adjustForInsertion(_ text: String, before: String?, after: String?, 
     return adjusted
 }
 
-private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry]) -> String {
+private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry], marking mark: Character) -> String {
     let variants = dictionary.flatMap { entry in
         // A number can come out as a word ("T three code"); match that too.
         let heard = entry.heardAs ?? []
@@ -122,7 +130,8 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry])
 
     let result = NSMutableString(string: text)
     for (range, term) in replacements.sorted(by: { $0.range.location > $1.range.location }) {
-        result.replaceCharacters(in: range, with: term)
+        // Every word is marked, so no join reaches inside a fix either.
+        result.replaceCharacters(in: range, with: term.split(separator: " ").map { "\(mark)\($0)\(mark)" }.joined(separator: " "))
     }
     return result as String
 }
@@ -130,30 +139,35 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry])
 /// Two to four words that spell a one-word name between them become that name: "vex cloud" → "VexCloud".
 /// Runs of plain English words are left alone, so a name like "Anyway" never swallows "any way".
 func joinSpelledWords(in text: String, dictionary: [WordDictionaryEntry]) -> String {
-    func key(_ text: Substring) -> String {
-        String(text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) && $0.isASCII }.map(Character.init))
+    func key<S: StringProtocol>(_ text: S) -> String {
+        String(String(text).precomposedStringWithCompatibilityMapping.lowercased().filter { $0.isLetter || $0.isNumber })
     }
-    var names: [String: String] = [:]
+    // Two names that spell the same letters are ambiguous; join neither.
+    var names: [String: String?] = [:]
     for entry in dictionary {
         let name = collapseWhitespace(in: entry.text)
-        let nameKey = key(name[...])
-        guard !name.contains(" "), nameKey.count >= 4, names[nameKey] == nil else { continue }
-        names[nameKey] = name
+        let nameKey = key(name)
+        guard !name.contains(" "), nameKey.count >= 4 else { continue }
+        if let existing = names[nameKey] { if existing != name { names[nameKey] = .some(nil) } }
+        else { names[nameKey] = name }
     }
-    guard !names.isEmpty else { return text }
+    guard names.values.contains(where: { $0 != nil }) else { return text }
 
-    let words = text.split(separator: " ", omittingEmptySubsequences: true)
     func isLetterOrDigit(_ c: Character) -> Bool { c.isLetter || c.isNumber }
+    func isEveryday(_ word: Substring) -> Bool {
+        guard !word.contains(where: \.isNumber) else { return false }
+        return word.count == 1 ? ["a", "i"].contains(word.lowercased()) : isEnglishWord(String(word))
+    }
+    let words = text.split(separator: " ", omittingEmptySubsequences: true)
     var output: [String] = []
     var index = 0
     while index < words.count {
         var joined = false
         for length in stride(from: 4, through: 2, by: -1) where index + length <= words.count {
             let span = Array(words[index..<index + length])
-            // Only the first word may open with a quote and only the last may close with punctuation.
-            guard span.dropFirst().allSatisfy({ $0.first.map(isLetterOrDigit) == true }),
-                  span.dropLast().allSatisfy({ $0.last.map(isLetterOrDigit) == true }) else { continue }
+            guard !span.contains(where: { $0.unicodeScalars.contains(replacementMark.unicodeScalars.first!) }) else { continue }
             let first = span[0], last = span[length - 1]
+            // Only the first word may open with a quote and only the last may close with punctuation or 's.
             let opening = first.prefix { !isLetterOrDigit($0) }
             var closing = String(last.reversed().prefix { !isLetterOrDigit($0) }.reversed())
             var lastCore = last.dropLast(closing.count)
@@ -162,10 +176,10 @@ func joinSpelledWords(in text: String, dictionary: [WordDictionaryEntry]) -> Str
                 closing = possessive + closing
             }
             let cores = [first.dropFirst(opening.count)] + span.dropFirst().dropLast() + [lastCore]
-            let spanKey = cores.map(key).joined()
-            guard let name = names[spanKey] else { continue }
-            let everyday = cores.allSatisfy { $0.count > 1 && !$0.contains(where: \.isNumber) && isEnglishWord(String($0)) }
-            guard !everyday else { continue }
+            // Every piece is a plain run of letters and digits, so "drax/cloud" never loses its slash.
+            guard cores.allSatisfy({ !$0.isEmpty && $0.allSatisfy(isLetterOrDigit) }),
+                  let match = names[cores.map(key).joined()], let name = match,
+                  !cores.allSatisfy(isEveryday) else { continue }
             output.append(opening + name + closing)
             index += length
             joined = true

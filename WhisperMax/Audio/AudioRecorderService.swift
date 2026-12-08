@@ -183,8 +183,16 @@ final class AudioRecorderService: @unchecked Sendable {
             AudioObjectRemovePropertyListener(listenedDeviceID, &address, Self.deviceAliveCallback, Unmanaged.passUnretained(self).toOpaque())
         }
         // Stop returns only once no callback is running, so the samples are final after it.
-        let stopped = unit
-        if let stopped { AudioOutputUnitStop(stopped) }
+        var stopped = unit
+        if let unit = stopped, AudioOutputUnitStop(unit) != noErr {
+            // A failed stop may leave the callback running; tear down now so no audio arrives after the handoff.
+            AudioUnitUninitialize(unit)
+            if AudioComponentInstanceDispose(unit) != noErr {
+                // The callback may still fire and holds an unretained pointer; keep this recorder alive for good.
+                _ = Unmanaged.passRetained(self)
+            }
+            stopped = nil
+        }
         unit = nil
         defer {
             if let stopped {

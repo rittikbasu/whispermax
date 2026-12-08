@@ -360,7 +360,8 @@ final class AppController {
         case .recording:
             stopRecording()
         default:
-            await startRecording()
+            // The last dictation has finished but is still tidying up; start as soon as it lets go.
+            if dictationTask != nil { startQueued = true } else { await startRecording() }
         }
     }
 
@@ -438,12 +439,15 @@ final class AppController {
             return []
         }
         let transcribe = dictation.transcribe
+        // Set once an early save was attempted, even if storage queued it, so success and cancel always clean up.
         var keptEarly = false
         dictation.transcribe = { samples in
             guard !samples.isEmpty else { return "" }
             // A crash or hang while transcribing would lose a long recording; keep it until the text is back.
-            keptEarly = samples.count >= Self.keepEarlySamples && keptAtStart && privacyEpoch == self.recordingPrivacyEpoch
-                && self.canReadHistory && self.library.keepRecognitionRecording(samples, id: id, at: self.historyClock())
+            if samples.count >= Self.keepEarlySamples, keptAtStart, privacyEpoch == self.recordingPrivacyEpoch, self.canReadHistory {
+                keptEarly = true
+                _ = self.library.keepRecognitionRecording(samples, id: id, at: self.historyClock())
+            }
             do {
                 let text = try await transcribe(samples)
                 self.discardEarlyRecording(keptEarly, id: id)
@@ -740,6 +744,7 @@ final class AppController {
 
     func dismissRecorderNotice() {
         guard phase.dismissesRecorderNotice else { return }
+        startQueued = false
         recorderDidDismiss?()
         returnToIdle()
     }
@@ -768,6 +773,8 @@ final class AppController {
 
     func clearHistory() {
         guard storageReady else { return }
+        // A dictation still transcribing must not write its audio back after the clear.
+        recordingPrivacyEpoch = UUID()
         clearHistorySession()
         pendingClear = !library.clearHistory()
         historyStorageMessage = nil
@@ -819,8 +826,9 @@ final class AppController {
     private static let keepEarlySamples = Int(AudioRecorderService.targetSampleRate) * 30
 
     private func discardEarlyRecording(_ kept: Bool, id: UUID) {
-        guard kept, let recording = library.recognitionRecordings().first(where: { $0.id == id }) else { return }
-        if !library.deleteRecognitionRecording(recording) { updateHistoryStorageStatus() } // shows the cleanup failure
+        guard kept else { return }
+        library.discardRecognitionRecording(id: id)
+        updateHistoryStorageStatus() // the prune may have saved queued text or hit a cleanup failure
     }
 
     private func saveRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {

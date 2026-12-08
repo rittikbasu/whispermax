@@ -13,6 +13,8 @@ public final class Library {
     private var historyVersion = 0
     private var pages: [Int: [TranscriptEntry]] = [:]
     private var pending: [Save] = []
+    /// Recordings whose audio could not be deleted yet; retried on every prune.
+    private var discards: Set<UUID> = []
     private enum Save {
         case dictation(TranscriptEntry, retry: Bool)
         case totals(String, DailyTotal)
@@ -232,11 +234,20 @@ public final class Library {
             try db.transaction {
                 try db.run("DELETE FROM history WHERE created < ?", [cutoff])
                 try db.run("DELETE FROM failed WHERE created < ?", [cutoff])
-                for url in try listing(recordingsDirectory) where url.pathExtension.lowercased() == "wav" {
+                for id in discards { try db.run("DELETE FROM failed WHERE id=?", [id.uuidString]) }
+                // A row whose audio is gone has nothing left to recover. Trust only the listing: a file we
+                // merely can't read right now is still there.
+                let audio = try listing(recordingsDirectory).filter { $0.pathExtension.lowercased() == "wav" }
+                let listed = Set(audio.map { $0.deletingPathExtension().lastPathComponent.uppercased() })
+                for recording in try db.recordings(-.infinity) where !listed.contains(recording.id.uuidString) {
+                    try db.run("DELETE FROM failed WHERE id=?", [recording.id.uuidString])
+                }
+                for url in audio {
                     let id = url.deletingPathExtension().lastPathComponent
                     if try db.integer("SELECT EXISTS(SELECT 1 FROM failed WHERE id=?)", [id]) == 0 { try remove(url) }
                 }
             }
+            discards.removeAll()
         }
     }
 
@@ -256,6 +267,7 @@ public final class Library {
                 try db.run("DELETE FROM failed")
             }
             try remove(recordingsDirectory)
+            discards.removeAll()
         }
         return !cleanupFailed
     }
@@ -314,8 +326,23 @@ public final class Library {
 
     public func keepRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
         guard !samples.isEmpty, keepsText(createdAt: date) else { return false }
-        _ = save(.failed(.init(id: id, createdAt: date), samples), retention: retention)
+        // One write per recording; if an earlier one is still waiting on storage, try it again.
+        if pending.contains(where: { if case let .failed(row, _) = $0 { row.id == id } else { false } }) {
+            prune(retention: retention)
+        } else {
+            _ = save(.failed(.init(id: id, createdAt: date), samples), retention: retention)
+        }
         return recognitionRecordings().contains { $0.id == id }
+    }
+
+    /// Drops a recording kept while it was transcribed, whether it reached storage or is still waiting to.
+    @discardableResult
+    public func discardRecognitionRecording(id: UUID) -> Bool {
+        pending.removeAll { if case let .failed(row, _) = $0 { row.id == id } else { false } }
+        // The audio goes first, straight from disk, so a busy database can't keep it; prune drops the row.
+        do { try remove(wav(id)) } catch { discards.insert(id) }
+        prune(retention: retention)
+        return discards.isEmpty
     }
 
     public func deleteRecognitionRecording(_ recording: RecognitionRecording) -> Bool {

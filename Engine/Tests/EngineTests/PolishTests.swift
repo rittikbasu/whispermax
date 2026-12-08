@@ -223,3 +223,37 @@ func joinsSpokenWordsThatSpellADictionaryName() {
     #expect(polish("q7 studio is up", dictionary: dictionary) == "Q7Studio is up")
     #expect(polish("drax, cloud and any way", dictionary: dictionary) == "drax, cloud and any way")
 }
+
+@Test
+func joinLeavesOrdinarySpeechAndExplicitFixesAlone() {
+    let entries = [
+        WordDictionaryEntry(id: UUID(), text: "Apart", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "DraxCloud", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "Drax", createdAt: Date(), heardAs: ["tracks"]),
+        WordDictionaryEntry(id: UUID(), text: "Zorvane", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "ZorVane", createdAt: Date()),
+    ]
+
+    #expect(polish("I need a part", dictionary: entries) == "I need a part")
+    #expect(polish("tracks cloud", dictionary: entries) == "Drax cloud")
+    #expect(polish("drax/cloud is up", dictionary: entries) == "Drax/cloud is up")
+    #expect(polish("zor vane", dictionary: entries) == "zor vane")
+    #expect(polish("ｄｒａｘ cloud", dictionary: entries) == "DraxCloud")
+
+    let mapped = [
+        WordDictionaryEntry(id: UUID(), text: "DraxCloud", createdAt: Date(), heardAs: ["drax kloud"]),
+        WordDictionaryEntry(id: UUID(), text: "Project Nimbus", createdAt: Date(), heardAs: ["drax cloud"]),
+    ]
+    #expect(polish("drax cloud", dictionary: mapped) == "Project Nimbus")
+    let starred = [WordDictionaryEntry(id: UUID(), text: "*DraxCloud*", createdAt: Date())]
+    #expect(polish("drax cloud", dictionary: starred) == "*DraxCloud*")
+    #expect(polish("drax *cough* cloud", dictionary: entries) == "DraxCloud")
+    #expect(polish("start *background\nnoise* now", dictionary: entries) == "start now")
+    let phrase = [
+        WordDictionaryEntry(id: UUID(), text: "DraxCloud", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "Contact drax cloud Support", createdAt: Date(), heardAs: ["the vendor"]),
+    ]
+    #expect(polish("ask the vendor", dictionary: phrase) == "ask Contact drax cloud Support")
+    let accented = [WordDictionaryEntry(id: UUID(), text: "\u{0301}Zed", createdAt: Date(), heardAs: ["zee"])]
+    #expect(!polish("ask zee", dictionary: accented).unicodeScalars.contains("\u{E000}"))
+}
