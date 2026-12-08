@@ -744,6 +744,7 @@ final class AppController {
 
     func dismissRecorderNotice() {
         guard phase.dismissesRecorderNotice else { return }
+        startQueued = false
         recorderDidDismiss?()
         returnToIdle()
     }

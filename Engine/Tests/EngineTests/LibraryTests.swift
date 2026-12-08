@@ -260,7 +260,7 @@ func rejectsUnsupportedDatabaseVersions(version: Int) throws {
     let id = UUID(), samples = [Float](repeating: 0.1, count: 16_000)
     #expect(!library.keepRecognitionRecording(samples, id: id, at: f.now))
     #expect(!library.keepRecognitionRecording(samples, id: id, at: f.now)) // no second write queued
-    #expect(library.discardRecognitionRecording(id: id))
+    #expect(!library.discardRecognitionRecording(id: id) && library.cleanupFailed)
     try other.run("ROLLBACK")
     library.prune(retention: .forever)
     #expect(!library.appendFailed && library.recognitionRecordings().isEmpty && !f.exists("Recordings/\(id.uuidString).wav"))
@@ -275,8 +275,22 @@ func rejectsUnsupportedDatabaseVersions(version: Int) throws {
     try other.run("BEGIN IMMEDIATE")
     let id = UUID(), samples = [Float](repeating: 0.1, count: 16_000)
     #expect(!library.keepRecognitionRecording(samples, id: id, at: f.now))
-    #expect(!library.keepRecognitionRecording(samples, id: id, at: f.now))
+    try other.run("ROLLBACK")
+    #expect(library.keepRecognitionRecording(samples, id: id, at: f.now)) // the waiting write goes through
+    #expect(!library.appendFailed && library.recognitionRecordings().map(\.id) == [id])
+}
+
+@Test func aDroppedRecordingBlockedByALockIsDeletedOnRetry() throws {
+    let f = try HistoryFixture()
+    defer { f.remove() }
+    let library = f.library
+    library.load()
+    let id = UUID()
+    #expect(library.keepRecognitionRecording([Float](repeating: 0.1, count: 16_000), id: id, at: f.now))
+    let other = try HistoryStorage(f.database)
+    try other.run("BEGIN EXCLUSIVE")
+    #expect(!library.discardRecognitionRecording(id: id) && library.cleanupFailed)
     try other.run("ROLLBACK")
     library.prune(retention: .forever)
-    #expect(!library.appendFailed && library.recognitionRecordings().map(\.id) == [id])
+    #expect(!library.cleanupFailed && library.recognitionRecordings().isEmpty && !f.exists("Recordings/\(id.uuidString).wav"))
 }

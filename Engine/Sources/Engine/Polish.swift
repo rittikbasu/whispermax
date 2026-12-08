@@ -42,13 +42,14 @@ public func recordCorrection(
 }
 
 public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String {
-    // Join first, on the words as heard, so a heard-as replacement never feeds a join.
-    let joined = joinSpelledWords(in: collapseWhitespace(in: text), dictionary: dictionary)
-    let replaced = replaceVariants(in: joined, dictionary: dictionary)
-    let withoutCaptions = replaced.replacingOccurrences(
+    // Captions go first, so a dictionary term that looks like one survives.
+    let withoutCaptions = collapseWhitespace(in: text.replacingOccurrences(
         of: #"\*[^*\n]{1,48}\*"#, with: " ", options: .regularExpression
-    )
-    var result = collapseWhitespace(in: withoutCaptions)
+    ))
+    // Explicit heard-as fixes win; the words they produce are marked so no inferred join reaches them.
+    let replaced = replaceVariants(in: withoutCaptions, dictionary: dictionary, marking: replacementMark)
+    let joined = joinSpelledWords(in: replaced, dictionary: dictionary)
+    var result = collapseWhitespace(in: joined.replacingOccurrences(of: String(replacementMark), with: ""))
 
     // Learned names are fixed through their heard forms only, so "Mint" never recases "fresh mint".
     for term in dictionary.filter({ !$0.wasLearned }).map({ collapseWhitespace(in: $0.text) })
@@ -61,6 +62,9 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     }
     return result
 }
+
+/// Brackets text a heard-as fix wrote, for the length of one polish.
+private let replacementMark: Character = "\u{E000}"
 
 let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#)
 
@@ -93,7 +97,7 @@ public func adjustForInsertion(_ text: String, before: String?, after: String?, 
     return adjusted
 }
 
-private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry]) -> String {
+private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry], marking mark: Character) -> String {
     let variants = dictionary.flatMap { entry in
         // A number can come out as a word ("T three code"); match that too.
         let heard = entry.heardAs ?? []
@@ -124,7 +128,7 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry])
 
     let result = NSMutableString(string: text)
     for (range, term) in replacements.sorted(by: { $0.range.location > $1.range.location }) {
-        result.replaceCharacters(in: range, with: term)
+        result.replaceCharacters(in: range, with: "\(mark)\(term)\(mark)")
     }
     return result as String
 }
@@ -158,6 +162,7 @@ func joinSpelledWords(in text: String, dictionary: [WordDictionaryEntry]) -> Str
         var joined = false
         for length in stride(from: 4, through: 2, by: -1) where index + length <= words.count {
             let span = Array(words[index..<index + length])
+            guard !span.contains(where: { $0.contains(replacementMark) }) else { continue }
             let first = span[0], last = span[length - 1]
             // Only the first word may open with a quote and only the last may close with punctuation or 's.
             let opening = first.prefix { !isLetterOrDigit($0) }

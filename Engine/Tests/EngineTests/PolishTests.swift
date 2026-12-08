@@ -239,4 +239,13 @@ func joinLeavesOrdinarySpeechAndExplicitFixesAlone() {
     #expect(polish("drax/cloud is up", dictionary: entries) == "Drax/cloud is up")
     #expect(polish("zor vane", dictionary: entries) == "zor vane")
     #expect(polish("ｄｒａｘ cloud", dictionary: entries) == "DraxCloud")
+
+    let mapped = [
+        WordDictionaryEntry(id: UUID(), text: "DraxCloud", createdAt: Date(), heardAs: ["drax kloud"]),
+        WordDictionaryEntry(id: UUID(), text: "Project Nimbus", createdAt: Date(), heardAs: ["drax cloud"]),
+    ]
+    #expect(polish("drax cloud", dictionary: mapped) == "Project Nimbus")
+    let starred = [WordDictionaryEntry(id: UUID(), text: "*DraxCloud*", createdAt: Date())]
+    #expect(polish("drax cloud", dictionary: starred) == "*DraxCloud*")
+    #expect(polish("drax *cough* cloud", dictionary: entries) == "DraxCloud")
 }

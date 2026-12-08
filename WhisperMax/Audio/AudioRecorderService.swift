@@ -187,7 +187,10 @@ final class AudioRecorderService: @unchecked Sendable {
         if let unit = stopped, AudioOutputUnitStop(unit) != noErr {
             // A failed stop may leave the callback running; tear down now so no audio arrives after the handoff.
             AudioUnitUninitialize(unit)
-            AudioComponentInstanceDispose(unit)
+            if AudioComponentInstanceDispose(unit) != noErr {
+                // The callback may still fire and holds an unretained pointer; keep this recorder alive for good.
+                _ = Unmanaged.passRetained(self)
+            }
             stopped = nil
         }
         unit = nil

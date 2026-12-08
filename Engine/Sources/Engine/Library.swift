@@ -13,6 +13,8 @@ public final class Library {
     private var historyVersion = 0
     private var pages: [Int: [TranscriptEntry]] = [:]
     private var pending: [Save] = []
+    /// Recordings to delete, kept until both the row and the file are gone.
+    private var discards: Set<UUID> = []
     private enum Save {
         case dictation(TranscriptEntry, retry: Bool)
         case totals(String, DailyTotal)
@@ -232,11 +234,13 @@ public final class Library {
             try db.transaction {
                 try db.run("DELETE FROM history WHERE created < ?", [cutoff])
                 try db.run("DELETE FROM failed WHERE created < ?", [cutoff])
+                for id in discards { try db.run("DELETE FROM failed WHERE id=?", [id.uuidString]) }
                 for url in try listing(recordingsDirectory) where url.pathExtension.lowercased() == "wav" {
                     let id = url.deletingPathExtension().lastPathComponent
                     if try db.integer("SELECT EXISTS(SELECT 1 FROM failed WHERE id=?)", [id]) == 0 { try remove(url) }
                 }
             }
+            discards.removeAll()
         }
     }
 
@@ -256,6 +260,7 @@ public final class Library {
                 try db.run("DELETE FROM failed")
             }
             try remove(recordingsDirectory)
+            discards.removeAll()
         }
         return !cleanupFailed
     }
@@ -314,8 +319,10 @@ public final class Library {
 
     public func keepRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
         guard !samples.isEmpty, keepsText(createdAt: date) else { return false }
-        // One write per recording, even if an earlier one is still waiting on storage.
-        if !pending.contains(where: { if case let .failed(row, _) = $0 { row.id == id } else { false } }) {
+        // One write per recording; if an earlier one is still waiting on storage, try it again.
+        if pending.contains(where: { if case let .failed(row, _) = $0 { row.id == id } else { false } }) {
+            prune(retention: retention)
+        } else {
             _ = save(.failed(.init(id: id, createdAt: date), samples), retention: retention)
         }
         return recognitionRecordings().contains { $0.id == id }
@@ -325,10 +332,9 @@ public final class Library {
     @discardableResult
     public func discardRecognitionRecording(id: UUID) -> Bool {
         pending.removeAll { if case let .failed(row, _) = $0 { row.id == id } else { false } }
-        guard let recording = recognitionRecordings().first(where: { $0.id == id }) else { return true }
-        if deleteRecognitionRecording(recording) { return true }
-        cleanupFailed = true
-        return false
+        discards.insert(id)
+        prune(retention: retention) // retried on every later prune until it lands
+        return discards.isEmpty
     }
 
     public func deleteRecognitionRecording(_ recording: RecognitionRecording) -> Bool {
