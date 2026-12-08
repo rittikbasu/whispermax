@@ -49,7 +49,9 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     // Explicit heard-as fixes win; the words they produce are marked so no inferred join reaches them.
     let replaced = replaceVariants(in: withoutCaptions, dictionary: dictionary, marking: replacementMark)
     let joined = joinSpelledWords(in: replaced, dictionary: dictionary)
-    var result = collapseWhitespace(in: joined.replacingOccurrences(of: String(replacementMark), with: ""))
+    // Drop the marks scalar by scalar; a mark can share a character with an accent that follows it.
+    let mark = replacementMark.unicodeScalars.first!
+    var result = collapseWhitespace(in: String(String.UnicodeScalarView(joined.unicodeScalars.filter { $0 != mark })))
 
     // Learned names are fixed through their heard forms only, so "Mint" never recases "fresh mint".
     for term in dictionary.filter({ !$0.wasLearned }).map({ collapseWhitespace(in: $0.text) })
@@ -163,7 +165,7 @@ func joinSpelledWords(in text: String, dictionary: [WordDictionaryEntry]) -> Str
         var joined = false
         for length in stride(from: 4, through: 2, by: -1) where index + length <= words.count {
             let span = Array(words[index..<index + length])
-            guard !span.contains(where: { $0.contains(replacementMark) }) else { continue }
+            guard !span.contains(where: { $0.unicodeScalars.contains(replacementMark.unicodeScalars.first!) }) else { continue }
             let first = span[0], last = span[length - 1]
             // Only the first word may open with a quote and only the last may close with punctuation or 's.
             let opening = first.prefix { !isLetterOrDigit($0) }

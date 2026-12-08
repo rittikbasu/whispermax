@@ -254,4 +254,6 @@ func joinLeavesOrdinarySpeechAndExplicitFixesAlone() {
         WordDictionaryEntry(id: UUID(), text: "Contact drax cloud Support", createdAt: Date(), heardAs: ["the vendor"]),
     ]
     #expect(polish("ask the vendor", dictionary: phrase) == "ask Contact drax cloud Support")
+    let accented = [WordDictionaryEntry(id: UUID(), text: "\u{0301}Zed", createdAt: Date(), heardAs: ["zee"])]
+    #expect(!polish("ask zee", dictionary: accented).unicodeScalars.contains("\u{E000}"))
 }

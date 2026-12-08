@@ -235,11 +235,14 @@ public final class Library {
                 try db.run("DELETE FROM history WHERE created < ?", [cutoff])
                 try db.run("DELETE FROM failed WHERE created < ?", [cutoff])
                 for id in discards { try db.run("DELETE FROM failed WHERE id=?", [id.uuidString]) }
-                // A row whose audio is gone has nothing left to recover.
-                for recording in try db.recordings(-.infinity) where !files.fileExists(atPath: wav(recording.id).path) {
+                // A row whose audio is gone has nothing left to recover. Trust only the listing: a file we
+                // merely can't read right now is still there.
+                let audio = try listing(recordingsDirectory).filter { $0.pathExtension.lowercased() == "wav" }
+                let listed = Set(audio.map { $0.deletingPathExtension().lastPathComponent.uppercased() })
+                for recording in try db.recordings(-.infinity) where !listed.contains(recording.id.uuidString) {
                     try db.run("DELETE FROM failed WHERE id=?", [recording.id.uuidString])
                 }
-                for url in try listing(recordingsDirectory) where url.pathExtension.lowercased() == "wav" {
+                for url in audio {
                     let id = url.deletingPathExtension().lastPathComponent
                     if try db.integer("SELECT EXISTS(SELECT 1 FROM failed WHERE id=?)", [id]) == 0 { try remove(url) }
                 }
