@@ -124,8 +124,10 @@ actor FluidSpeechProEngine {
         guard !Task.isCancelled, !vocabulary.isEmpty, let vocabularyModel else { return }
         hintPreparation = Task.detached(priority: .userInitiated) {
             let terms = vocabulary.compactMap { term -> CustomVocabularyTerm? in
-                let ids = vocabularyModel.tokenizer.encode(term.lowercased())
-                return ids.isEmpty ? nil : CustomVocabularyTerm(text: term, ctcTokenIds: ids)
+                // A name with digits is listened for as it's said ("T three code"), and matched in either form.
+                let spoken = spokenDigitsForm(term)
+                let ids = vocabularyModel.tokenizer.encode((spoken ?? term).lowercased())
+                return ids.isEmpty ? nil : CustomVocabularyTerm(text: term, aliases: spoken.map { [$0] }, ctcTokenIds: ids)
             }
             let rescorer = try await VocabularyRescorer.create(
                 spotter: vocabularyModel.spotter, vocabulary: CustomVocabularyContext(terms: terms), config: .default,
