@@ -223,3 +223,20 @@ func joinsSpokenWordsThatSpellADictionaryName() {
     #expect(polish("q7 studio is up", dictionary: dictionary) == "Q7Studio is up")
     #expect(polish("drax, cloud and any way", dictionary: dictionary) == "drax, cloud and any way")
 }
+
+@Test
+func joinLeavesOrdinarySpeechAndExplicitFixesAlone() {
+    let entries = [
+        WordDictionaryEntry(id: UUID(), text: "Apart", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "DraxCloud", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "Drax", createdAt: Date(), heardAs: ["tracks"]),
+        WordDictionaryEntry(id: UUID(), text: "Zorvane", createdAt: Date()),
+        WordDictionaryEntry(id: UUID(), text: "ZorVane", createdAt: Date()),
+    ]
+
+    #expect(polish("I need a part", dictionary: entries) == "I need a part")
+    #expect(polish("tracks cloud", dictionary: entries) == "Drax cloud")
+    #expect(polish("drax/cloud is up", dictionary: entries) == "Drax/cloud is up")
+    #expect(polish("zor vane", dictionary: entries) == "zor vane")
+    #expect(polish("ｄｒａｘ cloud", dictionary: entries) == "DraxCloud")
+}

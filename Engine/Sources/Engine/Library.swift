@@ -314,8 +314,21 @@ public final class Library {
 
     public func keepRecognitionRecording(_ samples: [Float], id: UUID, at date: Date) -> Bool {
         guard !samples.isEmpty, keepsText(createdAt: date) else { return false }
-        _ = save(.failed(.init(id: id, createdAt: date), samples), retention: retention)
+        // One write per recording, even if an earlier one is still waiting on storage.
+        if !pending.contains(where: { if case let .failed(row, _) = $0 { row.id == id } else { false } }) {
+            _ = save(.failed(.init(id: id, createdAt: date), samples), retention: retention)
+        }
         return recognitionRecordings().contains { $0.id == id }
+    }
+
+    /// Drops a recording kept while it was transcribed, whether it reached storage or is still waiting to.
+    @discardableResult
+    public func discardRecognitionRecording(id: UUID) -> Bool {
+        pending.removeAll { if case let .failed(row, _) = $0 { row.id == id } else { false } }
+        guard let recording = recognitionRecordings().first(where: { $0.id == id }) else { return true }
+        if deleteRecognitionRecording(recording) { return true }
+        cleanupFailed = true
+        return false
     }
 
     public func deleteRecognitionRecording(_ recording: RecognitionRecording) -> Bool {
