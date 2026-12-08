@@ -192,3 +192,21 @@ func keepsWordsApartWhenInsertingBeforeAWord() {
     #expect(adjustForInsertion("Hello", before: "Say ", after: "2 times", dictionary: []) == "Hello ")
     #expect(adjustForInsertion("Hello.", before: "", after: " world", dictionary: []) == "Hello")
 }
+
+@Test func matchesNamesWithDigitsWhenTheNumberIsSaidAsAWord() {
+    #expect(spokenDigitsForm("Z3Lab") == "Z three Lab")
+    #expect(spokenDigitsForm("Vex-4o") == "Vex four o")
+    #expect(spokenDigitsForm("Kor21") == "Kor twenty one")
+    #expect(spokenDigitsForm("Mirelle") == nil)
+    #expect(spokenDigitsForm("Bay2026") == nil)
+
+    let dictionary = [
+        WordDictionaryEntry(id: UUID(), text: "Z3Lab", createdAt: .distantPast, heardAs: ["Z3 lab"]),
+        WordDictionaryEntry(id: UUID(), text: "Q7Studio", createdAt: .distantPast),
+        WordDictionaryEntry(id: UUID(), text: "1Ledger", createdAt: .distantPast),
+    ]
+    #expect(polish("Open Z three lab, then Z3 lab and q seven studio.", dictionary: dictionary)
+        == "Open Z3Lab, then Z3Lab and Q7Studio.")
+    // Said as everyday words, a name with digits stays as said.
+    #expect(polish("I keep one ledger and three apples.", dictionary: dictionary) == "I keep one ledger and three apples.")
+}

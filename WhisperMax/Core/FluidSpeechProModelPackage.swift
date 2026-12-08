@@ -31,7 +31,6 @@ actor FluidSpeechProModelPackage {
         }
     }
 
-    private static let revision = "3b9d38a93d606f84011e5a0a669b7ea146375a22"
     private let directory: URL
     private let source: URL
     private let files: [File]
@@ -56,11 +55,26 @@ actor FluidSpeechProModelPackage {
     }
 
     static func publicPack(in deliveryDirectory: URL) throws -> FluidSpeechProModelPackage {
-        guard let inventory = Bundle.main.url(forResource: "FluidSpeechProPublicFiles", withExtension: "json") else {
+        try bundledPack(in: deliveryDirectory, repository: "FluidVoice-Labs/fluid-speech-pro-coreml",
+                        revision: "3b9d38a93d606f84011e5a0a669b7ea146375a22",
+                        inventory: "FluidSpeechProPublicFiles", fileCount: 25, bytes: 652_475_761)
+    }
+
+    static func vocabularyPack(in deliveryDirectory: URL) throws -> FluidSpeechProModelPackage {
+        try bundledPack(in: deliveryDirectory, repository: "FluidInference/parakeet-ctc-110m-coreml",
+                        revision: "accdafd8cf8a2ff1cabe3c11e54416b405d409aa",
+                        inventory: "ParakeetCTC110MPublicFiles", fileCount: 16, bytes: 102_803_869)
+    }
+
+    private static func bundledPack(
+        in deliveryDirectory: URL, repository: String, revision: String, inventory name: String,
+        fileCount: Int, bytes: Int64
+    ) throws -> FluidSpeechProModelPackage {
+        guard let inventory = Bundle.main.url(forResource: name, withExtension: "json") else {
             throw Failure.inventory
         }
         let files = try JSONDecoder().decode([File].self, from: Data(contentsOf: inventory))
-        guard files.count == 25, files.reduce(0, { $0 + $1.bytes }) == 652_475_761 else {
+        guard files.count == fileCount, files.reduce(0, { $0 + $1.bytes }) == bytes else {
             throw Failure.inventory
         }
         let configuration = URLSessionConfiguration.ephemeral
@@ -68,7 +82,7 @@ actor FluidSpeechProModelPackage {
         configuration.httpShouldSetCookies = false
         return FluidSpeechProModelPackage(
             directory: deliveryDirectory.appendingPathComponent(revision, isDirectory: true),
-            source: URL(string: "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/\(revision)/")!,
+            source: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/")!,
             files: files,
             configuration: configuration
         )

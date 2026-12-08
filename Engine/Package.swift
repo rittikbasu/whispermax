@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS("26.0")],
     products: [.library(name: "Engine", targets: ["Engine"])],
     targets: [
-        .target(name: "Engine"),
+        .target(name: "Engine", resources: [.copy("Resources/EnglishWords.txt"), .copy("Resources/EnglishWordsNotice.txt")]),
         .testTarget(name: "EngineTests", dependencies: ["Engine"])
     ]
 )

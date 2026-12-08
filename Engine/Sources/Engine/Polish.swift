@@ -1,6 +1,6 @@
 import Foundation
 
-public struct WordDictionaryEntry: Identifiable, Codable, Hashable {
+public struct WordDictionaryEntry: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let text: String
     public let createdAt: Date
@@ -93,7 +93,10 @@ public func adjustForInsertion(_ text: String, before: String?, after: String?, 
 
 private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry]) -> String {
     let variants = dictionary.flatMap { entry in
-        (entry.heardAs ?? []).map { (phrase: collapseWhitespace(in: $0), term: entry.text) }
+        // A number can come out as a word ("T three code"); match that too.
+        let heard = entry.heardAs ?? []
+        let spoken = ([entry.text] + heard).compactMap(distinctSpokenDigitsForm)
+        return (heard + spoken).map { (phrase: collapseWhitespace(in: $0), term: entry.text) }
     }.filter { !$0.phrase.isEmpty }.sorted { $0.phrase.count > $1.phrase.count }
     guard !variants.isEmpty else { return text }
 
@@ -131,4 +134,14 @@ private func wholeWordPattern(_ escaped: String) -> String {
 func collapseWhitespace(in text: String) -> String {
     text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// The spoken form of a name with digits, only when it can't be everyday speech: "one password"
+/// stays as said, while "T three code" has a lone letter no sentence would use.
+func distinctSpokenDigitsForm(_ text: String) -> String? {
+    guard let spoken = spokenDigitsForm(text) else { return nil }
+    let distinct = spoken.split(separator: " ").contains { word in
+        word.count == 1 ? !["a", "i"].contains(word.lowercased()) : !isEnglishWord(String(word))
+    }
+    return distinct ? spoken : nil
 }
