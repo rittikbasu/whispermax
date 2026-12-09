@@ -7,10 +7,12 @@ final class AccessibilityRead {
     static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
     private let deadline: ContinuousClock.Instant
     private(set) var error: AXError = .success
+    private(set) var operation: String?
     private(set) var step = "value"
     init(until deadline: ContinuousClock.Instant = .now + .milliseconds(300)) { self.deadline = deadline }
 
     func attribute(_ name: String, on element: AXUIElement) -> CFTypeRef? {
+        operation = name
         guard ContinuousClock.now < deadline else { error = .cannotComplete; return nil }
         var value: CFTypeRef?
         error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
@@ -25,7 +27,9 @@ final class AccessibilityRead {
         guard let field = element(kAXFocusedUIElementAttribute, on: AXUIElementCreateSystemWide())
                 ?? element(kAXFocusedUIElementAttribute, on: AXUIElementCreateApplication(pid)) else { return nil }
         var fieldPID: pid_t = 0
-        return AXUIElementGetPid(field, &fieldPID) == .success && fieldPID == pid ? field : nil
+        operation = "getPID"
+        error = AXUIElementGetPid(field, &fieldPID)
+        return error == .success && fieldPID == pid ? field : nil
     }
     func focused(in app: NSRunningApplication) -> AXUIElement? {
         guard !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return nil }
@@ -95,6 +99,7 @@ final class AccessibilityRead {
         var range = CFRange(location: range.location, length: range.length)
         var value: CFTypeRef?
         guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
+        operation = kAXStringForRangeParameterizedAttribute
         error = AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString, parameter, &value)
         guard error == .success, let text = value as? String, text.utf16.count == range.length,
               isFocused(field, in: app), ContinuousClock.now < deadline else { return nil }
@@ -131,6 +136,7 @@ final class AccessibilityRead {
             ? [kAXSelectedTextAttribute] : [kAXSelectedTextAttribute, kAXValueAttribute]
     }
     private func settable(_ name: String, on field: AXUIElement) -> Bool? {
+        operation = "isSettable:\(name)"
         guard ContinuousClock.now < deadline else { error = .cannotComplete; return nil }
         var writable = DarwinBoolean(false)
         error = AXUIElementIsAttributeSettable(field, name as CFString, &writable)

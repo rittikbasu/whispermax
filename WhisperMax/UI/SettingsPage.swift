@@ -9,11 +9,14 @@ struct SettingsPage: View {
     @State private var loginStatus: SMAppService.Status = .notRegistered
     @State private var loginChangeFailed = false
     @State private var confirmClear = false
+    @State private var diagnosticsFeedback: String?
+    @State private var copyingDiagnostics = false
     @State private var shortcutMonitor: Any?
     @State private var candidate: UInt16?
     @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
     var renderLogin: Bool?
+    var renderDiagnosticsCopied = false
     var update: (version: String, restart: () -> Void)?
     var updates: AppUpdateController?
 
@@ -57,8 +60,7 @@ struct SettingsPage: View {
                     .padding(.trailing, -6)
                 }
                 Button("Clear history…") { confirmClear = true }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(WindowStyle.tertiary)
+                    .buttonStyle(QuietLinkStyle())
                     .font(.system(size: smallSize))
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -96,6 +98,7 @@ struct SettingsPage: View {
                             .disabled(!updates.canCheckForUpdates)
                     }
                 }
+                copyDiagnosticsButton
             }
             .frame(maxWidth: WindowStyle.width)
             .padding(.horizontal, 24)
@@ -121,6 +124,48 @@ struct SettingsPage: View {
             if controller.isRecordingShortcut { stopShortcutRecording() }
         }
         .onDisappear(perform: stopShortcutRecording)
+    }
+
+    private static let copiedDiagnostics = "Copied"
+
+    private var copyDiagnosticsButton: some View {
+        Button(action: copyDiagnostics) {
+            // The longest label holds the width, so the result text swaps in place without shifting anything.
+            Text("Nothing to copy yet")
+                .hidden()
+                .overlay(alignment: .leading) {
+                    Text(renderDiagnosticsCopied ? Self.copiedDiagnostics : diagnosticsFeedback ?? "Copy diagnostics")
+                }
+        }
+        .buttonStyle(QuietLinkStyle())
+        .font(.system(size: smallSize))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel("Copy diagnostics")
+        .help("For bug reports: app names and timings from the last day, never what you said.")
+    }
+
+    private func copyDiagnostics() {
+        guard !copyingDiagnostics else { return }
+        copyingDiagnostics = true
+        Task {
+            let feedback: String
+            switch await controller.diagnostics.export() {
+            case .rows(let report):
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(report, forType: .string)
+                feedback = Self.copiedDiagnostics
+            case .empty: feedback = "Nothing to copy yet"
+            case .unreadable: feedback = "Couldn't copy"
+            }
+            diagnosticsFeedback = feedback
+            if let app = NSApp {
+                NSAccessibility.post(element: app, notification: .announcementRequested,
+                                     userInfo: [.announcement: feedback, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
+            try? await Task.sleep(for: .seconds(2))
+            diagnosticsFeedback = nil
+            copyingDiagnostics = false
+        }
     }
 
     private var shortcutDetail: String {
@@ -270,5 +315,22 @@ struct ShortcutKeycaps: View {
         }
         .fixedSize()
         .accessibilityHidden(true)
+    }
+}
+
+/// Quiet text actions: tertiary at rest, brighter on hover or press, like the window's tabs.
+private struct QuietLinkStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration) }
+
+    private struct Label: View {
+        let configuration: Configuration
+        @State private var hovered = false
+
+        var body: some View {
+            configuration.label
+                .foregroundStyle(hovered || configuration.isPressed ? WindowStyle.primary : WindowStyle.tertiary)
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
+        }
     }
 }

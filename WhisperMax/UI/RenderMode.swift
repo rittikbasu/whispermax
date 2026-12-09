@@ -46,6 +46,7 @@ enum RenderMode {
         var locale = Locale(identifier: "en_US")
         var recognitionRecoveries = false
         var onboarding = false
+        var diagnosticsCopied = false
     }
 
     static func run(in directory: URL) {
@@ -82,6 +83,7 @@ enum RenderMode {
             .init(name: "dictionary-full", page: .dictionary, dictionary: true),
             .init(name: "dictionary-open", page: .dictionary, dictionary: true, openDictionary: true),
             .init(name: "settings", page: .settings),
+            .init(name: "settings-diagnostics-copied", page: .settings, diagnosticsCopied: true),
             .init(name: "settings-bluetooth", page: .settings, bluetooth: true),
             .init(name: "settings-update", page: .settings, update: true),
             .init(name: "settings-large-text", page: .settings, compact: true, largeText: true),
@@ -136,7 +138,7 @@ enum RenderMode {
             try checkRetention(in: directory, now: now, defaults: defaults)
             try checkManualCorrection(in: directory, now: now, defaults: defaults)
             try checkCorrectionControls(in: directory, now: now, defaults: defaults)
-            try checkNumericLog()
+            try checkDiagnostics(in: directory, defaults: defaults)
             try checkLearningLog(in: directory, defaults: defaults)
             try checkRecorder(in: directory)
         } catch {
@@ -217,7 +219,7 @@ enum RenderMode {
         history.connectDayPicker = { chooseDay = $0 }
         func content(_ history: HistoryScene) -> some View {
             MainWindow(fixedDate: now, scene: history, openDictionaryEntry: scene.openDictionary ? id(102) : nil,
-                       renderLogin: true, renderUpdate: scene.update ? ("0.3.0", {}) : nil,
+                       renderLogin: true, renderDiagnosticsCopied: scene.diagnosticsCopied, renderUpdate: scene.update ? ("0.3.0", {}) : nil,
                        query: scene.search ?? ""
             ).environment(controller).environment(\.locale, scene.locale).defaultAppStorage(defaults)
                 .environment(\.dynamicTypeSize, scene.largeText ? .accessibility2 : .large)
@@ -2027,20 +2029,144 @@ enum RenderMode {
         return bitmap
     }
 
-    private static func checkNumericLog() throws {
-        var result = TextInsertionService.Result(landing: .landed, role: "AXTextArea", insertMs: 296)
-        let stop = ContinuousClock.now
-        let text = "Synthetic fixture words"
-        for posted in [stop + .milliseconds(27), nil] as [ContinuousClock.Instant?] {
-            result.postedAt = posted
-            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text, timing: (2.5, 11, stop, 64))!
-            let record = try JSONSerialization.jsonObject(with: line) as! [String: Any]
-            precondition(record["audioSeconds"] as? Double == 2.5 && record["wordCount"] as? Int == 3)
-            precondition(record["transcriptionMs"] as? Int == 11 && record["insertMs"] as? Int == 296)
-            precondition(record["stopToPasteMs"] as? Int == (posted == nil ? nil : 27) && record["micStartMs"] as? Int == 64)
-            precondition(!String(decoding: line, as: UTF8.self).contains(text))
+    private static func checkDiagnostics(in output: URL, defaults: UserDefaults) throws {
+        let scratch = output.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let file = scratch.appendingPathComponent("diagnostics.jsonl")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let service = TextInsertionService(pasteboard: board, isOffscreen: true, defaults: defaults)
+        let controller = AppController(libraryDirectory: scratch, isRender: true, insertionService: service, defaults: defaults)
+        let secret = "Invented spoken phrase"
+        controller.launch()
+        controller.onboarding.setCompleteForFixture(true)
+        controller.frontAppFixture = { (101, "example.front") }
+        var posted = false
+        service.postPasteFixture = {
+            precondition(board.string(forType: .string) == secret)
+            posted = true
+            return 202
         }
-        print("Insertion log: numeric additions and paste-post boundary passed without using the clipboard")
+        func rows(_ data: Data) throws -> [[String: Any]] {
+            try data.split(separator: 0x0A).map { try JSONSerialization.jsonObject(with: Data($0)) as! [String: Any] }
+        }
+        func drain(_ diagnostics: Diagnostics) {
+            var done = false
+            Task { await diagnostics.drain(); done = true }
+            runLoop { done }
+        }
+
+        Task { await controller.startRecording() }
+        runLoop { controller.phase == .error(.microphonePermissionRequired) }
+        controller.pasteLastTranscript(source: "fixture")
+        controller.permissions.setFixture(microphone: .authorized, accessibility: true)
+        controller.modelSetup = .ready
+        var attempts = 0
+        controller.trialSpeechFixture = {
+            attempts += 1
+            if attempts == 2 { throw NSError(domain: "example.inference", code: 197, userInfo: [NSLocalizedDescriptionKey: secret]) }
+            return secret
+        }
+        Task { await controller.toggleRecording(source: "fixture") }
+        runLoop { controller.phase == .recording }
+        controller.stopRecording(source: "fixture")
+        runLoop { posted }
+        Task { await controller.toggleRecording(source: "fixture") }
+        runLoop { controller.phase == .recording && controller.historyCount == 1 }
+        controller.stopRecording(source: "fixture")
+        runLoop { controller.recognitionRecordings.count == 1 }
+        drain(controller.diagnostics)
+
+        let data = try Data(contentsOf: file)
+        let allRows = try rows(data)
+        func event(_ row: [String: Any]) -> String? { row["event"] as? String }
+        func dictationID(_ row: [String: Any]) -> String? { row["dictationID"] as? String }
+        let historyID = controller.historyEntry(at: 0)!.id.uuidString
+        let recoveryID = controller.recognitionRecordings[0].id.uuidString
+        let first = allRows.filter { dictationID($0) == historyID }
+        precondition(first.compactMap(event) == ["trigger", "firstFrame", "trigger", "stopOrCancel", "recorded",
+                                                 "polished", "pasteTarget", "pastePosted", "pasteResult"])
+        precondition(first[0]["frontPID"] as? Int == 101 && first[7]["frontPID"] as? Int == 202)
+        precondition(first[7]["stopToPasteMs"] as? Int ?? -1 >= 0)
+        precondition(first[8]["landing"] as? String == "unknown" && first[8]["clipboardRead"] as? Bool == true
+                     && first[8]["fieldChanged"] is NSNull)
+        let queued = allRows.filter { dictationID($0) == recoveryID && event($0) == "trigger" }
+        precondition(queued.compactMap { $0["disposition"] as? String } == ["queued", "accepted", "accepted"])
+        let rejected = allRows.first { $0["disposition"] as? String == "ignored" }!
+        precondition(rejected["reason"] as? String == "microphonePermissionRequired"
+                     && UUID(uuidString: dictationID(rejected)!) != nil && dictationID(rejected) != historyID)
+        let ignoredPaste = allRows.first { $0["action"] as? String == "pasteLast" }!
+        precondition(ignoredPaste["disposition"] as? String == "ignored" && ignoredPaste["dictationID"] is NSNull)
+        let failure = allRows.first { dictationID($0) == recoveryID && event($0) == "failure" }!
+        precondition(failure["domain"] as? String == "example.inference" && failure["code"] as? Int == 197
+                     && failure["recordingSaved"] as? Bool == true)
+        precondition(!String(decoding: data, as: UTF8.self).contains(secret))
+        let launch = allRows.first!
+        precondition(event(launch) == "launch" && launch["dictationID"] is NSNull)
+        precondition(["time", "version", "build", "os", "chip", "model", "modelRevision"].allSatisfy { launch[$0] is String })
+
+        let silence = scratch.appendingPathComponent("silence")
+        let silent = AppController(libraryDirectory: silence, isRender: true)
+        silent.audioInput.setFixtureDevices([.init(audioObjectID: 1, uid: "fixture", name: secret, transportType: 0)], defaultDeviceID: 1)
+        var silenceDone = false
+        Task {
+            await silent.runRecorderRecognitionFixture(samples: Array(repeating: 0, count: 32_000)) { _ in
+                preconditionFailure("Silent audio must not reach inference")
+            }
+            await silent.diagnostics.drain()
+            silenceDone = true
+        }
+        runLoop { silenceDone }
+        let silenceData = try Data(contentsOf: silence.appendingPathComponent("diagnostics.jsonl"))
+        let silenceRows = try rows(silenceData)
+        precondition(silenceRows.last?["appCase"] as? String == "noSound" && silenceRows.last?["safeDescription"] is NSNull)
+        precondition(!String(decoding: silenceData, as: UTF8.self).contains(secret))
+
+        let cap = 5 * 1024 * 1024
+        let fixtureSize = 1024
+        let compaction = scratch.appendingPathComponent("compaction")
+        let compactedFile = compaction.appendingPathComponent("diagnostics.jsonl")
+        try FileManager.default.createDirectory(at: compaction, withIntermediateDirectories: true)
+        let filler = "{\"time\":\"2000-01-01T00:00:00.000Z\",\"event\":\"oldFixture\",\"dictationID\":null,\"padding\":\""
+        let line = filler + String(repeating: "a", count: fixtureSize - filler.utf8.count - 3) + "\"}\n"
+        try Data(String(repeating: line, count: cap / fixtureSize).utf8).write(to: compactedFile)
+        let log = Diagnostics(directory: compaction)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        log.record("beforeCutoff", at: now - 86_401)
+        log.record("atCutoff", at: now - 86_400)
+        log.record("current", at: now)
+        log.record("future", at: now + 1)
+        var exported: Diagnostics.Export?
+        Task { exported = await log.export(now: now) }
+        runLoop { exported != nil }
+        guard case .rows(let report) = exported else { preconditionFailure("Expected diagnostics rows") }
+        precondition(report.contains("Rows: 2") && report.contains("atCutoff") && report.contains("current"))
+        precondition(!report.contains("oldFixture") && !report.contains("beforeCutoff") && !report.contains("future"))
+        let compacted = try Data(contentsOf: compactedFile)
+        precondition(abs(compacted.count - cap / 2) < fixtureSize * 2 && compacted.last == 0x0A)
+        let kept = try rows(compacted)
+        precondition(kept.first?["event"] as? String == "oldFixture" && kept.suffix(4).compactMap(event)
+                     == ["beforeCutoff", "atCutoff", "current", "future"])
+        let compactFiles = try FileManager.default.contentsOfDirectory(atPath: compaction.path)
+        precondition(compactFiles == ["diagnostics.jsonl"])
+
+        let unreadableDirectory = scratch.appendingPathComponent("unreadable")
+        let unreadableLog = Diagnostics(directory: unreadableDirectory)
+        exported = nil
+        Task { exported = await unreadableLog.export() }
+        runLoop { exported != nil }
+        guard case .empty = exported else { preconditionFailure("Missing diagnostics should be empty") }
+        try FileManager.default.createDirectory(at: unreadableDirectory.appendingPathComponent("diagnostics.jsonl"),
+                                                withIntermediateDirectories: true)
+        exported = nil
+        Task { exported = await unreadableLog.export() }
+        runLoop { exported != nil }
+        guard case .unreadable = exported else { preconditionFailure("Unreadable diagnostics must differ from empty") }
+
+        var finished = false
+        Task { await controller.shutdownTranscriptionEngineAndWait(); finished = true }
+        runLoop { finished }
+        print("Diagnostics: dictation identity, triggers, paste evidence, redaction, compaction and export passed")
     }
 
     private static func checkLearningLog(in output: URL, defaults: UserDefaults) throws {
