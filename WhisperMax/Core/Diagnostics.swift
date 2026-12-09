@@ -21,7 +21,7 @@ final class Diagnostics: Sendable {
             "version": info?["CFBundleShortVersionString"] as? String ?? "Unknown",
             "build": info?["CFBundleVersion"] as? String ?? "Unknown",
             "os": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            "chip": chip, "modelRevision": SpeechModelPackage.nanoRevision,
+            "chip": chip, "model": "cohere-transcribe-nano", "modelRevision": SpeechModelPackage.nanoRevision,
         ]
     }()
 

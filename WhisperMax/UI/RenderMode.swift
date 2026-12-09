@@ -2103,7 +2103,7 @@ enum RenderMode {
         precondition(!String(decoding: data, as: UTF8.self).contains(secret))
         let launch = allRows.first!
         precondition(event(launch) == "launch" && launch["dictationID"] is NSNull)
-        precondition(["time", "version", "build", "os", "chip", "modelRevision"].allSatisfy { launch[$0] is String })
+        precondition(["time", "version", "build", "os", "chip", "model", "modelRevision"].allSatisfy { launch[$0] is String })
 
         let silence = scratch.appendingPathComponent("silence")
         let silent = AppController(libraryDirectory: silence, isRender: true)
