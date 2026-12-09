@@ -179,6 +179,7 @@ final class AppController {
         let front: (pid: pid_t?, bundleID: String?)
     }
     @ObservationIgnored private var queuedStart: Trigger?
+    @ObservationIgnored private var keepWarmTask: Task<Void, Never>?
     @ObservationIgnored private(set) var panelDictationID: UUID?
     @ObservationIgnored private var loggedPermissions: (MicrophonePermissionState, Bool)?
     @ObservationIgnored private var startedAt: ContinuousClock.Instant?
@@ -489,7 +490,19 @@ final class AppController {
         guard permissions.microphoneGranted else { reject("microphonePermissionRequired", issue: .microphonePermissionRequired); return }
         logTrigger(trigger, "start", "accepted")
         panelDictationID = id
-        if let engine = transcriptionEngine { Task { await engine.warmUp(diagnostics: diagnostics, id: id) } }
+        if let engine = transcriptionEngine {
+            keepWarmTask = Task { [diagnostics] in
+                var runs = 0, firstMs = 0, totalMs = 0
+                while !Task.isCancelled {
+                    let ms = await engine.warmUp()
+                    if runs == 0 { firstMs = ms }
+                    runs += 1
+                    totalMs += ms
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+                diagnostics.record("warmUp", id: id, ["firstMs": firstMs, "runs": runs, "totalMs": totalMs])
+            }
+        }
         let trialTarget = onboarding.beginTrial(at: editor)
         if canUndoLearnedCorrection { setLearnedNotice() }
         startedAt = .now
@@ -501,6 +514,7 @@ final class AppController {
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                keepWarmTask?.cancel()
                 onboarding.endTrial()
                 dictationTask = nil
                 dictationPasteDispatched = false
@@ -529,6 +543,8 @@ final class AppController {
         let keptAtStart = historyRetention != .never
         let record = dictation.record
         dictation.record = { stop in
+            // Recording is over, so the GPU is about to transcribe; stop the silent runs that kept it ready.
+            defer { self.keepWarmTask?.cancel() }
             let samples = try await record(stop)
             let audible = Self.hasAudibleSamples(samples)
             // Bluetooth microphones start with a moment of true silence.

@@ -39,13 +39,13 @@ actor NanoEngine {
         boost = (terms, tokenizer.spellings(for: terms))
     }
 
-    /// After a few idle minutes the GPU clocks down and the weights leave memory, so the first dictation was slow.
-    /// One silent run while someone speaks brings both back before they stop. It doesn't count as a transcription.
-    func warmUp(diagnostics: Diagnostics, id: UUID) {
-        guard let engine else { return }
+    /// The GPU clocks down within seconds of idle and macOS drops the weights from memory after minutes, which made
+    /// transcription several times slower. Silent runs while someone speaks keep both ready. Not a transcription.
+    func warmUp() -> Int {
+        guard let engine else { return 0 }
         let start = ContinuousClock.now
         _ = try? engine.transcribe(Self.silence)
-        diagnostics.record("warmUp", id: id, ["warmUpMs": Int(start.duration(to: .now) / .milliseconds(1))])
+        return Int(start.duration(to: .now) / .milliseconds(1))
     }
 
     func transcribe(samples: [Float], terms: [String], diagnostics: Diagnostics,
@@ -82,6 +82,7 @@ actor NanoEngine {
         }
         diagnostics.record("transcribed", id: id, [
             "transcriptionMs": Int(start.duration(to: .now) / .milliseconds(1)), "usedRetry": usedRetry,
+            "footprintMB": Diagnostics.footprintMB,
         ])
         return text
     }

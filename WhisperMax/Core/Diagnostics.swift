@@ -4,6 +4,18 @@ import Darwin
 final class Diagnostics: Sendable {
     typealias Fields = [String: (any Sendable)?]
 
+    /// The app's own memory as Activity Monitor shows it. Excludes the model file, which macOS pages in and out.
+    static var footprintMB: Int? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : nil
+    }
+
     private static let cap = 5 * 1024 * 1024
     private static let timestamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let metadata: [String: String] = {
