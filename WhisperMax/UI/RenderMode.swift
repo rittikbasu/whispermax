@@ -2058,6 +2058,7 @@ enum RenderMode {
 
         Task { await controller.startRecording() }
         runLoop { controller.phase == .error(.microphonePermissionRequired) }
+        controller.pasteLastTranscript(source: "fixture")
         controller.permissions.setFixture(microphone: .authorized, accessibility: true)
         controller.modelSetup = .ready
         var attempts = 0
@@ -2094,6 +2095,8 @@ enum RenderMode {
         let rejected = allRows.first { $0["disposition"] as? String == "ignored" }!
         precondition(rejected["reason"] as? String == "microphonePermissionRequired"
                      && UUID(uuidString: dictationID(rejected)!) != nil && dictationID(rejected) != historyID)
+        let ignoredPaste = allRows.first { $0["action"] as? String == "pasteLast" }!
+        precondition(ignoredPaste["disposition"] as? String == "ignored" && ignoredPaste["dictationID"] is NSNull)
         let failure = allRows.first { dictationID($0) == recoveryID && event($0) == "failure" }!
         precondition(failure["domain"] as? String == "example.inference" && failure["code"] as? Int == 197
                      && failure["recordingSaved"] as? Bool == true)

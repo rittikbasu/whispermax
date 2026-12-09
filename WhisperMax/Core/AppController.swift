@@ -414,9 +414,14 @@ final class AppController {
     }
 
     private func logTrigger(_ trigger: Trigger, _ action: String, _ disposition: String, _ reason: String? = nil) {
-        diagnostics.record("trigger", id: trigger.id, [
-            "source": trigger.source, "action": action, "phase": phase.diagnosticName, "disposition": disposition,
-            "reason": reason, "frontPID": trigger.front.pid, "frontBundleID": trigger.front.bundleID,
+        logTrigger(action, disposition, id: trigger.id, source: trigger.source, front: trigger.front, reason: reason)
+    }
+
+    private func logTrigger(_ action: String, _ disposition: String, id: UUID?, source: String,
+                            front: (pid: pid_t?, bundleID: String?), reason: String? = nil) {
+        diagnostics.record("trigger", id: id, [
+            "source": source, "action": action, "phase": phase.diagnosticName, "disposition": disposition,
+            "reason": reason, "frontPID": front.pid, "frontBundleID": front.bundleID,
         ])
     }
 
@@ -1289,19 +1294,18 @@ final class AppController {
     func pasteLastTranscript(source: String = "app") {
         refreshHistoryExpiry()
         permissions.refresh()
-        let entry = historyEntry(at: 0)
-        let trigger = Trigger(id: entry?.id ?? UUID(), source: source, front: frontApp)
+        let front = frontApp
         guard canPasteLastTranscript else {
-            logTrigger(trigger, "pasteLast", "ignored", "pasteLastUnavailable")
+            logTrigger("pasteLast", "ignored", id: nil, source: source, front: front, reason: "pasteLastUnavailable")
             return
         }
         Task { @MainActor in
             refreshHistoryExpiry()
             guard canPasteLastTranscript, permissions.isAccessibilityTrusted, let entry = historyEntry(at: 0) else {
-                logTrigger(trigger, "pasteLast", "ignored", "pasteLastUnavailable")
+                logTrigger("pasteLast", "ignored", id: nil, source: source, front: front, reason: "pasteLastUnavailable")
                 return
             }
-            logTrigger(Trigger(id: entry.id, source: trigger.source, front: trigger.front), "pasteLast", "accepted")
+            logTrigger("pasteLast", "accepted", id: entry.id, source: source, front: front)
             let trialEditor: (() -> NSTextView?)? = if !onboarding.isComplete {
                 { self.containsHistoryEntry(entry) ? self.onboarding.focusedEditor : nil }
             } else { nil }
