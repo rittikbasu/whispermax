@@ -489,6 +489,7 @@ final class AppController {
         guard permissions.microphoneGranted else { reject("microphonePermissionRequired", issue: .microphonePermissionRequired); return }
         logTrigger(trigger, "start", "accepted")
         panelDictationID = id
+        if let engine = transcriptionEngine { Task { await engine.warmUp(diagnostics: diagnostics, id: id) } }
         let trialTarget = onboarding.beginTrial(at: editor)
         if canUndoLearnedCorrection { setLearnedNotice() }
         startedAt = .now
