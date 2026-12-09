@@ -57,20 +57,12 @@ actor SpeechModelPackage {
     }
 
     static func nanoPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
-        try bundledPack(in: deliveryDirectory, repository: "rittikb/cohere-transcribe-nano-metal",
-                        revision: "45c51eda8f0392acba1f3c0859a14983bc7a3aaf",
-                        inventory: "NanoPublicFiles", fileCount: 4, bytes: 887_853_565)
-    }
-
-    private static func bundledPack(
-        in deliveryDirectory: URL, repository: String, revision: String, inventory name: String,
-        fileCount: Int, bytes: Int64
-    ) throws -> SpeechModelPackage {
-        guard let inventory = Bundle.main.url(forResource: name, withExtension: "json") else {
+        let revision = "45c51eda8f0392acba1f3c0859a14983bc7a3aaf"
+        guard let inventory = Bundle.main.url(forResource: "NanoPublicFiles", withExtension: "json") else {
             throw Failure.inventory
         }
         let files = try JSONDecoder().decode([File].self, from: Data(contentsOf: inventory))
-        guard files.count == fileCount, files.reduce(0, { $0 + $1.bytes }) == bytes else {
+        guard files.count == 4, files.reduce(0, { $0 + $1.bytes }) == 887_853_565 else {
             throw Failure.inventory
         }
         let configuration = URLSessionConfiguration.ephemeral
@@ -78,7 +70,7 @@ actor SpeechModelPackage {
         configuration.httpShouldSetCookies = false
         return SpeechModelPackage(
             directory: deliveryDirectory, revision: revision,
-            source: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/")!,
+            source: URL(string: "https://huggingface.co/rittikb/cohere-transcribe-nano-metal/resolve/\(revision)/")!,
             files: files,
             configuration: configuration
         )
@@ -252,13 +244,10 @@ actor SpeechModelPackage {
     private func previousInstallations() -> [URL] {
         guard let revisionRoot, let revisions = try? manager.contentsOfDirectory(atPath: revisionRoot.path)
         else { return [] }
-        return revisions.sorted().compactMap { name in
-            guard name != directory.lastPathComponent else { return nil }
-            let revision = revisionRoot.appendingPathComponent(name, isDirectory: true)
-            guard (try? itemType(at: revision)) == .typeDirectory else { return nil }
-            let pack = revision.appendingPathComponent("pack", isDirectory: true)
-            return (try? itemType(at: pack)) == .typeDirectory ? pack : nil
-        }
+        // A finished pack, or one whose download was interrupted with some files already verified.
+        return revisions.sorted().filter { $0 != directory.lastPathComponent }.flatMap { name in
+            ["pack", "staged-pack"].map { revisionRoot.appendingPathComponent(name).appendingPathComponent($0, isDirectory: true) }
+        }.filter { (try? itemType(at: $0)) == .typeDirectory }
     }
 
     private func stageFromPreviousRevision(_ file: File, at final: URL, previous: [URL]) throws -> Bool {

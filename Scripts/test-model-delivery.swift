@@ -64,6 +64,7 @@ struct ModelDeliveryTests {
         ("cancel and relaunch retain finished files and exclude competing publishers", cancellation),
         ("a verified pack reopens offline; damaged public pack is replaced", reopen),
         ("a pack gaining a file downloads only that file", upgrade),
+        ("an interrupted download from an older revision is reused", interruptedUpgrade),
         ("a new revision reuses verified files from its predecessor", revisionUpgrade),
     ]
 
@@ -128,6 +129,18 @@ struct ModelDeliveryTests {
         let oldVerified = try await previous.verifiedInstallation()
         let newVerified = try await current.verifiedInstallation()
         precondition(oldVerified == oldURL && newVerified == newURL && oldURL != newURL)
+    }
+
+    private static func interruptedUpgrade(_ root: URL) async throws {
+        // The older revision verified its weights, then lost the connection before its next file.
+        try write(body, to: "revision-a/staged-pack/weights.bin", under: root)
+        let tokenizer = Data("tokenizer".utf8)
+        let current = package(root, revision: "revision-b",
+                              files: [file("weights.bin", body), file("tokenizer.json", tokenizer)],
+                              capacity: Int64(tokenizer.count))
+        FixtureProtocol.serve([Reply(body: tokenizer)])
+        _ = try await current.install { _ in }
+        precondition(FixtureProtocol.requests.map(\.path) == ["/tokenizer.json"])
     }
 
     private static func exists(_ path: String, under root: URL) -> Bool {
