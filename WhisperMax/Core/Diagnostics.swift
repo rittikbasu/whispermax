@@ -79,7 +79,7 @@ final class Diagnostics: Sendable {
     }
 
     enum Export {
-        case rows(String), empty(String), unreadable(String)
+        case rows(String), empty, unreadable
     }
 
     func export(now: Date = .now) async -> Export {
@@ -96,24 +96,19 @@ final class Diagnostics: Sendable {
                     for line in content.split(separator: "\n") {
                         guard let row = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                               let time = row["time"] as? String else { throw CocoaError(.fileReadCorruptFile) }
-                        guard start <= time, time <= end else { continue }
                         first = min(first ?? time, time)
                         last = max(last ?? time, time)
-                        lines.append(line)
+                        if start <= time, time <= end { lines.append(line) }
                     }
-                    guard let first, let last else { result.resume(returning: .empty(Self.empty(window))); return }
+                    guard let first, let last, !lines.isEmpty else { result.resume(returning: .empty); return }
                     result.resume(returning: .rows("\(window)\nFirst available: \(first)\nLast available: \(last)\nRows: \(lines.count)\n\n"
                                   + lines.joined(separator: "\n") + "\n"))
                 } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                    result.resume(returning: .empty(Self.empty(window)))
+                    result.resume(returning: .empty)
                 } catch {
-                    result.resume(returning: .unreadable("\(window)\nFirst available: unavailable\nLast available: unavailable\nRows: unavailable\nDiagnostics could not be read."))
+                    result.resume(returning: .unreadable)
                 }
             }
         }
-    }
-
-    private static func empty(_ window: String) -> String {
-        "\(window)\nFirst available: none\nLast available: none\nRows: 0\nNo diagnostics in the requested window."
     }
 }

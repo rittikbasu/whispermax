@@ -127,7 +127,7 @@ final class TextInsertionService {
             guard let count = clipboard.copy(text) else {
                 throw Failure(operation: "copyTranscript", issue: .generic("Could not copy the transcript."))
             }
-            result = Result(landing: .copied, bundleID: app.bundleIdentifier, appName: appName, appIcon: app.icon,
+            result = Result(landing: .copied, bundleID: app.bundleIdentifier, appName: appName,
                             role: role, copiedOriginalAt: count)
             logResult(result, copyReason: "confirmedNonText")
         } else {
