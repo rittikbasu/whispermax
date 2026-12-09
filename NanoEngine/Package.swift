@@ -17,7 +17,8 @@ let package = Package(
     targets: [
         .target(
             name: "CohereMetal",
-            resources: [.copy("Kernels.metal")],
+            // Copy a directory so Xcode preserves the source for runtime Metal compilation.
+            resources: [.copy("ShaderSource")],
             // Bounds checks off in the hot loops that fill GPU buffers; the kernels themselves are compiled at runtime.
             swiftSettings: [.unsafeFlags(["-Ounchecked"])]
         ),

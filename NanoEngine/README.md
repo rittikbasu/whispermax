@@ -103,7 +103,7 @@ Apple GPUs lower their clocks after a few seconds of idle. The first clip after 
 ## Layout
 
 ```
-Sources/CohereMetal/    the engine: Engine.swift (the passes), Kernels.metal (every GPU kernel), Model.swift (weights)
+Sources/CohereMetal/    the engine: Engine.swift (the passes), ShaderSource/Kernels.metal (every GPU kernel), Model.swift (weights)
 Sources/cohere-metal/   the CLI
 tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json
 tools/reference.py      fp32 PyTorch reference over the exported weights

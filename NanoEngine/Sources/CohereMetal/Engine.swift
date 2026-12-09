@@ -257,6 +257,7 @@ public final class Engine {
         let chunks = audio.count <= limit ? [audio[...]] : Engine.split(audio, config: cfg.mel)
         var texts: [String] = []
         for chunk in chunks {
+            try Task.checkCancellation()
             let (text, t) = try transcribeChunk(Array(chunk), mode: mode)
             timing.mel += t.mel; timing.encoder += t.encoder; timing.decoder += t.decoder
             timing.tokens += t.tokens; timing.steps += t.steps; timing.cpuEncode += t.cpuEncode

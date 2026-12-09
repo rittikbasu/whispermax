@@ -1,0 +1,17 @@
+[
+  {
+    "path": "weights.bin",
+    "bytes": 885800960,
+    "sha256": "352d349dd143375b0421cc295e367f85bb844df7c8906c31d1b30f65ef0d6918"
+  },
+  {
+    "path": "vocab.json",
+    "bytes": 170589,
+    "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+  },
+  {
+    "path": "index.json",
+    "bytes": 65332,
+    "sha256": "f31f986e3dfa5f606da520a523ab15c04209cdc3f9078acf620a6119d289565b"
+  }
+]

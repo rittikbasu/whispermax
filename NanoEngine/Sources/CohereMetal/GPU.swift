@@ -16,7 +16,7 @@ public final class GPU {
         }
         self.device = device
         self.queue = queue
-        guard let url = Bundle.module.url(forResource: "Kernels", withExtension: "metal") else {
+        guard let url = Bundle.module.url(forResource: "Kernels", withExtension: "metal", subdirectory: "ShaderSource") else {
             throw EngineError.missingKernels
         }
         let options = MTLCompileOptions()

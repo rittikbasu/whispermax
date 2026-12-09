@@ -54,7 +54,7 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
 
 @main
 struct ModelDeliveryTests {
-    private typealias Pack = FluidSpeechProModelPackage
+    private typealias Pack = SpeechModelPackage
     private typealias Reply = FixtureProtocol.Reply
     private static let body = Data("abcdefgh".utf8)
     private static let tests: [(String, @Sendable (URL) async throws -> Void)] = [

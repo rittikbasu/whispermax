@@ -29,7 +29,7 @@ struct OnboardingView: View {
     private var smallSize: CGFloat { 13 * scale }
     private var symbol: String { controller.shortcutModifier.symbol }
     private var reduceMotion: Bool { demo?.reduceMotion ?? systemReduceMotion }
-    private var download: FluidSpeechProModelPackage.Progress? { controller.modelDownload }
+    private var download: SpeechModelPackage.Progress? { controller.modelDownload }
     private var fraction: Double { min(1, Double(download?.received ?? 0) / Double(max(1, download?.total ?? 0))) }
     private var progressText: String? { download.map { _ in "Downloading the speech model, \(Int(fraction * 100))%" } }
 

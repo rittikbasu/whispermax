@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import os
 
-actor FluidSpeechProModelPackage {
+actor SpeechModelPackage {
     struct File: Decodable, Sendable {
         let path: String
         let bytes: Int64
@@ -54,13 +54,19 @@ actor FluidSpeechProModelPackage {
         self.availableBytes = availableBytes
     }
 
-    static func publicPack(in deliveryDirectory: URL) throws -> FluidSpeechProModelPackage {
+    static func nanoPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
+        try bundledPack(in: deliveryDirectory, repository: "rittikb/cohere-transcribe-nano-metal",
+                        revision: "80d3749eaf445f350cfbfba1d3a65a682eb6a618",
+                        inventory: "NanoPublicFiles", fileCount: 3, bytes: 886_036_881)
+    }
+
+    static func publicPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
         try bundledPack(in: deliveryDirectory, repository: "FluidVoice-Labs/fluid-speech-pro-coreml",
                         revision: "3b9d38a93d606f84011e5a0a669b7ea146375a22",
                         inventory: "FluidSpeechProPublicFiles", fileCount: 25, bytes: 652_475_761)
     }
 
-    static func vocabularyPack(in deliveryDirectory: URL) throws -> FluidSpeechProModelPackage {
+    static func vocabularyPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
         try bundledPack(in: deliveryDirectory, repository: "FluidInference/parakeet-ctc-110m-coreml",
                         revision: "accdafd8cf8a2ff1cabe3c11e54416b405d409aa",
                         inventory: "ParakeetCTC110MPublicFiles", fileCount: 16, bytes: 102_803_869)
@@ -69,7 +75,7 @@ actor FluidSpeechProModelPackage {
     private static func bundledPack(
         in deliveryDirectory: URL, repository: String, revision: String, inventory name: String,
         fileCount: Int, bytes: Int64
-    ) throws -> FluidSpeechProModelPackage {
+    ) throws -> SpeechModelPackage {
         guard let inventory = Bundle.main.url(forResource: name, withExtension: "json") else {
             throw Failure.inventory
         }
@@ -80,7 +86,7 @@ actor FluidSpeechProModelPackage {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
-        return FluidSpeechProModelPackage(
+        return SpeechModelPackage(
             directory: deliveryDirectory.appendingPathComponent(revision, isDirectory: true),
             source: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/")!,
             files: files,
@@ -322,7 +328,7 @@ actor FluidSpeechProModelPackage {
 // Each session uses its own serial delegate queue. All response and file state lives there
 // once the request starts. Cancellation only touches the task via the lock.
 private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private typealias Failure = FluidSpeechProModelPackage.Failure
+    private typealias Failure = SpeechModelPackage.Failure
 
     private struct RequestState {
         var task: URLSessionDataTask?
