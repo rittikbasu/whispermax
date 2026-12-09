@@ -16,6 +16,13 @@ final class Diagnostics: Sendable {
         return result == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : nil
     }
 
+    /// Swap in use across the Mac. High values mean macOS is evicting memory, including the model, so slowness may not be ours.
+    static var systemSwapMB: Int? {
+        var swap = xsw_usage()
+        var size = MemoryLayout<xsw_usage>.size
+        return sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 ? Int(swap.xsu_used / 1_048_576) : nil
+    }
+
     private static let cap = 5 * 1024 * 1024
     private static let timestamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let metadata: [String: String] = {

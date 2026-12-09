@@ -82,7 +82,7 @@ actor NanoEngine {
         }
         diagnostics.record("transcribed", id: id, [
             "transcriptionMs": Int(start.duration(to: .now) / .milliseconds(1)), "usedRetry": usedRetry,
-            "footprintMB": Diagnostics.footprintMB,
+            "footprintMB": Diagnostics.footprintMB, "systemSwapMB": Diagnostics.systemSwapMB,
         ])
         return text
     }
