@@ -1,5 +1,5 @@
 {
-  "originHash" : "41a0de855861ed4a8f93125e882be038af3128bef34717bd43da0b5de4d507d3",
+  "originHash" : "f8391e174930c0fb3266d464bf3d7335bb4c74a9879d202fe4e7473bb72433d6",
   "pins" : [
     {
       "identity" : "eventsource",
@@ -8,14 +8,6 @@
       "state" : {
         "revision" : "bb4b61273b5a976bb571859c17f903ebc3439df1",
         "version" : "1.6.0"
-      }
-    },
-    {
-      "identity" : "fluidaudio",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/altic-dev/FluidAudio.git",
-      "state" : {
-        "revision" : "386f7195670b77f2954c7ee143ec63fcb50b6c3b"
       }
     },
     {

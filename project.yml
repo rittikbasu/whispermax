@@ -36,9 +36,6 @@ packages:
     path: Engine
   NanoEngine:
     path: NanoEngine
-  FluidAudio:
-    url: https://github.com/altic-dev/FluidAudio.git
-    revision: 386f7195670b77f2954c7ee143ec63fcb50b6c3b
 targets:
   WhisperMax:
     type: application
@@ -59,4 +56,3 @@ targets:
       - package: Engine
       - package: NanoEngine
         product: CohereMetal
-      - package: FluidAudio

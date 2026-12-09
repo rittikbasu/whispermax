@@ -63,18 +63,6 @@ actor SpeechModelPackage {
                         fileSources: ["tokenizer.json": URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/tokenizer.json")!])
     }
 
-    static func publicPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
-        try bundledPack(in: deliveryDirectory, repository: "FluidVoice-Labs/fluid-speech-pro-coreml",
-                        revision: "3b9d38a93d606f84011e5a0a669b7ea146375a22",
-                        inventory: "FluidSpeechProPublicFiles", fileCount: 25, bytes: 652_475_761)
-    }
-
-    static func vocabularyPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
-        try bundledPack(in: deliveryDirectory, repository: "FluidInference/parakeet-ctc-110m-coreml",
-                        revision: "accdafd8cf8a2ff1cabe3c11e54416b405d409aa",
-                        inventory: "ParakeetCTC110MPublicFiles", fileCount: 16, bytes: 102_803_869)
-    }
-
     private static func bundledPack(
         in deliveryDirectory: URL, repository: String, revision: String, inventory name: String,
         fileCount: Int, bytes: Int64, fileSources: [String: URL] = [:]

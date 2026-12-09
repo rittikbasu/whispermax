@@ -1,5 +1,5 @@
 // Run from the repo root:
-// swiftc -swift-version 6 WhisperMax/Core/FluidSpeechProModelPackage.swift Scripts/test-model-delivery.swift -o /tmp/test-model-delivery
+// swiftc -swift-version 6 WhisperMax/Core/SpeechModelPackage.swift Scripts/test-model-delivery.swift -o /tmp/test-model-delivery
 // /tmp/test-model-delivery
 import CryptoKit
 import Foundation

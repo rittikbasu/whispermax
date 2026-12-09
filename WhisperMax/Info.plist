@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>WhisperMax Fluid Speech Pro Trial</string>
+	<string>WhisperMax Debug</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -25,8 +25,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>WhisperMax Fluid Speech Pro Trial uses Accessibility to put your words into the app you're typing in.</string>
+	<string>WhisperMax Debug uses Accessibility to put your words into the app you're typing in.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>WhisperMax Fluid Speech Pro Trial listens only while you dictate. Your voice is transcribed on this Mac.</string>
+	<string>WhisperMax Debug listens only while you dictate. Your voice is transcribed on this Mac.</string>
 </dict>
 </plist>

@@ -1,8 +1,9 @@
+@preconcurrency import AVFoundation
 import CohereMetal
 import CryptoKit
 import Engine
-import FluidAudio
 import Foundation
+import os
 import Tokenizers
 import XCTest
 
@@ -49,7 +50,6 @@ final class GoldenTranscriptTests: XCTestCase {
         _ clips: [Clip], in suite: LoadedSuite, arm: String, weights: URL, spellings: [[Int]]? = nil
     ) throws {
         let predictions = try suite.predictions(arm)
-        let converter = AudioConverter()
         let options = suite.summary.runtime.options
         let mode = try XCTUnwrap(CohereMetal.Engine.Mode(rawValue: options.mode))
         let engine = try CohereMetal.Engine(folder: weights)
@@ -63,7 +63,7 @@ final class GoldenTranscriptTests: XCTestCase {
             let label = "\(suite.summary.suite)/\(arm)/\(clip.id)"
             let expected = try XCTUnwrap(predictions[clip.id])
             try require(try sha256(clip.audio) == clip.sha256, "\(label): frozen audio hash differs")
-            var samples = try converter.resampleAudioFile(clip.audio)
+            var samples = try readFixtureAudio(clip.audio)
             try require(!samples.isEmpty && samples.count == expected.inputFrames,
                         "\(label): decoded \(samples.count) frames, expected \(expected.inputFrames)")
             let actual: String
@@ -214,6 +214,48 @@ private struct Clip {
 private struct Prediction: Decodable {
     let raw: String
     let inputFrames: Int
+}
+
+private func readFixtureAudio(_ url: URL) throws -> [Float] {
+    let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+    let format = file.processingFormat
+    try require(format.channelCount == 1, "Golden audio must be mono")
+    let frames = try XCTUnwrap(AVAudioFrameCount(exactly: file.length))
+    let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+    try file.read(into: input)
+    func samples(_ buffer: AVAudioPCMBuffer) throws -> [Float] {
+        let channels = try XCTUnwrap(buffer.floatChannelData)
+        return Array(UnsafeBufferPointer(start: channels[0], count: Int(buffer.frameLength)))
+    }
+    if format.sampleRate == 16_000 { return try samples(input) }
+
+    // Use the frozen worker's mastering algorithm and quality for the mono fixtures.
+    let target = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+    let converter = try XCTUnwrap(AVAudioConverter(from: format, to: target))
+    converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
+    converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+    let supplied = OSAllocatedUnfairLock(initialState: false)
+    let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * target.sampleRate / format.sampleRate))
+    let first = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity))
+    let tail = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096))
+    var output = first
+    var converted: [Float] = []
+    repeat {
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, state in
+            supplied.withLock {
+                state.pointee = $0 ? .endOfStream : .haveData
+                if $0 { return nil }
+                $0 = true
+                return input
+            }
+        }
+        if let error { throw error }
+        try require(status != .error, "Golden audio conversion failed")
+        converted += try samples(output)
+        if status == .endOfStream { return converted }
+        output = tail
+    } while true
 }
 
 private func decode<T: Decodable>(_ type: T.Type, from file: URL) throws -> T {

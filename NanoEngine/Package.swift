@@ -10,8 +10,7 @@ let package = Package(
         .executable(name: "cohere-metal", targets: ["cohere-metal"]),
     ],
     dependencies: [
-        // The golden test uses the same audio converter and tokenizer as the frozen benchmark.
-        .package(url: "https://github.com/altic-dev/FluidAudio.git", revision: "386f7195670b77f2954c7ee143ec63fcb50b6c3b"),
+        // The golden test compares token IDs with the frozen benchmark's tokenizer.
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
         .package(path: "../Engine"),
     ],
@@ -27,7 +26,6 @@ let package = Package(
         .testTarget(name: "NanoEngineGoldenTests", dependencies: [
             "CohereMetal",
             .product(name: "Engine", package: "Engine"),
-            .product(name: "FluidAudio", package: "FluidAudio"),
             .product(name: "Tokenizers", package: "swift-transformers"),
         ]),
     ],

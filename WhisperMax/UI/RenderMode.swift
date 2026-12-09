@@ -2215,7 +2215,7 @@ enum RenderMode {
             return AnyRandomAccessCollection(dates.enumerated().map { index, date in
                 TranscriptEntry(id: id(index + 1), text: index == 0 ? texts[1] + " Run the pipeline again." : texts[2], createdAt: date,
                                 duration: 12.7, outcome: .pasted, insertionTargetName: nil,
-                                insertionTargetBundleIdentifier: nil, modelName: "Fluid Speech Pro")
+                                insertionTargetBundleIdentifier: nil, modelName: "Nano")
             })
         }
         return AnyRandomAccessCollection((0..<scene.entryCount).lazy.map { index in
@@ -2237,7 +2237,7 @@ enum RenderMode {
             return TranscriptEntry(
                 id: id(index + 1), text: text, createdAt: day.addingTimeInterval(Double(seconds)), duration: 12.7,
                 outcome: index == 3 ? .notLanded : .pasted, insertionTargetName: app,
-                insertionTargetBundleIdentifier: scene.mockHistory ? nil : Bundle.main.bundleIdentifier, modelName: "Fluid Speech Pro"
+                insertionTargetBundleIdentifier: scene.mockHistory ? nil : Bundle.main.bundleIdentifier, modelName: "Nano"
             )
         })
     }
