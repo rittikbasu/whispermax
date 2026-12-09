@@ -161,7 +161,7 @@ public final class Engine {
             at[job.name] = (q, sc)
         }
         let buffer = try GPU.check(gpu.device.makeBuffer(length: size, options: .storageModeShared))
-        let cb = gpu.queue.makeCommandBuffer()!
+        let cb = try GPU.check(gpu.queue.makeCommandBuffer())
         let e = cb.makeComputeCommandEncoder()!
         let q8Pipe = try gpu.pipeline("quantize_rows"), q4Pipe = try gpu.pipeline("quantize_rows_q4")
         for job in jobs {
@@ -322,7 +322,7 @@ public final class Engine {
         st[5] = 0  // name boost: at the trie root
 
         let t1 = Date()
-        let cb = gpu.queue.makeCommandBuffer()!
+        let cb = try GPU.check(gpu.queue.makeCommandBuffer())
         let pass = Pass(cb, profiler: profiler)
         try encodeEncoder(pass, samples: audio.count, T: T, T1: T1, T2: T2, T3: T3)
         encodeEmbedding(pass, rows: prompt.count)
@@ -349,7 +349,11 @@ public final class Engine {
                 if st[1] != 0 { break }
             }
             let n = min(encodedSteps < estimate ? min(8, estimate - encodedSteps) : 4, maxSteps - encodedSteps)
-            let cbStep = gpu.queue.makeCommandBuffer()!
+            guard let cbStep = gpu.queue.makeCommandBuffer() else {
+                // Let submitted chunks finish first, so the next request can reuse this engine's buffers.
+                for c in inflight { c.waitUntilCompleted() }
+                throw EngineError.outOfMemory
+            }
             let stepPass = Pass(cbStep, profiler: profiler)
             encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
             stepPass.end()
@@ -570,7 +574,7 @@ public final class Engine {
         for i in 0..<maxLen { tok[i] = Int32(100 + i) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)
         st[0] = 0; st[1] = idle ? 1 : 0; st[2] = 1; st[3] = Int32(maxLen); st[4] = -1
-        let cb = gpu.queue.makeCommandBuffer()!
+        let cb = try GPU.check(gpu.queue.makeCommandBuffer())
         let pass = Pass(cb)
         encodeSteps(pass, count: steps, S: S, firstRows: 1)
         pass.end()

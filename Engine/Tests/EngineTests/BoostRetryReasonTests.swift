@@ -39,6 +39,7 @@ func keepsBoostedNamesUnlessTheRetryIsClearlyBetter() {
     // The boost cut the dictation off; the retry has the rest.
     #expect(BoostRetryReason.prefersRetry(.tooFewWords, boosted: "Send the",
                                           retry: "Send the notes to the team before lunch.", audioSeconds: 20))
+    #expect(BoostRetryReason.prefersRetry(.tooFewWords, boosted: "", retry: "Call Sam.", audioSeconds: 10))
     #expect(BoostRetryReason.prefersRetry(.repeatedRun, boosted: "Zorvane Zorvane Zorvane Zorvane Zorvane Zorvane",
                                           retry: "Zorvane is ready.", audioSeconds: 3))
     #expect(!BoostRetryReason.prefersRetry(.repeatedRun, boosted: "go go go go go go",

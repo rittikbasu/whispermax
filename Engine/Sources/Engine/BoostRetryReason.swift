@@ -36,7 +36,7 @@ public enum BoostRetryReason: String {
         case .repeatedRun: return true
         case .tooFewWords:
             let before = wordCount(boosted), after = wordCount(retry)
-            return after >= before + max(3, before / 4)
+            return after > 0 && (before == 0 || after >= before + max(3, before / 4))
         }
     }
 
