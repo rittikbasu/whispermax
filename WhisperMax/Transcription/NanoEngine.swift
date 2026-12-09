@@ -13,35 +13,50 @@ actor NanoEngine {
     private let modelURL: URL
     private let wakeup = GPUWakeup()
     private var engine: CohereMetal.Engine?
+    private var tokenizer: NameBoostTokenizer?
+    private var boost: (terms: [String], spellings: [[Int]])?
 
     init(modelURL: URL) { self.modelURL = modelURL }
 
-    func prepare() throws {
+    func prepare(terms: [String]) throws {
         guard engine == nil else { return }
         try Task.checkCancellation()
         let loaded = try CohereMetal.Engine(folder: modelURL)
+        let tokenizer = try NameBoostTokenizer(vocabFolder: modelURL, tokenizerFile: modelURL.appendingPathComponent("tokenizer.json"))
         try Task.checkCancellation()
         _ = try loaded.transcribe(Self.silence)
         try Task.checkCancellation()
+        self.tokenizer = tokenizer
+        prepareNameBoost(terms: terms)
         engine = loaded
     }
 
     nonisolated func warmUp() async { await wakeup.submit() }
 
-    func transcribe(samples: [Float]) throws -> String {
+    func prepareNameBoost(terms: [String]) {
+        guard !Task.isCancelled, let tokenizer else { return }
+        if let boost, terms.elementsEqual(boost.terms, by: { $0.utf8.elementsEqual($1.utf8) }) { return }
+        boost = (terms, tokenizer.spellings(for: terms))
+    }
+
+    func transcribe(samples: [Float], terms: [String]) throws -> String {
         try Task.checkCancellation()
         guard let engine else { throw Failure.notPrepared }
         guard !samples.isEmpty else { return "" }
-        let audio = samples.count < Self.silence.count
-            ? samples + Self.silence.prefix(Self.silence.count - samples.count)
-            : samples
-        let text = try engine.transcribe(audio).text
+        // The edit task usually fills this cache first. Use the request's own terms if it raced an edit.
+        prepareNameBoost(terms: terms)
+        try Task.checkCancellation()
+        let text = try engine.transcribeDictation(samples, nameBoost: boost?.spellings ?? [])
         // In-flight Metal work can't be interrupted. A cancelled dictation must discard the result.
         try Task.checkCancellation()
         return text
     }
 
-    func shutdown() { engine = nil }
+    func shutdown() {
+        engine = nil
+        tokenizer = nil
+        boost = nil
+    }
 
     private static let silence = [Float](repeating: 0, count: 16_000)
 

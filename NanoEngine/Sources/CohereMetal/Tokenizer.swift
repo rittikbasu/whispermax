@@ -1,5 +1,14 @@
 import Foundation
 
+struct NanoVocabulary: Decodable {
+    let pieces: [String]
+    let special: [Int]
+
+    init(folder: URL) throws {
+        self = try JSONDecoder().decode(Self.self, from: Data(contentsOf: folder.appendingPathComponent("vocab.json")))
+    }
+}
+
 /// Token ids to text, as the model's tokenizer decodes them: special tokens dropped, "▁" to a space, byte-fallback
 /// pieces (<0xNN>) joined into UTF-8, the leading space stripped, then trimmed (as the processor does).
 final class Detokenizer {
@@ -7,13 +16,8 @@ final class Detokenizer {
     private let isByte: [Bool]
     private let special: Set<Int>
 
-    private struct Vocab: Decodable {
-        let pieces: [String]
-        let special: [Int]
-    }
-
     init(folder: URL) throws {
-        let vocab = try JSONDecoder().decode(Vocab.self, from: Data(contentsOf: folder.appendingPathComponent("vocab.json")))
+        let vocab = try NanoVocabulary(folder: folder)
         special = Set(vocab.special)
         var bytes: [[UInt8]] = []
         var flags: [Bool] = []

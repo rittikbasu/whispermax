@@ -538,7 +538,7 @@ enum RenderMode {
             model.attempts += 1
             while !model.mayFinish {
                 if model.attempts == 1 {
-                    progress(.init(received: model.received, total: 886_036_881))
+                    progress(.init(received: model.received, total: 887_853_565))
                 }
                 try await Task.sleep(for: .milliseconds(5))
             }

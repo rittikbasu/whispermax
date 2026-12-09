@@ -63,6 +63,7 @@ struct ModelDeliveryTests {
         ("low space and unwritable staging are recoverable", storage),
         ("cancel and relaunch retain finished files and exclude competing publishers", cancellation),
         ("a verified pack reopens offline; damaged public pack is replaced", reopen),
+        ("a pack file can come from a separate pinned source", separateSource),
     ]
 
     static func main() async throws {
@@ -92,6 +93,20 @@ struct ModelDeliveryTests {
         let target = root.appendingPathComponent(path)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try bytes.write(to: target)
+    }
+
+    private static func separateSource(_ root: URL) async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FixtureProtocol.self]
+        let source = URL(string: "https://fixture.invalid/main/")!
+        let tokenizer = URL(string: "https://fixture.invalid/pinned/tokenizer.json")!
+        let pack = Pack(directory: root.appendingPathComponent("revision"), source: source,
+                        files: [file("vocab.json", body), file("tokenizer.json", body)], configuration: configuration,
+                        fileSources: ["tokenizer.json": tokenizer])
+        FixtureProtocol.serve([Reply(body: body), Reply(body: body)])
+        let url = try await pack.install { _ in }
+        precondition(FixtureProtocol.requests.map(\.path) == ["/main/vocab.json", "/pinned/tokenizer.json"])
+        precondition(try! Data(contentsOf: url.appendingPathComponent("tokenizer.json")) == body)
     }
 
     private static func exists(_ path: String, under root: URL) -> Bool {

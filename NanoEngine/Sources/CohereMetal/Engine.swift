@@ -227,6 +227,7 @@ public final class Engine {
     /// Boosts these names while decoding. Each entry is one spelling as token ids (first token a word start).
     /// An empty list turns the boost off.
     public func setNameBoost(_ spellings: [[Int]], bonus: Float, startGap: Float, contGap: Float) {
+        if spellings.isEmpty, boostParams.enabled == 0 { return }
         var children: [[(token: Int, node: Int)]] = [[]]
         for ids in spellings where !ids.isEmpty {
             var node = 0

@@ -127,7 +127,10 @@ final class AppController {
     )
     private let insertionService: TextInsertionService
 
-    private var transcriptionEngine: NanoEngine?
+    private var transcriptionEngine: NanoEngine? {
+        didSet { prepareNameBoost() }
+    }
+    @ObservationIgnored private var nameBoostPreparation: Task<Void, Never>?
     private var modelPreparationTask: Task<Void, Never>?
     private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var recordingWarmUpTask: Task<Void, Never>?
@@ -232,7 +235,9 @@ final class AppController {
     }
 
     var dailyTotals: [String: DailyTotal] = [:]
-    var wordDictionary: [WordDictionaryEntry] = []
+    var wordDictionary: [WordDictionaryEntry] = [] {
+        didSet { prepareNameBoost() }
+    }
     private(set) var learnedNotice: CorrectionLearning.Learned? {
         didSet { phaseDidChange?(phase) }
     }
@@ -525,7 +530,7 @@ final class AppController {
                 try Task.checkCancellation()
                 audioSeconds = Double(samples.count) / AudioRecorderService.targetSampleRate
                 let start = ContinuousClock.now
-                let text = try await engine.transcribe(samples: samples)
+                let text = try await engine.transcribe(samples: samples, terms: self.wordDictionary.map(\.text))
                 transcriptionMs = Int(start.duration(to: .now) / .milliseconds(1))
                 return text
             },
@@ -581,6 +586,14 @@ final class AppController {
     private static func hasAudibleSamples(_ samples: [Float]) -> Bool {
         // Skip samples that could not produce a nonzero value in the retained PCM recording.
         samples.contains { $0.isFinite && abs($0) >= 1.0 / 32_768 }
+    }
+
+    private func prepareNameBoost() {
+        nameBoostPreparation?.cancel()
+        nameBoostPreparation = transcriptionEngine.map { engine in
+            let terms = wordDictionary.map(\.text)
+            return Task { await engine.prepareNameBoost(terms: terms) }
+        }
     }
 
     private func loadDictionary() -> Bool {
@@ -1004,7 +1017,7 @@ final class AppController {
             return
         }
         let recognize: (([Float]) async throws -> String)? = transcriptionEngine.map { engine in
-            { samples in try await engine.transcribe(samples: samples) }
+            { samples in try await engine.transcribe(samples: samples, terms: self.wordDictionary.map(\.text)) }
         }
 #if DEBUG
         let speech = retryRecognitionFixture ?? recognize
@@ -1242,7 +1255,7 @@ final class AppController {
         let engine = NanoEngine(modelURL: url)
         let startedAt = ContinuousClock.now
         do {
-            try await engine.prepare()
+            try await engine.prepare(terms: wordDictionary.map(\.text))
             try Task.checkCancellation()
         } catch {
             await engine.shutdown()

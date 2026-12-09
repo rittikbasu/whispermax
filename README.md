@@ -38,7 +38,7 @@ whispermax is my attempt at the sharper version of this product:
 - inserts text into the focused app
 - copies to the clipboard when there is no text field to paste into
 - keeps a simple local transcript history
-- includes a local dictionary that preserves preferred capitalization for recognized terms
+- includes a local dictionary that helps the speech model recognize preferred terms and preserves their capitalization
 - stays lightweight and focused instead of trying to be an everything app
 
 ## why whispermax exists
@@ -103,7 +103,7 @@ The dev script installs the isolated Debug app as `~/Applications/whispermax-flu
 
 on first launch, whispermax walks you through three things:
 
-1. download and prepare the approximately 886 MB Nano model
+1. download and prepare the approximately 888 MB Nano model
 2. permissions
 3. hotkey setup
 

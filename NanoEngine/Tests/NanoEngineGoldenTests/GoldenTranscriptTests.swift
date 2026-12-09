@@ -28,7 +28,9 @@ final class GoldenTranscriptTests: XCTestCase {
 
         let terms = try decode([String].self, from: dictionary)
         let tokenizer = try await AutoTokenizer.from(modelFolder: tokenizerFolder)
-        let spellings = try terms.flatMap { term in
+        let native = try NameBoostTokenizer(vocabFolder: inputs.weights, tokenizerFile: tokenizerFolder.appending(path: "tokenizer.json"))
+        let extraTerms = ["Velorin", "miravex grove", "Orvex-3D", "Mélarin", "Me\u{0301}larin", "Ｎｏｖａｌｉｓ", "Velorin 🪻", "Velorin<unk> Grove"]
+        let expected = try (terms + extraTerms).flatMap { term in
             let lower = term.lowercased()
             let other = lower == term ? term.prefix(1).uppercased() + String(term.dropFirst()) : lower
             let ids = [term, other].map { tokenizer.encode(text: $0, addSpecialTokens: false) }
@@ -36,26 +38,21 @@ final class GoldenTranscriptTests: XCTestCase {
             try require(!variants.isEmpty, "Frozen dictionary has an empty token spelling")
             return variants
         }
+        try require(native.spellings(for: terms + extraTerms) == expected,
+                    "Production tokenizer differs from the reference token IDs")
 
-        // Select clips where the frozen decoder boost changed the raw bytes.
-        let unassisted = try suite.predictions("no-dictionary")
-        let boosted = try suite.predictions("dictionary")
-        let clips = Array(suite.clips.filter {
-            !unassisted[$0.id]!.raw.utf8.elementsEqual(boosted[$0.id]!.raw.utf8)
-        }.prefix(3))
-        try require(clips.count == 3, "Frozen receipts have fewer than three boost examples")
-        try check(clips, in: suite, arm: "dictionary", weights: inputs.weights, spellings: spellings)
+        try check(suite.clips, in: suite, arm: "dictionary", weights: inputs.weights, spellings: native.spellings(for: terms))
     }
 
     private func check(
-        _ clips: [Clip], in suite: LoadedSuite, arm: String, weights: URL, spellings: [[Int]] = []
+        _ clips: [Clip], in suite: LoadedSuite, arm: String, weights: URL, spellings: [[Int]]? = nil
     ) throws {
         let predictions = try suite.predictions(arm)
         let converter = AudioConverter()
         let options = suite.summary.runtime.options
         let mode = try XCTUnwrap(CohereMetal.Engine.Mode(rawValue: options.mode))
         let engine = try CohereMetal.Engine(folder: weights)
-        if !spellings.isEmpty {
+        if let spellings {
             engine.setNameBoost(spellings, bonus: options.bonus, startGap: options.startGap, contGap: options.contGap)
         }
         _ = try engine.transcribe(Array(repeating: 0, count: 32_000), mode: mode)
@@ -68,10 +65,15 @@ final class GoldenTranscriptTests: XCTestCase {
             var samples = try converter.resampleAudioFile(clip.audio)
             try require(!samples.isEmpty && samples.count == expected.inputFrames,
                         "\(label): decoded \(samples.count) frames, expected \(expected.inputFrames)")
-            if samples.count < 16_000 {
-                samples += Array(repeating: 0, count: 16_000 - samples.count)
+            let actual: String
+            if let spellings {
+                actual = try engine.transcribeDictation(samples, nameBoost: spellings)
+            } else {
+                if samples.count < 16_000 {
+                    samples += Array(repeating: 0, count: 16_000 - samples.count)
+                }
+                actual = try engine.transcribe(samples, mode: mode).text
             }
-            let actual = try engine.transcribe(samples, mode: mode).text
             let firstDifference = zip(actual.utf8, expected.raw.utf8).prefix { $0 == $1 }.count
             try require(firstDifference == actual.utf8.count && firstDifference == expected.raw.utf8.count,
                         "\(label): raw transcript differs at byte \(firstDifference) "

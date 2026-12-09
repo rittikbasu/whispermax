@@ -33,6 +33,7 @@ actor SpeechModelPackage {
 
     private let directory: URL
     private let source: URL
+    private let fileSources: [String: URL]
     private let files: [File]
     private let total: Int64
     private let configuration: URLSessionConfiguration
@@ -41,13 +42,14 @@ actor SpeechModelPackage {
 
     init(
         directory: URL, source: URL, files: [File],
-        configuration: URLSessionConfiguration = .ephemeral,
+        configuration: URLSessionConfiguration = .ephemeral, fileSources: [String: URL] = [:],
         availableBytes: @escaping @Sendable (URL) throws -> Int64? = {
             try $0.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity.map(Int64.init)
         }
     ) {
         self.directory = directory
         self.source = source
+        self.fileSources = fileSources
         self.files = files
         self.total = files.reduce(0) { $0 + $1.bytes }
         self.configuration = configuration
@@ -57,7 +59,8 @@ actor SpeechModelPackage {
     static func nanoPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
         try bundledPack(in: deliveryDirectory, repository: "rittikb/cohere-transcribe-nano-metal",
                         revision: "80d3749eaf445f350cfbfba1d3a65a682eb6a618",
-                        inventory: "NanoPublicFiles", fileCount: 3, bytes: 886_036_881)
+                        inventory: "NanoPublicFiles", fileCount: 4, bytes: 887_853_565,
+                        fileSources: ["tokenizer.json": URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/tokenizer.json")!])
     }
 
     static func publicPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
@@ -74,7 +77,7 @@ actor SpeechModelPackage {
 
     private static func bundledPack(
         in deliveryDirectory: URL, repository: String, revision: String, inventory name: String,
-        fileCount: Int, bytes: Int64
+        fileCount: Int, bytes: Int64, fileSources: [String: URL] = [:]
     ) throws -> SpeechModelPackage {
         guard let inventory = Bundle.main.url(forResource: name, withExtension: "json") else {
             throw Failure.inventory
@@ -90,7 +93,7 @@ actor SpeechModelPackage {
             directory: deliveryDirectory.appendingPathComponent(revision, isDirectory: true),
             source: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/")!,
             files: files,
-            configuration: configuration
+            configuration: configuration, fileSources: fileSources
         )
     }
 
@@ -210,7 +213,7 @@ actor SpeechModelPackage {
                 try Task.checkCancellation()
                 let completed = verifiedBytes
                 let report: @Sendable (Int64) -> Void = { progress(.init(received: completed + $0, total: total)) }
-                let url = source.appendingPathComponent(file.path)
+                let url = fileSources[file.path] ?? source.appendingPathComponent(file.path)
                 do {
                     try await transfer(file, from: url, to: partial, offset: offset, progress: report)
                 } catch Failure.invalidRange where offset > 0 {
