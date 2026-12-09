@@ -64,6 +64,7 @@ struct ModelDeliveryTests {
         ("cancel and relaunch retain finished files and exclude competing publishers", cancellation),
         ("a verified pack reopens offline; damaged public pack is replaced", reopen),
         ("a pack file can come from a separate pinned source", separateSource),
+        ("a pack gaining a file downloads only that file", upgrade),
     ]
 
     static func main() async throws {
@@ -107,6 +108,19 @@ struct ModelDeliveryTests {
         let url = try await pack.install { _ in }
         precondition(FixtureProtocol.requests.map(\.path) == ["/main/vocab.json", "/pinned/tokenizer.json"])
         precondition(try! Data(contentsOf: url.appendingPathComponent("tokenizer.json")) == body)
+    }
+
+    private static func upgrade(_ root: URL) async throws {
+        let version = root.appendingPathComponent("revision")
+        let weights = file("Encoder.mlmodelc/weight.bin", body), extra = Data("tokenizer".utf8)
+        FixtureProtocol.serve([Reply(body: body)])
+        try await verifyInstall(package(version, files: [weights]), root: version)
+        // The new file alone fits; the whole pack again would not.
+        FixtureProtocol.serve([Reply(body: extra)])
+        let url = try await package(version, files: [weights, file("tokenizer.json", extra)], capacity: Int64(extra.count))
+            .install { _ in }
+        precondition(FixtureProtocol.requests.map(\.path) == ["/tokenizer.json"])
+        precondition(try! Data(contentsOf: url.appendingPathComponent("Encoder.mlmodelc/weight.bin")) == body)
     }
 
     private static func exists(_ path: String, under root: URL) -> Bool {

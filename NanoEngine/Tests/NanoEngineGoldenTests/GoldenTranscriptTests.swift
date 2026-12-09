@@ -54,7 +54,7 @@ final class GoldenTranscriptTests: XCTestCase {
         let mode = try XCTUnwrap(CohereMetal.Engine.Mode(rawValue: options.mode))
         let engine = try CohereMetal.Engine(folder: weights)
         if let spellings {
-            engine.setNameBoost(spellings, bonus: options.bonus, startGap: options.startGap, contGap: options.contGap)
+            try engine.setNameBoost(spellings, bonus: options.bonus, startGap: options.startGap, contGap: options.contGap)
         }
         _ = try engine.transcribe(Array(repeating: 0, count: 32_000), mode: mode)
         _ = try engine.transcribe((0..<48_000).map { Float(sin(Double($0) * 0.05)) * 0.01 }, mode: mode)

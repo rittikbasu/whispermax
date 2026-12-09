@@ -51,10 +51,10 @@ public final class Engine {
         maxLen = cfg.max_length
         let D = cfg.encoder.dim, F = cfg.encoder.ffn, DD = cfg.decoder.dim, L = cfg.decoder.layers
         let device = gpu.device
-        func b(_ n: Int) -> MTLBuffer { device.makeBuffer(length: max(n, 16), options: .storageModeShared)! }
-        audioBuf = b(Int(Engine.maxClipSeconds * 16000 + 16000) * 4)
-        melBuf = b(maxFrames * 128 * 4)
-        melStats = b(128 * 8)
+        func b(_ n: Int) throws -> MTLBuffer { try GPU.check(device.makeBuffer(length: max(n, 16), options: .storageModeShared)) }
+        audioBuf = try b(Int(Engine.maxClipSeconds * 16000 + 16000) * 4)
+        melBuf = try b(maxFrames * 128 * 4)
+        melStats = try b(128 * 8)
         // DFT table over the window's 400 samples (they sit at 56..<456 of the 512-point frame), window folded in
         let win = model.floats("mel.window"), nb = cfg.mel.n_fft / 2 + 1, left = (cfg.mel.n_fft - win.count) / 2
         var cosT = [Float](repeating: 0, count: win.count * nb), sinT = cosT
@@ -65,37 +65,37 @@ public final class Engine {
                 sinT[i * nb + k] = Float(Double(win[i]) * sin(a))
             }
         }
-        melCos = device.makeBuffer(bytes: cosT, length: cosT.count * 4)!
-        melSin = device.makeBuffer(bytes: sinT, length: sinT.count * 4)!
-        sub0 = b(maxT1 * 64 * 256 * 2)
-        sub1 = b(maxT2 * 32 * 256 * 2)
-        sub1p = b(maxT2 * 32 * 256 * 2)
-        sub2 = b(maxT3 * 16 * 256 * 2)
-        sub2p = b(maxT3 * 16 * 256 * 2)
-        x = b(maxT3 * D * 4)
-        xn = b(maxT3 * D * 2)
-        h = b(maxT3 * F * 2)
-        qkv = b((maxT3 + 32) * 3 * D * 2)  // attn_enc reads queries in blocks of 32
-        ah = b(maxT3 * D * 2)
-        g = b(maxT3 * D * 2)
-        g2 = b(maxT3 * D * 2)
-        enc = b(maxT3 * D * 2)
-        crossKV = b(L * maxT3 * 2 * DD * 2)
+        melCos = try GPU.check(device.makeBuffer(bytes: cosT, length: cosT.count * 4))
+        melSin = try GPU.check(device.makeBuffer(bytes: sinT, length: sinT.count * 4))
+        sub0 = try b(maxT1 * 64 * 256 * 2)
+        sub1 = try b(maxT2 * 32 * 256 * 2)
+        sub1p = try b(maxT2 * 32 * 256 * 2)
+        sub2 = try b(maxT3 * 16 * 256 * 2)
+        sub2p = try b(maxT3 * 16 * 256 * 2)
+        x = try b(maxT3 * D * 4)
+        xn = try b(maxT3 * D * 2)
+        h = try b(maxT3 * F * 2)
+        qkv = try b((maxT3 + 32) * 3 * D * 2)  // attn_enc reads queries in blocks of 32
+        ah = try b(maxT3 * D * 2)
+        g = try b(maxT3 * D * 2)
+        g2 = try b(maxT3 * D * 2)
+        enc = try b(maxT3 * D * 2)
+        crossKV = try b(L * maxT3 * 2 * DD * 2)
         let R = Engine.maxRows
-        xd = b(R * DD * 4)
-        dqkv = b(R * (cfg.decoder.heads + 2 * cfg.decoder.kv_heads) * cfg.decoder.head_dim * 2)
-        dah = b(R * DD * 2)
-        dq = b(R * DD * 2)
-        dh = b(R * cfg.decoder.ffn * 2)
-        logits = b(cfg.decoder.vocab * 4)
-        cacheK = b(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
-        cacheV = b(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
-        tokens = b(maxLen * 4)
-        state = b(32)
-        trieNodes = gpu.device.makeBuffer(bytes: [Int32(0), 0], length: 8)!
-        trieEdges = gpu.device.makeBuffer(bytes: [Int32(0), 0], length: 8)!
+        xd = try b(R * DD * 4)
+        dqkv = try b(R * (cfg.decoder.heads + 2 * cfg.decoder.kv_heads) * cfg.decoder.head_dim * 2)
+        dah = try b(R * DD * 2)
+        dq = try b(R * DD * 2)
+        dh = try b(R * cfg.decoder.ffn * 2)
+        logits = try b(cfg.decoder.vocab * 4)
+        cacheK = try b(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
+        cacheV = try b(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
+        tokens = try b(maxLen * 4)
+        state = try b(32)
+        trieNodes = try GPU.check(gpu.device.makeBuffer(bytes: [Int32(0), 0], length: 8))
+        trieEdges = try GPU.check(gpu.device.makeBuffer(bytes: [Int32(0), 0], length: 8))
 
-        func ropeTables(_ positions: Int, _ headDim: Int, _ theta: Double) -> (MTLBuffer, MTLBuffer) {
+        func ropeTables(_ positions: Int, _ headDim: Int, _ theta: Double) throws -> (MTLBuffer, MTLBuffer) {
             let half = headDim / 2
             var c = [Float](repeating: 0, count: positions * half), s = c
             for p in 0..<positions {
@@ -106,10 +106,10 @@ public final class Engine {
                     s[p * half + i] = Float(sin(Double(Float(a))))
                 }
             }
-            return (device.makeBuffer(bytes: c, length: c.count * 4)!, device.makeBuffer(bytes: s, length: s.count * 4)!)
+            return (try GPU.check(device.makeBuffer(bytes: c, length: c.count * 4)), try GPU.check(device.makeBuffer(bytes: s, length: s.count * 4)))
         }
-        (encCos, encSin) = ropeTables(maxT3 + 8, D / cfg.encoder.heads, cfg.encoder.rope_theta)
-        (decCos, decSin) = ropeTables(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
+        (encCos, encSin) = try ropeTables(maxT3 + 8, D / cfg.encoder.heads, cfg.encoder.rope_theta)
+        (decCos, decSin) = try ropeTables(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
         try warmPipelines()
         guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
         guard cfg.prompts.values.allSatisfy({ $0.count <= Engine.maxRows }) else { throw EngineError.badModel("prompt longer than \(Engine.maxRows)") }
@@ -160,7 +160,7 @@ public final class Engine {
             size = (sc + (four ? rows * K / 32 * 4 : rows * 4) + 255) / 256 * 256
             at[job.name] = (q, sc)
         }
-        let buffer = gpu.device.makeBuffer(length: size, options: .storageModeShared)!
+        let buffer = try GPU.check(gpu.device.makeBuffer(length: size, options: .storageModeShared))
         let cb = gpu.queue.makeCommandBuffer()!
         let e = cb.makeComputeCommandEncoder()!
         let q8Pipe = try gpu.pipeline("quantize_rows"), q4Pipe = try gpu.pipeline("quantize_rows_q4")
@@ -226,7 +226,7 @@ public final class Engine {
 
     /// Boosts these names while decoding. Each entry is one spelling as token ids (first token a word start).
     /// An empty list turns the boost off.
-    public func setNameBoost(_ spellings: [[Int]], bonus: Float, startGap: Float, contGap: Float) {
+    public func setNameBoost(_ spellings: [[Int]], bonus: Float, startGap: Float, contGap: Float) throws {
         if spellings.isEmpty, boostParams.enabled == 0 { return }
         var children: [[(token: Int, node: Int)]] = [[]]
         for ids in spellings where !ids.isEmpty {
@@ -244,8 +244,10 @@ public final class Engine {
             for edge in list { edges += [Int32(edge.token), Int32(edge.node)] }
         }
         if edges.isEmpty { edges = [0, 0] }
-        trieNodes = gpu.device.makeBuffer(bytes: nodes, length: nodes.count * 4)!
-        trieEdges = gpu.device.makeBuffer(bytes: edges, length: edges.count * 4)!
+        // Allocate both before replacing either, so a failure leaves the previous boost whole.
+        let newNodes = try GPU.check(gpu.device.makeBuffer(bytes: nodes, length: nodes.count * 4))
+        let newEdges = try GPU.check(gpu.device.makeBuffer(bytes: edges, length: edges.count * 4))
+        (trieNodes, trieEdges) = (newNodes, newEdges)
         boostParams = BoostParams(bonus: bonus, startGap: startGap, contGap: contGap, enabled: spellings.isEmpty ? 0 : 1)
     }
 
@@ -336,9 +338,14 @@ public final class Engine {
         let estimate = min(1 + Int(Double(audio.count) / 16000 * 5) + 4, maxSteps)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
+        var failure: (any Error)?  // a chunk that failed must fail the transcript, even if later chunks finished
         while encodedSteps < maxSteps && st[1] == 0 {
             if encodedSteps >= estimate {
-                while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
+                while inflight.count >= 2 {
+                    let finished = inflight.removeFirst()
+                    finished.waitUntilCompleted()
+                    if let error = finished.error { failure = failure ?? error }
+                }
                 if st[1] != 0 { break }
             }
             let n = min(encodedSteps < estimate ? min(8, estimate - encodedSteps) : 4, maxSteps - encodedSteps)
@@ -351,7 +358,7 @@ public final class Engine {
             encodedSteps += n
         }
         for c in inflight { c.waitUntilCompleted() }
-        if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
+        if let error = failure ?? cb.error ?? inflight.compactMap(\.error).first { throw error }
         let end = Date()
         timing.encoder = cb.gpuEndTime - cb.gpuStartTime  // GPU time of the encoder
         timing.decoder = end.timeIntervalSince(t1) - timing.encoder

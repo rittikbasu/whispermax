@@ -178,6 +178,13 @@ actor SpeechModelPackage {
                     verifiedBytes += file.bytes
                     continue
                 }
+                // A pack gaining a file keeps the ones it has: clone them (no new space on APFS) instead of downloading.
+                if let current = try fileURL(file, in: installation, createParents: false), try matches(file, at: current) {
+                    if try itemType(at: final) != nil { try manager.removeItem(at: final) }
+                    try manager.copyItem(at: current, to: final)
+                    verifiedBytes += file.bytes
+                    continue
+                }
                 let partial = try fileURL(file, in: partials, createParents: true)!
                 var offset = try size(at: partial) ?? 0
                 if offset == file.bytes, try matches(file, at: partial) {

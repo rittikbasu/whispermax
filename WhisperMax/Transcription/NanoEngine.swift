@@ -36,6 +36,8 @@ actor NanoEngine {
 
     func prepareNameBoost(terms: [String]) {
         guard !Task.isCancelled, let tokenizer else { return }
+        // Names are short. A pasted paragraph would take seconds to encode on the inference queue, so it isn't boosted.
+        let terms = terms.filter { $0.count <= 48 }
         if let boost, terms.elementsEqual(boost.terms, by: { $0.utf8.elementsEqual($1.utf8) }) { return }
         boost = (terms, tokenizer.spellings(for: terms))
     }
@@ -56,7 +58,9 @@ actor NanoEngine {
             NSLog("WhisperMax Nano retrying without name boost: %@", reason.rawValue)
             let retry = try engine.transcribeDictation(samples, nameBoost: [])
             try Task.checkCancellation()
-            return retry
+            // A pause can look like a cut-off; keep the boosted names unless the retry is clearly better.
+            return BoostRetryReason.prefersRetry(reason, boosted: text, retry: retry,
+                                                 audioSeconds: Double(samples.count) / 16_000) ? retry : text
         }
         return text
     }

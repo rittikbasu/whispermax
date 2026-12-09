@@ -28,4 +28,19 @@ public enum BoostRetryReason: String {
         }
         return nil
     }
+
+    /// The unboosted retry replaces the boosted text only if it fixes the problem: no loop, or clearly more words.
+    public static func prefersRetry(_ reason: Self, boosted: String, retry: String, audioSeconds: Double) -> Bool {
+        if detect(in: retry, audioSeconds: audioSeconds) == .repeatedRun { return false }
+        switch reason {
+        case .repeatedRun: return true
+        case .tooFewWords:
+            let before = wordCount(boosted), after = wordCount(retry)
+            return after >= before + max(3, before / 4)
+        }
+    }
+
+    private static func wordCount(_ text: String) -> Int {
+        wordPattern.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
 }

@@ -30,3 +30,17 @@ func flagsOnlySeverelyShortTranscriptsForLongAudio() {
     #expect(BoostRetryReason.detect(in: "…", audioSeconds: 30) == .tooFewWords)
     #expect(BoostRetryReason.detect(in: "…", audioSeconds: 1) == nil)
 }
+
+@Test
+func keepsBoostedNamesUnlessTheRetryIsClearlyBetter() {
+    // A pause made the boosted text look short; the retry only lost the name.
+    #expect(!BoostRetryReason.prefersRetry(.tooFewWords, boosted: "Run the model locally with Zorvane.",
+                                           retry: "Run the model locally with Zorvan.", audioSeconds: 20))
+    // The boost cut the dictation off; the retry has the rest.
+    #expect(BoostRetryReason.prefersRetry(.tooFewWords, boosted: "Send the",
+                                          retry: "Send the notes to the team before lunch.", audioSeconds: 20))
+    #expect(BoostRetryReason.prefersRetry(.repeatedRun, boosted: "Zorvane Zorvane Zorvane Zorvane Zorvane Zorvane",
+                                          retry: "Zorvane is ready.", audioSeconds: 3))
+    #expect(!BoostRetryReason.prefersRetry(.repeatedRun, boosted: "go go go go go go",
+                                           retry: "go go go go go go go", audioSeconds: 3))
+}

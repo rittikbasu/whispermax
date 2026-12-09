@@ -48,14 +48,21 @@ public final class GPU {
     func buffer(bytes count: Int) -> MTLBuffer {
         device.makeBuffer(length: max(count, 16), options: .storageModeShared)!
     }
+
+    /// A GPU allocation that can fail under memory pressure, as an error the app can recover from.
+    static func check<T>(_ value: T?) throws -> T {
+        guard let value else { throw EngineError.outOfMemory }
+        return value
+    }
 }
 
 public enum EngineError: LocalizedError {
-    case noGPU, needsMacOS26, missingKernels, missingModel(String), badModel(String)
+    case noGPU, needsMacOS26, missingKernels, missingModel(String), badModel(String), outOfMemory
 
     public var errorDescription: String? {
         switch self {
         case .noGPU: "No Metal GPU"
+        case .outOfMemory: "Not enough GPU memory for the speech model"
         case .needsMacOS26: "Cohere on Metal needs macOS 26 or later"
         case .missingKernels: "Kernels.metal is missing from the bundle"
         case let .missingModel(path): "No exported model at \(path) (run tools/export.py)"
