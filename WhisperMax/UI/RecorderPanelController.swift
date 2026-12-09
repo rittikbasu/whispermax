@@ -89,10 +89,23 @@ final class RecorderPanelController: NSObject {
         offscreen = false
         time = ProcessInfo.processInfo.systemUptime
 #endif
+        var placement: (screen: NSScreen?, branch: String, count: Int)?
+        var action = "present"
         if next != .hidden {
-            guard let geometry = destinationGeometry() ?? (panel.isVisible ? view.geometry : nil) else { return }
+            placement = offscreen ? nil : destinationScreen()
+            var geometry = placement?.screen.map(Self.geometry)
+#if DEBUG
+            if offscreen { geometry = offscreenDestination?() ?? view.geometry }
+#endif
+            if geometry == nil, let placement {
+                logPlacement("noDestination", placement, controller: controller)
+            }
+            guard let geometry = geometry ?? (panel.isVisible ? view.geometry : nil) else { return }
             view.geometry = geometry
-            if geometry.frame != panel.frame { panel.setFrame(geometry.frame, display: false) }
+            if geometry.frame != panel.frame {
+                if panel.isVisible { action = "reposition" }
+                panel.setFrame(geometry.frame, display: false)
+            }
         }
         clipboardTimer?.invalidate()
         clipboardTimer = nil
@@ -123,6 +136,9 @@ final class RecorderPanelController: NSObject {
             // Draw the prepared view on the very first submitted window frame.
             view.displayIfNeeded()
             panel.orderFrontRegardless()
+        }
+        if let placement, placement.screen != nil {
+            logPlacement(action, placement, controller: controller)
         }
         updatePointerMonitors(showAction: next.action != nil)
         if next != .hidden {
@@ -263,19 +279,27 @@ final class RecorderPanelController: NSObject {
     }
 #endif
 
-    private func destinationGeometry() -> RecorderPanelGeometry? {
-#if DEBUG
-        if isOffscreen { return offscreenDestination?() ?? view.geometry }
-#endif
-        guard let screen = destinationScreen() else { return nil }
-        return RecorderPanelGeometry(screen: screen.frame, safeTop: screen.safeAreaInsets.top,
-                                     left: screen.auxiliaryTopLeftArea, right: screen.auxiliaryTopRightArea)
+    private func logPlacement(_ action: String, _ placement: (screen: NSScreen?, branch: String, count: Int),
+                              controller: AppController) {
+        func id(_ screen: NSScreen?) -> UInt32? {
+            (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        }
+        controller.diagnostics.record("panel", id: controller.panelDictationID, [
+            "action": action, "phase": controller.phase.diagnosticName, "screenCount": placement.count,
+            "selectionBranch": placement.branch, "chosenScreenID": id(placement.screen),
+            "actualScreenID": id(panel.screen), "isVisible": panel.isVisible, "isOnActiveSpace": panel.isOnActiveSpace,
+        ])
     }
 
-    private func destinationScreen() -> NSScreen? {
+    private static func geometry(_ screen: NSScreen) -> RecorderPanelGeometry {
+        RecorderPanelGeometry(screen: screen.frame, safeTop: screen.safeAreaInsets.top,
+                              left: screen.auxiliaryTopLeftArea, right: screen.auxiliaryTopRightArea)
+    }
+
+    private func destinationScreen() -> (screen: NSScreen?, branch: String, count: Int) {
         let screens = NSScreen.screens
-        if screens.count < 2 { return screens.first }
-        if NSApp.isActive, let screen = NSApp.keyWindow?.screen { return screen }
+        if screens.count < 2 { return (screens.first, screens.isEmpty ? "noScreens" : "singleScreen", screens.count) }
+        if NSApp.isActive, let screen = NSApp.keyWindow?.screen { return (screen, "keyWindow", screens.count) }
         if let primary = screens.first, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]],
@@ -289,9 +313,10 @@ final class RecorderPanelController: NSObject {
                 let overlap = frame.intersection(screen.frame)
                 return (screen, overlap.isNull ? 0 : overlap.width * overlap.height)
             }
-            if let best = sizes.max(by: { $0.1 < $1.1 }), best.1 > 0 { return best.0 }
+            if let best = sizes.max(by: { $0.1 < $1.1 }), best.1 > 0 { return (best.0, "frontWindowOverlap", screens.count) }
         }
-        return screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let mouse = screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) { return (mouse, "pointer", screens.count) }
+        return (NSScreen.main, "mainScreen", screens.count)
     }
 
     static func appKitFrame(for quartz: CGRect, primary: CGRect) -> CGRect {

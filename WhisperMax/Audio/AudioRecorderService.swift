@@ -6,7 +6,7 @@ import Foundation
 final class AudioRecorderService: @unchecked Sendable {
     enum RecorderError: LocalizedError {
         case inputUnavailable(sampleRate: Double, channelCount: AVAudioChannelCount)
-        case engineStartFailed(String)
+        case engineStartFailed(operation: String, status: OSStatus? = nil)
         case couldNotStartRecording
 
         var errorDescription: String? {
@@ -20,15 +20,17 @@ final class AudioRecorderService: @unchecked Sendable {
             }
         }
 
-        var logDescription: String {
+        var operation: String {
             switch self {
-            case .inputUnavailable(let sampleRate, let channelCount):
-                return "input unavailable (sampleRate=\(sampleRate), channelCount=\(channelCount))"
-            case .engineStartFailed(let message):
-                return "engine start failed (\(message))"
-            case .couldNotStartRecording:
-                return "could not start recording"
+            case .inputUnavailable: "read input format"
+            case .engineStartFailed(let operation, _): operation
+            case .couldNotStartRecording: "wait for first frame"
             }
+        }
+
+        var underlying: NSError? {
+            guard case .engineStartFailed(_, let status?) = self else { return nil }
+            return NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
     }
 
@@ -78,11 +80,11 @@ final class AudioRecorderService: @unchecked Sendable {
             componentFlagsMask: 0
         )
         var newUnit: AudioUnit?
-        guard let component = AudioComponentFindNext(nil, &description),
-              AudioComponentInstanceNew(component, &newUnit) == noErr,
-              let unit = newUnit else {
-            throw RecorderError.engineStartFailed("input audio unit unavailable")
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            throw RecorderError.engineStartFailed(operation: "find input audio unit")
         }
+        try Self.check(AudioComponentInstanceNew(component, &newUnit), "create input audio unit")
+        guard let unit = newUnit else { throw RecorderError.engineStartFailed(operation: "create input audio unit") }
         self.unit = unit
         var started = false
         defer {
@@ -126,7 +128,7 @@ final class AudioRecorderService: @unchecked Sendable {
         } else {
             let targetFormat = AVAudioFormat(standardFormatWithSampleRate: Self.targetSampleRate, channels: 1)!
             guard let resampler = AVAudioConverter(from: monoFormat, to: targetFormat) else {
-                throw RecorderError.engineStartFailed("could not create sample rate converter")
+                throw RecorderError.engineStartFailed(operation: "create sample rate converter")
             }
             resampler.sampleRateConverterQuality = AVAudioQuality.max.rawValue
             converter = resampler
@@ -252,7 +254,7 @@ final class AudioRecorderService: @unchecked Sendable {
 
     private static func check(_ status: OSStatus, _ step: String) throws {
         guard status == noErr else {
-            throw RecorderError.engineStartFailed("\(step) (\(status))")
+            throw RecorderError.engineStartFailed(operation: step, status: status)
         }
     }
 

@@ -47,6 +47,7 @@ final class AudioInputDeviceService {
     private let preferenceStore = AudioInputPreferenceStore()
     private let isOffscreen: Bool
     private var preferencesLoaded = false
+    @ObservationIgnored var routeDidChange: ((String) -> Void)?
     @ObservationIgnored private lazy var deviceListeners = AudioInputDeviceListeners { @Sendable [weak self] in
         Task { @MainActor [weak self] in self?.refresh() }
     }
@@ -60,6 +61,23 @@ final class AudioInputDeviceService {
         return nil
     }
     var effectiveInput: AudioInputDevice? { recordingInputOverride ?? defaultInput }
+    var selectedBy: String {
+        if resolvedPinnedInput != nil { return "pinned" }
+        if builtInFallback != nil { return "builtInFallback" }
+        return defaultInput == nil ? "unavailable" : "systemDefault"
+    }
+    var selectedTransport: String? {
+        guard let type = effectiveInput?.transportType else { return nil }
+        switch type {
+        case kAudioDeviceTransportTypeBuiltIn: return "builtIn"
+        case kAudioDeviceTransportTypeBluetooth: return "bluetooth"
+        case kAudioDeviceTransportTypeBluetoothLE: return "bluetoothLE"
+        case kAudioDeviceTransportTypeUSB: return "usb"
+        case kAudioDeviceTransportTypeVirtual: return "virtual"
+        case kAudioDeviceTransportTypeAggregate: return "aggregate"
+        default: return "other"
+        }
+    }
     var usesBuiltInInputFallback: Bool { resolvedPinnedInput == nil && builtInFallback != nil }
 
     private var defaultInput: AudioInputDevice? { devices.first { $0.audioObjectID == snapshot.defaultDeviceID } }
@@ -81,7 +99,12 @@ final class AudioInputDeviceService {
 
     func refresh() {
         guard !isOffscreen else { return }
+        let previous = effectiveInput
+        let selection = selectedBy
         snapshot = (try? readSnapshot()) ?? AudioInputDeviceSnapshot(devices: [], defaultDeviceID: kAudioObjectUnknown)
+        if previous?.id != effectiveInput?.id || previous?.transportType != effectiveInput?.transportType || selection != selectedBy {
+            routeDidChange?("devicesChanged")
+        }
     }
 
     func prepareForRecording() -> AudioObjectID? {
@@ -97,6 +120,7 @@ final class AudioInputDeviceService {
         guard (preferencesLoaded || isOffscreen), preference != newValue else { return }
         preference = newValue
         if !isOffscreen { preferenceStore.save(newValue) }
+        routeDidChange?("preferenceChanged")
     }
 
 #if DEBUG

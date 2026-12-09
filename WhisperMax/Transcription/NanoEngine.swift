@@ -13,6 +13,7 @@ actor NanoEngine {
     private let modelURL: URL
     private var engine: CohereMetal.Engine?
     private var tokenizer: NameBoostTokenizer?
+    private var lastInferenceEnd: ContinuousClock.Instant?
     private var boost: (terms: [String], spellings: [[Int]])?
 
     init(modelURL: URL) { self.modelURL = modelURL }
@@ -38,7 +39,8 @@ actor NanoEngine {
         boost = (terms, tokenizer.spellings(for: terms))
     }
 
-    func transcribe(samples: [Float], terms: [String]) throws -> String {
+    func transcribe(samples: [Float], terms: [String], diagnostics: Diagnostics,
+                    id: UUID, source: String, modelWaitMs: Int) throws -> String {
         try Task.checkCancellation()
         guard let engine else { throw Failure.notPrepared }
         guard !samples.isEmpty else { return "" }
@@ -46,18 +48,32 @@ actor NanoEngine {
         prepareNameBoost(terms: terms)
         try Task.checkCancellation()
         let spellings = boost?.spellings ?? []
-        let text = try engine.transcribeDictation(samples, nameBoost: spellings)
-        // In-flight Metal work can't be interrupted. A cancelled dictation must discard the result.
+        let start = ContinuousClock.now
+        diagnostics.record("transcriptionStarted", id: id, [
+            "source": source, "modelWaitMs": modelWaitMs,
+            "msSinceLastTranscription": lastInferenceEnd.map { Int($0.duration(to: start) / .milliseconds(1)) },
+        ])
+        func infer(_ spellings: [[Int]]) throws -> String {
+            defer { lastInferenceEnd = .now }
+            return try engine.transcribeDictation(samples, nameBoost: spellings)
+        }
+        var text = try infer(spellings)
+        // In-flight inference can't be interrupted. A cancelled dictation must discard the result.
         try Task.checkCancellation()
+        var usedRetry = false
         if !spellings.isEmpty,
            let reason = BoostRetryReason.detect(in: text, audioSeconds: Double(samples.count) / 16_000) {
-            NSLog("WhisperMax Nano retrying without name boost: %@", reason.rawValue)
-            let retry = try engine.transcribeDictation(samples, nameBoost: [])
+            diagnostics.record("boostRetry", id: id, ["reason": reason.rawValue])
+            let retry = try infer([])
             try Task.checkCancellation()
             // A pause can look like a cut-off; keep the boosted names unless the retry is clearly better.
-            return BoostRetryReason.prefersRetry(reason, boosted: text, retry: retry,
-                                                 audioSeconds: Double(samples.count) / 16_000) ? retry : text
+            usedRetry = BoostRetryReason.prefersRetry(reason, boosted: text, retry: retry,
+                                                     audioSeconds: Double(samples.count) / 16_000)
+            if usedRetry { text = retry }
         }
+        diagnostics.record("transcribed", id: id, [
+            "transcriptionMs": Int(start.duration(to: .now) / .milliseconds(1)), "usedRetry": usedRetry,
+        ])
         return text
     }
 

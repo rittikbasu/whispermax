@@ -9,11 +9,14 @@ struct SettingsPage: View {
     @State private var loginStatus: SMAppService.Status = .notRegistered
     @State private var loginChangeFailed = false
     @State private var confirmClear = false
+    @State private var diagnosticsFeedback: String?
+    @State private var copyingDiagnostics = false
     @State private var shortcutMonitor: Any?
     @State private var candidate: UInt16?
     @ScaledMetric(relativeTo: .body) private var bodySize = WindowStyle.bodySize
     @ScaledMetric(relativeTo: .caption) private var smallSize: CGFloat = 12
     var renderLogin: Bool?
+    var renderDiagnosticsCopied = false
     var update: (version: String, restart: () -> Void)?
     var updates: AppUpdateController?
 
@@ -96,6 +99,7 @@ struct SettingsPage: View {
                             .disabled(!updates.canCheckForUpdates)
                     }
                 }
+                copyDiagnosticsButton
             }
             .frame(maxWidth: WindowStyle.width)
             .padding(.horizontal, 24)
@@ -121,6 +125,48 @@ struct SettingsPage: View {
             if controller.isRecordingShortcut { stopShortcutRecording() }
         }
         .onDisappear(perform: stopShortcutRecording)
+    }
+
+    private static let copiedDiagnostics = "Copied — app names and timings only"
+
+    private var copyDiagnosticsButton: some View {
+        Button(action: copyDiagnostics) {
+            Text(Self.copiedDiagnostics)
+                .hidden()
+                .overlay(alignment: .leading) {
+                    Text(renderDiagnosticsCopied ? Self.copiedDiagnostics : diagnosticsFeedback ?? "Copy diagnostics")
+                }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(WindowStyle.tertiary)
+        .font(.system(size: smallSize))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel("Copy diagnostics")
+        .help("Copies the last day of app events for a bug report. Includes app names and timings, never what you said.")
+    }
+
+    private func copyDiagnostics() {
+        guard !copyingDiagnostics else { return }
+        copyingDiagnostics = true
+        Task {
+            let feedback: String
+            switch await controller.diagnostics.export() {
+            case .rows(let report):
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(report, forType: .string)
+                feedback = Self.copiedDiagnostics
+            case .empty: feedback = "Nothing to copy yet"
+            case .unreadable: feedback = "Couldn't read diagnostics"
+            }
+            diagnosticsFeedback = feedback
+            if let app = NSApp {
+                NSAccessibility.post(element: app, notification: .announcementRequested,
+                                     userInfo: [.announcement: feedback, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
+            try? await Task.sleep(for: .seconds(2))
+            diagnosticsFeedback = nil
+            copyingDiagnostics = false
+        }
     }
 
     private var shortcutDetail: String {

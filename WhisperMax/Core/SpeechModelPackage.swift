@@ -56,8 +56,10 @@ actor SpeechModelPackage {
         self.availableBytes = availableBytes
     }
 
+    static let nanoRevision = "45c51eda8f0392acba1f3c0859a14983bc7a3aaf"
+
     static func nanoPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
-        let revision = "45c51eda8f0392acba1f3c0859a14983bc7a3aaf"
+        let revision = nanoRevision
         guard let inventory = Bundle.main.url(forResource: "NanoPublicFiles", withExtension: "json") else {
             throw Failure.inventory
         }
@@ -146,7 +148,8 @@ actor SpeechModelPackage {
                 Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec)]
     }
 
-    func install(progress: @escaping @Sendable (Progress) -> Void) async throws -> URL {
+    func install(onFailure: @Sendable (Error, Failure) -> Void = { _, _ in },
+                 progress: @escaping @Sendable (Progress) -> Void) async throws -> URL {
         do {
             if let installed = try verifiedInstallation() { return installed }
             try ensureDirectory(directory.deletingLastPathComponent(), createParents: true)
@@ -235,9 +238,10 @@ actor SpeechModelPackage {
             return installation
         } catch {
             try Task.checkCancellation()
-            if let failure = error as? Failure { throw failure }
-            if error is URLError { throw Failure.interrupted }
-            throw Self.isOutOfSpace(error) ? Failure.notEnoughSpace : Failure.storage
+            let failure = (error as? Failure)
+                ?? (error is URLError ? .interrupted : Self.isOutOfSpace(error) ? .notEnoughSpace : .storage)
+            onFailure(error, failure)
+            throw failure
         }
     }
 

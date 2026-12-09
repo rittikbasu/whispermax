@@ -115,8 +115,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return image
     }
 
-    @objc private func toggle() { Task { await controller.toggleRecording() } }
-    @objc private func pasteLast() { controller.pasteLastTranscript() }
+    @objc private func toggle() { Task { await controller.toggleRecording(source: "menuBar") } }
+    @objc private func pasteLast() { controller.pasteLastTranscript(source: "menuBar") }
     @objc private func undoLearned() { controller.undoLearnedCorrection() }
     @objc private func copyRecovery() { controller.copyRecorderRecovery() }
     @objc private func openMainWindow() { openWindow?(false) }

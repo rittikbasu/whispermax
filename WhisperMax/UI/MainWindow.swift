@@ -9,6 +9,7 @@ struct MainWindow: View {
     var scene = HistoryScene()
     var openDictionaryEntry: UUID?
     var renderLogin: Bool?
+    var renderDiagnosticsCopied = false
     var renderUpdate: (version: String, restart: () -> Void)?
     var updates: AppUpdateController?
     @State var query = ""
@@ -210,7 +211,7 @@ struct MainWindow: View {
             .accessibilityHidden(backgroundHidden)
 
             if settings {
-                SettingsPage(renderLogin: renderLogin, update: renderUpdate, updates: updates)
+                SettingsPage(renderLogin: renderLogin, renderDiagnosticsCopied: renderDiagnosticsCopied, update: renderUpdate, updates: updates)
             } else if let results {
                 HistoryPage(now: fixedDate ?? today, scene: scene, correction: $historyCorrection, results: results,
                             awaitingSearch: results.request != request)

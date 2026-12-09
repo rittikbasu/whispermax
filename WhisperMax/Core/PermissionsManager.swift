@@ -3,7 +3,7 @@ import AVFoundation
 import ApplicationServices
 import Observation
 
-enum MicrophonePermissionState: Equatable {
+enum MicrophonePermissionState: String {
     case notDetermined
     case authorized
     case needsSettings
@@ -65,10 +65,14 @@ final class PermissionsManager {
     func authorizeRecording() async -> Bool {
         guard !isOffscreen else { return microphoneGranted }
         let state = currentMicrophonePermission
+        let microphone: MicrophonePermissionState
         if state == .notDetermined {
-            microphonePermissionState = await requestMicrophoneAccess() ? .authorized : .needsSettings
+            microphone = await requestMicrophoneAccess() ? .authorized : .needsSettings
         } else {
-            microphonePermissionState = state
+            microphone = state
+        }
+        if microphonePermissionState != microphone {
+            update(microphone: microphone, accessibility: accessibilityGranted)
         }
         return microphoneGranted
     }
