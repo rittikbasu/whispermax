@@ -22,7 +22,7 @@ final class TextInsertionService {
     }
 
     private static let nonTextRoles: Set<String> = [
-        "AXList", "AXOutline", "AXTable", "AXBrowser", "AXButton", "AXImage", "AXRow", "AXCell",
+        "AXList", "AXOutline", "AXTable", "AXBrowser", "AXButton", "AXLink", "AXImage", "AXRow", "AXCell",
         "AXMenu", "AXMenuBar", "AXCheckBox", "AXRadioButton", "AXSlider", "AXIncrementor", "AXScrollBar", "AXToolbar",
     ]
     private let pasteboard: NSPasteboard?
