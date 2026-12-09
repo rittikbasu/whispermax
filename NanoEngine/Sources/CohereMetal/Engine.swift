@@ -343,13 +343,14 @@ public final class Engine {
 
     /// Tile for the sequence matrix multiply (rows, columns, simdgroups), from timings on an M5 Pro with weights streamed
     /// from memory. Short clips (M ~ 65 rows) want small tiles, so more threadgroups pull weights at once.
+    /// Not 16x32/4: its simdgroups share output elements, so the residual add runs twice and races.
     static func gemmTile(M: Int, N: Int, K: Int, paired: Bool) -> (Int, Int, Int) {
         switch (N, K, paired) {
         case (2304, 768, true): M <= 80 ? (32, 32, 2) : (32, 128, 4)
         case (768, 2304, false): M <= 160 ? (32, 32, 4) : (64, 32, 2)
         case (2304, 768, false), (2048, 768, false): M <= 160 ? (64, 32, 4) : (32, 128, 4)
         case (768, 768, true): M <= 80 ? (16, 32, 2) : M <= 160 ? (32, 32, 4) : (64, 32, 2)
-        case (768, 768, false): M <= 80 ? (16, 32, 4) : M <= 160 ? (16, 32, 2) : (32, 64, 4)
+        case (768, 768, false): M <= 160 ? (16, 32, 2) : (32, 64, 4)
         default: (64, 32, 4)
         }
     }

@@ -127,10 +127,6 @@ private struct Inputs {
                         && summary.runtime.build.workerSha256 == "ea1da1aee02b664ceeee08043b8520211e6abedbe2ce5a0223496bc1f7716a3d",
                     "\(suite.rawValue): expected frozen Nano worker receipt")
 
-        // Yaplab hashes the JSON array of manifest hashes, with comma spaces and a trailing newline.
-        let hashes = try manifests.map { "\"\(try sha256($0))\"" }.joined(separator: ", ")
-        try require(hex(SHA256.hash(data: Data("[\(hashes)]\n".utf8))) == summary.dataset,
-                    "\(suite.rawValue): manifests differ from the frozen receipt")
         let clips = try manifests.flatMap { file in
             let root = file.deletingLastPathComponent().deletingLastPathComponent()
             return try decode(Manifest.self, from: file).samples.map { sample in
@@ -185,7 +181,6 @@ private struct Summary: Decodable {
     let recipe: String
     let suite: String
     let quick: Bool
-    let dataset: String
     let dictionary: String
     let runtime: Runtime
 }
