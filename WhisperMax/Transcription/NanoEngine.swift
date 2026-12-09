@@ -1,5 +1,6 @@
 import CohereMetal
 import Dispatch
+import Engine
 import Foundation
 import Metal
 
@@ -46,9 +47,17 @@ actor NanoEngine {
         // The edit task usually fills this cache first. Use the request's own terms if it raced an edit.
         prepareNameBoost(terms: terms)
         try Task.checkCancellation()
-        let text = try engine.transcribeDictation(samples, nameBoost: boost?.spellings ?? [])
+        let spellings = boost?.spellings ?? []
+        let text = try engine.transcribeDictation(samples, nameBoost: spellings)
         // In-flight Metal work can't be interrupted. A cancelled dictation must discard the result.
         try Task.checkCancellation()
+        if !spellings.isEmpty,
+           let reason = BoostRetryReason.detect(in: text, audioSeconds: Double(samples.count) / 16_000) {
+            NSLog("WhisperMax Nano retrying without name boost: %@", reason.rawValue)
+            let retry = try engine.transcribeDictation(samples, nameBoost: [])
+            try Task.checkCancellation()
+            return retry
+        }
         return text
     }
 

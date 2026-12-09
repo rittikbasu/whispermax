@@ -1,5 +1,6 @@
 import CohereMetal
 import CryptoKit
+import Engine
 import FluidAudio
 import Foundation
 import Tokenizers
@@ -68,6 +69,8 @@ final class GoldenTranscriptTests: XCTestCase {
             let actual: String
             if let spellings {
                 actual = try engine.transcribeDictation(samples, nameBoost: spellings)
+                try require(BoostRetryReason.detect(in: actual, audioSeconds: Double(samples.count) / 16_000) == nil,
+                            "\(label): the app would discard the boosted transcript")
             } else {
                 if samples.count < 16_000 {
                     samples += Array(repeating: 0, count: 16_000 - samples.count)
