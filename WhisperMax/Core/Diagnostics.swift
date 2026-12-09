@@ -88,7 +88,7 @@ final class Diagnostics: Sendable {
                 let start = now.addingTimeInterval(-86_400).formatted(Self.timestamp)
                 let end = now.formatted(Self.timestamp)
                 let header = Self.metadata.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n")
-                let window = "\(header)\nRequested window (last 24 hours): \(start) to \(end)"
+                let window = "WhisperMax diagnostics: app names and timings, never what was said.\n\(header)\nRequested window (last 24 hours): \(start) to \(end)"
                 do {
                     let content = try String(contentsOf: self.file, encoding: .utf8)
                     var first: String?, last: String?

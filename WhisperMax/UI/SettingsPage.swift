@@ -60,8 +60,7 @@ struct SettingsPage: View {
                     .padding(.trailing, -6)
                 }
                 Button("Clear history…") { confirmClear = true }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(WindowStyle.tertiary)
+                    .buttonStyle(QuietLinkStyle())
                     .font(.system(size: smallSize))
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -127,22 +126,22 @@ struct SettingsPage: View {
         .onDisappear(perform: stopShortcutRecording)
     }
 
-    private static let copiedDiagnostics = "Copied — app names and timings only"
+    private static let copiedDiagnostics = "Copied"
 
     private var copyDiagnosticsButton: some View {
         Button(action: copyDiagnostics) {
-            Text(Self.copiedDiagnostics)
+            // The longest label holds the width, so the result text swaps in place without shifting anything.
+            Text("Nothing to copy yet")
                 .hidden()
                 .overlay(alignment: .leading) {
                     Text(renderDiagnosticsCopied ? Self.copiedDiagnostics : diagnosticsFeedback ?? "Copy diagnostics")
                 }
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(WindowStyle.tertiary)
+        .buttonStyle(QuietLinkStyle())
         .font(.system(size: smallSize))
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityLabel("Copy diagnostics")
-        .help("Copies the last day of app events for a bug report. Includes app names and timings, never what you said.")
+        .help("For bug reports: app names and timings from the last day, never what you said.")
     }
 
     private func copyDiagnostics() {
@@ -156,7 +155,7 @@ struct SettingsPage: View {
                 NSPasteboard.general.setString(report, forType: .string)
                 feedback = Self.copiedDiagnostics
             case .empty: feedback = "Nothing to copy yet"
-            case .unreadable: feedback = "Couldn't read diagnostics"
+            case .unreadable: feedback = "Couldn't copy"
             }
             diagnosticsFeedback = feedback
             if let app = NSApp {
@@ -316,5 +315,22 @@ struct ShortcutKeycaps: View {
         }
         .fixedSize()
         .accessibilityHidden(true)
+    }
+}
+
+/// Quiet text actions: tertiary at rest, brighter on hover or press, like the window's tabs.
+private struct QuietLinkStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration) }
+
+    private struct Label: View {
+        let configuration: Configuration
+        @State private var hovered = false
+
+        var body: some View {
+            configuration.label
+                .foregroundStyle(hovered || configuration.isPressed ? WindowStyle.primary : WindowStyle.tertiary)
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
+        }
     }
 }
