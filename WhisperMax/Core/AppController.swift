@@ -127,11 +127,11 @@ final class AppController {
     )
     private let insertionService: TextInsertionService
 
-    private var transcriptionEngine: FluidSpeechProEngine?
+    private var transcriptionEngine: NanoEngine? {
+        didSet { prepareNameBoost() }
+    }
+    @ObservationIgnored private var nameBoostPreparation: Task<Void, Never>?
     private var modelPreparationTask: Task<Void, Never>?
-    @ObservationIgnored private var vocabularyPreparationTask: Task<Void, Never>?
-    @ObservationIgnored private var vocabularyModelReady = false
-    @ObservationIgnored private var vocabularyAttemptedAt: ContinuousClock.Instant?
     private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationPasteDispatched = false
     @ObservationIgnored private var startQueued = false
@@ -164,7 +164,7 @@ final class AppController {
     var shortcutScopeDidChange: (() -> Void)?
 
     var modelSetup: ModelSetup = .idle
-    private(set) var modelDownload: FluidSpeechProModelPackage.Progress?
+    private(set) var modelDownload: SpeechModelPackage.Progress?
     private(set) var modelFailure: String?
     private(set) var waitingForModel = false {
         didSet { if oldValue != waitingForModel { phaseDidChange?(phase) } }
@@ -234,13 +234,15 @@ final class AppController {
     }
 
     var dailyTotals: [String: DailyTotal] = [:]
-    var wordDictionary: [WordDictionaryEntry] = []
+    var wordDictionary: [WordDictionaryEntry] = [] {
+        didSet { prepareNameBoost() }
+    }
     private(set) var learnedNotice: CorrectionLearning.Learned? {
         didSet { phaseDidChange?(phase) }
     }
     var canUndoLearnedCorrection: Bool { learnedNotice != nil && phase == .ready }
     var statusText: String = "Ready when you are"
-    private let modelDisplayName = "Fluid Speech Pro"
+    let modelDisplayName = "Nano"
     private(set) var historyRetention: HistoryRetention = .forever
     private(set) var historyStorageMessage: String?
     private(set) var historyRetryMessage: String?
@@ -390,9 +392,6 @@ final class AppController {
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
-        prepareVocabularyModel()
-        let engine = transcriptionEngine
-        let dictionary = wordDictionary
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -407,19 +406,8 @@ final class AppController {
                     Task { await self.startRecording() }
                 }
             }
-            let hintSetup = engine.map { engine in
-                Task.detached(priority: .userInitiated) {
-                    await engine.warmUpIfIdle()
-                    let vocabulary = dictionaryBoostTerms(from: dictionary)
-                    guard !Task.isCancelled else { return }
-                    await engine.prepareHints(vocabulary: vocabulary)
-                }
-            }
-            let pipeline = makeDictation(stop: stop, trialTarget: trialTarget, hintSetup: hintSetup)
+            let pipeline = makeDictation(stop: stop, trialTarget: trialTarget)
             await finishDictation(pipeline, until: stop, isTrial: trialTarget != nil)
-            hintSetup?.cancel()
-            await hintSetup?.value
-            await engine?.cancelHints()
         }
     }
 
@@ -502,15 +490,13 @@ final class AppController {
     }
 
     private func makeDictation(stop: StopSignal? = nil,
-                               trialTarget: (() -> NSTextView?)? = nil,
-                               hintSetup: Task<Void, Never>? = nil) -> Dictation<TextInsertionService.Result> {
+                               trialTarget: (() -> NSTextView?)? = nil) -> Dictation<TextInsertionService.Result> {
         let id = UUID()
         let privacyEpoch = recordingPrivacyEpoch
         let keptAtStart = historyRetention != .never
         let canSend: (() -> Bool)? = trialTarget == nil ? { self.permissions.isAccessibilityTrusted } : nil
         var audioSeconds = 0.0
         var transcriptionMs = 0
-        var hints = FluidSpeechProEngine.HintMetrics()
         return Dictation(
             record: { signal in
 #if DEBUG
@@ -524,10 +510,10 @@ final class AppController {
             },
             transcribe: { samples in
                 do {
-                    let hintAt = ContinuousClock.now + .seconds(2)
+                    let showWaitAt = ContinuousClock.now + .seconds(2)
                     defer { self.waitingForModel = false }
                     while self.modelPreparationTask != nil {
-                        if ContinuousClock.now > hintAt { self.waitingForModel = true }
+                        if ContinuousClock.now > showWaitAt { self.waitingForModel = true }
                         try await Task.sleep(for: .milliseconds(50))
                     }
                 }
@@ -535,14 +521,12 @@ final class AppController {
                 if self.modelSetup == .ready, let speech = self.trialSpeechFixture { return try await speech() }
 #endif
                 guard let engine = self.transcriptionEngine else { throw RecorderIssue.modelUnavailable }
-                await hintSetup?.value
                 try Task.checkCancellation()
                 audioSeconds = Double(samples.count) / AudioRecorderService.targetSampleRate
                 let start = ContinuousClock.now
-                let output = try await engine.transcribe(samples: samples)
+                let text = try await engine.transcribe(samples: samples, terms: self.wordDictionary.map(\.text))
                 transcriptionMs = Int(start.duration(to: .now) / .milliseconds(1))
-                hints = output.hints
-                return output.text
+                return text
             },
             polish: { polish($0, dictionary: self.wordDictionary) },
             insert: {
@@ -552,7 +536,6 @@ final class AppController {
                     return try await self.insertionService.insert($0, dictionary: self.wordDictionary,
                         log: self.libraryDirectory == ModelLocator.appSupportDirectory,
                         timing: (audioSeconds, transcriptionMs, stop?.firedAt, stop == nil ? nil : self.micStartMs),
-                        hints: hints,
                         mayPaste: canSend,
                         localEditor: trialTarget, onPasteDispatched: {
                         if let stop, self.stopSignal === stop { self.dictationPasteDispatched = true }
@@ -597,6 +580,14 @@ final class AppController {
     private static func hasAudibleSamples(_ samples: [Float]) -> Bool {
         // Skip samples that could not produce a nonzero value in the retained PCM recording.
         samples.contains { $0.isFinite && abs($0) >= 1.0 / 32_768 }
+    }
+
+    private func prepareNameBoost() {
+        nameBoostPreparation?.cancel()
+        nameBoostPreparation = transcriptionEngine.map { engine in
+            let terms = wordDictionary.map(\.text)
+            return Task { await engine.prepareNameBoost(terms: terms) }
+        }
     }
 
     private func loadDictionary() -> Bool {
@@ -1017,26 +1008,18 @@ final class AppController {
             retryHistoryCleanup()
             return
         }
-        let recognize: ([Float]) async throws -> String
-        let dictionary = wordDictionary
-        // A retry hears the same hints as live dictation, so the same audio gives the same text.
-        func hinted(_ engine: FluidSpeechProEngine) -> ([Float]) async throws -> String {
-            { samples in
-                await engine.prepareHints(vocabulary: dictionaryBoostTerms(from: dictionary))
-                return try await engine.transcribe(samples: samples).text
-            }
+        let recognize: (([Float]) async throws -> String)? = transcriptionEngine.map { engine in
+            { samples in try await engine.transcribe(samples: samples, terms: self.wordDictionary.map(\.text)) }
         }
 #if DEBUG
-        if let retryRecognitionFixture { recognize = retryRecognitionFixture }
-        else if let engine = transcriptionEngine { recognize = hinted(engine) }
-        else { recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."; return }
+        let speech = retryRecognitionFixture ?? recognize
 #else
-        guard let engine = transcriptionEngine else {
+        let speech = recognize
+#endif
+        guard let speech else {
             recognitionRecoveryMessage = "The speech model isn’t ready. Try again when it’s ready."
             return
         }
-        recognize = hinted(engine)
-#endif
         retryingRecording = recording.id
         let isTrial = !onboarding.isComplete
         var trialTarget: (() -> NSTextView?)?
@@ -1062,7 +1045,7 @@ final class AppController {
             do {
                 try Task.checkCancellation()
                 let samples = try Self.readRecognitionSamples(at: url)
-                let text = polish(try await recognize(samples), dictionary: self.wordDictionary)
+                let text = polish(try await speech(samples), dictionary: self.wordDictionary)
                 try Task.checkCancellation()
                 guard self.library.recognitionRecordingURL(recording) != nil else { return }
                 guard !text.isEmpty else {
@@ -1260,11 +1243,11 @@ final class AppController {
         }
     }
 
-    private func warmModel(at url: URL) async throws -> FluidSpeechProEngine {
-        let engine = FluidSpeechProEngine(modelURL: url)
+    private func warmModel(at url: URL) async throws -> NanoEngine {
+        let engine = NanoEngine(modelURL: url)
         let startedAt = ContinuousClock.now
         do {
-            try await engine.prepare()
+            try await engine.prepare(terms: wordDictionary.map(\.text))
             try Task.checkCancellation()
         } catch {
             await engine.shutdown()
@@ -1277,17 +1260,17 @@ final class AppController {
     private func prepareInitialModel() async throws {
         transcriptionEngine = try await ModelLocator.prepareModel(
             in: ModelLocator.modelsDirectory,
-            verify: { try await FluidSpeechProModelPackage.publicPack(in: $0).verifiedInstallation(quick: true) },
+            verify: { try await SpeechModelPackage.nanoPack(in: $0).verifiedInstallation(quick: true) },
             warm: { try await self.warmModel(at: $0) },
             downloadAndWarm: {
-                let package = try FluidSpeechProModelPackage.publicPack(in: $0)
+                let package = try SpeechModelPackage.nanoPack(in: $0)
                 return try await self.warmModel(at: self.downloadModel(package))
             }
         )
     }
 
-    private func downloadModel(_ package: FluidSpeechProModelPackage) async throws -> URL {
-        let (updates, progress) = AsyncStream<FluidSpeechProModelPackage.Progress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private func downloadModel(_ package: SpeechModelPackage) async throws -> URL {
+        let (updates, progress) = AsyncStream<SpeechModelPackage.Progress>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let display = Task { @MainActor [weak self] in
             for await update in updates {
                 guard !Task.isCancelled else { return }
@@ -1304,7 +1287,7 @@ final class AppController {
 
     private func setModelFailure(_ error: Error) {
         let terminal = (error as? ModelLocator.ModelPreparationFailure)?.terminal ?? error
-        let failure = terminal as? FluidSpeechProModelPackage.Failure
+        let failure = terminal as? SpeechModelPackage.Failure
         modelFailure = failure?.errorDescription ?? "Couldn’t prepare the speech model. Try again."
         NSLog("WhisperMax could not prepare the speech model: %@", error.localizedDescription)
     }
@@ -1320,7 +1303,7 @@ final class AppController {
     var trialSpeechFixture: (() async throws -> String)?
     var retryRecognitionFixture: (([Float]) async throws -> String)?
     func waitForRecognitionRetryFixture() async { await recognitionRetryTask?.value }
-    var prepareModelFixture: (@MainActor ((FluidSpeechProModelPackage.Progress) -> Void) async throws -> Bool)?
+    var prepareModelFixture: (@MainActor ((SpeechModelPackage.Progress) -> Void) async throws -> Bool)?
 #endif
 
     private func startModelPreparation() {
@@ -1352,7 +1335,6 @@ final class AppController {
 #endif
                 guard !Task.isCancelled else { return }
                 modelSetup = prepared ? .ready : .missing
-                if prepared { prepareVocabularyModel() }
             } catch {
                 guard !Task.isCancelled else { return }
                 modelSetup = .failed
@@ -1361,33 +1343,8 @@ final class AppController {
         }
     }
 
-    // Dictionary hints are optional. A failed delivery tries again at a dictation ten minutes later.
-    private func prepareVocabularyModel() {
-        guard !vocabularyModelReady, vocabularyPreparationTask == nil, !shuttingDown,
-              vocabularyAttemptedAt.map({ $0.duration(to: .now) > .seconds(600) }) ?? true,
-              let engine = transcriptionEngine else { return }
-        vocabularyAttemptedAt = .now
-        let directory = ModelLocator.deliveryDirectory(in: ModelLocator.modelsDirectory)
-        let delivery = Task.detached(priority: .background) {
-            do {
-                let package = try FluidSpeechProModelPackage.vocabularyPack(in: directory)
-                if let url = try await package.verifiedInstallation(quick: true),
-                   (try? await engine.warmVocabularyModel(at: url)) != nil { return true }
-                // A pack that won't load gets the full check, and a fresh copy if that fails.
-                try await engine.warmVocabularyModel(at: package.install { _ in })
-                return true
-            } catch { return false }
-        }
-        vocabularyPreparationTask = Task { @MainActor [weak self] in
-            let ready = await withTaskCancellationHandler { await delivery.value } onCancel: { delivery.cancel() }
-            self?.vocabularyModelReady = ready
-            self?.vocabularyPreparationTask = nil
-        }
-    }
-
     func beginShutdown() {
         shuttingDown = true
-        vocabularyPreparationTask?.cancel()
         insertionService.beginShutdown()
         if !dictationPasteDispatched { cancelRecording() }
     }

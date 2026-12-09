@@ -34,11 +34,11 @@ whispermax is my attempt at the sharper version of this product:
 ## what it does
 
 - records locally on macos with a global hotkey
-- transcribes English on-device with Fluid Speech Pro on Apple's Neural Engine
+- transcribes English on-device with Nano on the Mac’s GPU
 - inserts text into the focused app
 - copies to the clipboard when there is no text field to paste into
 - keeps a simple local transcript history
-- includes a local dictionary that preserves preferred capitalization for recognized terms
+- includes a local dictionary that helps the speech model recognize preferred terms and preserves their capitalization
 - stays lightweight and focused instead of trying to be an everything app
 
 ## why whispermax exists
@@ -64,7 +64,7 @@ Download the latest DMG, open it, drag `whispermax.app` into `Applications`, and
 
 The ZIP is also available on the release page. If your installed version offers **Check for updates…**, use it from Settings. If your copy cannot update in place, quit it and replace `whispermax.app` in Applications with the new app.
 
-The Fluid Speech Pro Trial uses its own storage and preferences.
+The Debug app uses its own storage and preferences.
 
 ### build from source
 
@@ -103,17 +103,17 @@ The dev script installs the isolated Debug app as `~/Applications/whispermax-flu
 
 on first launch, whispermax walks you through three things:
 
-1. download and prepare the approximately 652 MB Fluid Speech Pro model
+1. download and prepare the approximately 888 MB Nano model
 2. permissions
 3. hotkey setup
 
-After an update, WhisperMax may need to download the new model. It leaves any old Whisper model on disk. Core ML prepares the model locally; the initial download needs an internet connection, and dictation works offline after setup.
+After an update, WhisperMax may need to download the new model. It leaves existing model files on disk. The initial download needs an internet connection; dictation works offline after setup.
 
-[Fluid Speech Pro Core ML](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml) is by [FluidVoice Labs](https://huggingface.co/FluidVoice-Labs) and is used under [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). WhisperMax downloads the upstream model files without modifying them.
+[Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) is licensed under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0). WhisperMax downloads a verified Metal export of the model.
 
 ## how it works
 
-- Fluid Speech Pro performs local speech recognition on the Neural Engine through Core ML
+- Nano performs local speech recognition on the GPU through Metal
 - the audio and transcript stay on your Mac
 - whispermax pastes into the focused app and checks whether the text landed
 - if there is no text field to paste into, whispermax copies the text to your clipboard

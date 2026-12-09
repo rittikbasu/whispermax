@@ -538,11 +538,11 @@ enum RenderMode {
             model.attempts += 1
             while !model.mayFinish {
                 if model.attempts == 1 {
-                    progress(.init(received: model.received, total: 652_475_761))
+                    progress(.init(received: model.received, total: 887_853_565))
                 }
                 try await Task.sleep(for: .milliseconds(5))
             }
-            if model.attempts == 1 { throw FluidSpeechProModelPackage.Failure.interrupted }
+            if model.attempts == 1 { throw SpeechModelPackage.Failure.interrupted }
             if model.attempts == 2 { throw RecorderIssue.modelUnavailable }
             return true
         }
@@ -625,7 +625,7 @@ enum RenderMode {
         model.mayFinish = true
         runLoop { controller.modelSetup == .failed }
         precondition(controller.modelDownload == nil
-                     && controller.modelFailure == FluidSpeechProModelPackage.Failure.interrupted.errorDescription)
+                     && controller.modelFailure == SpeechModelPackage.Failure.interrupted.errorDescription)
         try draw("setup-download-retry")
 
         model.mayFinish = false
@@ -2033,16 +2033,11 @@ enum RenderMode {
         let text = "Synthetic fixture words"
         for posted in [stop + .milliseconds(27), nil] as [ContinuousClock.Instant?] {
             result.postedAt = posted
-            let hints = FluidSpeechProEngine.HintMetrics(terms: 4, accepted: 1, rejected: 2, ctcMs: 17, timedOut: true, soundAlike: 3)
-            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text, timing: (2.5, 11, stop, 64), hints: hints)!
+            let line = TextInsertionService.logLine(result, looksLikeText: true, text: text, timing: (2.5, 11, stop, 64))!
             let record = try JSONSerialization.jsonObject(with: line) as! [String: Any]
             precondition(record["audioSeconds"] as? Double == 2.5 && record["wordCount"] as? Int == 3)
             precondition(record["transcriptionMs"] as? Int == 11 && record["insertMs"] as? Int == 296)
             precondition(record["stopToPasteMs"] as? Int == (posted == nil ? nil : 27) && record["micStartMs"] as? Int == 64)
-            precondition(record["hintTerms"] as? Int == 4 && record["hintAccepted"] as? Int == 1
-                         && record["hintRejected"] as? Int == 2 && record["hintCtcMs"] as? Int == 17
-                         && record["hintTimedOut"] as? Int == 1 && record["hintFailed"] as? Int == 0
-                         && record["hintSoundAlike"] as? Int == 3)
             precondition(!String(decoding: line, as: UTF8.self).contains(text))
         }
         print("Insertion log: numeric additions and paste-post boundary passed without using the clipboard")
@@ -2220,7 +2215,7 @@ enum RenderMode {
             return AnyRandomAccessCollection(dates.enumerated().map { index, date in
                 TranscriptEntry(id: id(index + 1), text: index == 0 ? texts[1] + " Run the pipeline again." : texts[2], createdAt: date,
                                 duration: 12.7, outcome: .pasted, insertionTargetName: nil,
-                                insertionTargetBundleIdentifier: nil, modelName: "Fluid Speech Pro")
+                                insertionTargetBundleIdentifier: nil, modelName: "Nano")
             })
         }
         return AnyRandomAccessCollection((0..<scene.entryCount).lazy.map { index in
@@ -2242,7 +2237,7 @@ enum RenderMode {
             return TranscriptEntry(
                 id: id(index + 1), text: text, createdAt: day.addingTimeInterval(Double(seconds)), duration: 12.7,
                 outcome: index == 3 ? .notLanded : .pasted, insertionTargetName: app,
-                insertionTargetBundleIdentifier: scene.mockHistory ? nil : Bundle.main.bundleIdentifier, modelName: "Fluid Speech Pro"
+                insertionTargetBundleIdentifier: scene.mockHistory ? nil : Bundle.main.bundleIdentifier, modelName: "Nano"
             )
         })
     }

@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import os
 
-actor FluidSpeechProModelPackage {
+actor SpeechModelPackage {
     struct File: Decodable, Sendable {
         let path: String
         let bytes: Int64
@@ -32,6 +32,7 @@ actor FluidSpeechProModelPackage {
     }
 
     private let directory: URL
+    private let revisionRoot: URL?
     private let source: URL
     private let files: [File]
     private let total: Int64
@@ -40,13 +41,14 @@ actor FluidSpeechProModelPackage {
     private let manager = FileManager.default
 
     init(
-        directory: URL, source: URL, files: [File],
+        directory: URL, revision: String? = nil, source: URL, files: [File],
         configuration: URLSessionConfiguration = .ephemeral,
         availableBytes: @escaping @Sendable (URL) throws -> Int64? = {
             try $0.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity.map(Int64.init)
         }
     ) {
-        self.directory = directory
+        self.directory = revision.map { directory.appendingPathComponent($0, isDirectory: true) } ?? directory
+        self.revisionRoot = revision == nil ? nil : directory
         self.source = source
         self.files = files
         self.total = files.reduce(0) { $0 + $1.bytes }
@@ -54,35 +56,21 @@ actor FluidSpeechProModelPackage {
         self.availableBytes = availableBytes
     }
 
-    static func publicPack(in deliveryDirectory: URL) throws -> FluidSpeechProModelPackage {
-        try bundledPack(in: deliveryDirectory, repository: "FluidVoice-Labs/fluid-speech-pro-coreml",
-                        revision: "3b9d38a93d606f84011e5a0a669b7ea146375a22",
-                        inventory: "FluidSpeechProPublicFiles", fileCount: 25, bytes: 652_475_761)
-    }
-
-    static func vocabularyPack(in deliveryDirectory: URL) throws -> FluidSpeechProModelPackage {
-        try bundledPack(in: deliveryDirectory, repository: "FluidInference/parakeet-ctc-110m-coreml",
-                        revision: "accdafd8cf8a2ff1cabe3c11e54416b405d409aa",
-                        inventory: "ParakeetCTC110MPublicFiles", fileCount: 16, bytes: 102_803_869)
-    }
-
-    private static func bundledPack(
-        in deliveryDirectory: URL, repository: String, revision: String, inventory name: String,
-        fileCount: Int, bytes: Int64
-    ) throws -> FluidSpeechProModelPackage {
-        guard let inventory = Bundle.main.url(forResource: name, withExtension: "json") else {
+    static func nanoPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
+        let revision = "45c51eda8f0392acba1f3c0859a14983bc7a3aaf"
+        guard let inventory = Bundle.main.url(forResource: "NanoPublicFiles", withExtension: "json") else {
             throw Failure.inventory
         }
         let files = try JSONDecoder().decode([File].self, from: Data(contentsOf: inventory))
-        guard files.count == fileCount, files.reduce(0, { $0 + $1.bytes }) == bytes else {
+        guard files.count == 4, files.reduce(0, { $0 + $1.bytes }) == 887_853_565 else {
             throw Failure.inventory
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
-        return FluidSpeechProModelPackage(
-            directory: deliveryDirectory.appendingPathComponent(revision, isDirectory: true),
-            source: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/")!,
+        return SpeechModelPackage(
+            directory: deliveryDirectory, revision: revision,
+            source: URL(string: "https://huggingface.co/rittikb/cohere-transcribe-nano-metal/resolve/\(revision)/")!,
             files: files,
             configuration: configuration
         )
@@ -171,6 +159,7 @@ actor FluidSpeechProModelPackage {
             try ensureDirectory(staging)
             _ = try checkContents(of: staging, pruning: true)
             try ensureDirectory(partials)
+            let previous = previousInstallations()
             var verifiedBytes: Int64 = 0
             var remainingBytes: Int64 = 0
             var pending: [(File, URL, URL, Int64)] = []
@@ -178,6 +167,18 @@ actor FluidSpeechProModelPackage {
                 try Task.checkCancellation()
                 let final = try fileURL(file, in: staging, createParents: true)!
                 if try matches(file, at: final) {
+                    verifiedBytes += file.bytes
+                    continue
+                }
+                // A pack gaining a file keeps the ones it has: clone them (no new space on APFS) instead of downloading.
+                if try itemType(at: installation) == .typeDirectory,
+                   let current = try fileURL(file, in: installation, createParents: false), try matches(file, at: current) {
+                    if try itemType(at: final) != nil { try manager.removeItem(at: final) }
+                    try manager.copyItem(at: current, to: final)
+                    verifiedBytes += file.bytes
+                    continue
+                }
+                if try stageFromPreviousRevision(file, at: final, previous: previous) {
                     verifiedBytes += file.bytes
                     continue
                 }
@@ -238,6 +239,34 @@ actor FluidSpeechProModelPackage {
             if error is URLError { throw Failure.interrupted }
             throw Self.isOutOfSpace(error) ? Failure.notEnoughSpace : Failure.storage
         }
+    }
+
+    private func previousInstallations() -> [URL] {
+        guard let revisionRoot, let revisions = try? manager.contentsOfDirectory(atPath: revisionRoot.path)
+        else { return [] }
+        // A finished pack, or one whose download was interrupted with some files already verified.
+        return revisions.sorted().filter { $0 != directory.lastPathComponent }.flatMap { name in
+            ["pack", "staged-pack"].map { revisionRoot.appendingPathComponent(name).appendingPathComponent($0, isDirectory: true) }
+        }.filter { (try? itemType(at: $0)) == .typeDirectory }
+    }
+
+    private func stageFromPreviousRevision(_ file: File, at final: URL, previous: [URL]) throws -> Bool {
+        for pack in previous {
+            try Task.checkCancellation()
+            guard let cached = try? fileURL(file, in: pack, createParents: false),
+                  (try? size(at: cached)) == file.bytes else { continue }
+            if try itemType(at: final) != nil { try manager.removeItem(at: final) }
+            do {
+                // The copy is a clone on APFS. Verify the staged bytes in case the old pack is being repaired.
+                try manager.copyItem(at: cached, to: final)
+                if try matches(file, at: final) { return true }
+            } catch {
+                try Task.checkCancellation()
+                if Self.isOutOfSpace(error) { throw error }
+            }
+            if try itemType(at: final) != nil { try manager.removeItem(at: final) }
+        }
+        return false
     }
 
     private func acquireLock() throws -> Int32 {
@@ -322,7 +351,7 @@ actor FluidSpeechProModelPackage {
 // Each session uses its own serial delegate queue. All response and file state lives there
 // once the request starts. Cancellation only touches the task via the lock.
 private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private typealias Failure = FluidSpeechProModelPackage.Failure
+    private typealias Failure = SpeechModelPackage.Failure
 
     private struct RequestState {
         var task: URLSessionDataTask?

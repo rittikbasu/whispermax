@@ -133,22 +133,56 @@ public func correctionsSoundSimilar(_ heard: String, _ preferred: String) -> Boo
     let spellingDistance = distance(a, b)
     if spellingDistance <= longest / 3 { return true }
 
-    func soundKey(_ text: String) -> String {
+    func soundKey(_ text: String) -> (literal: String, folded: String, weakH: [Int]) {
         var key = text
         for (old, new) in [("ph", "f"), ("qu", "kw"), ("ck", "k"), ("ch", "sh"), ("c", "k"), ("q", "k"), ("x", "ks"), ("z", "s")] {
             key = key.replacingOccurrences(of: old, with: new)
         }
-        var result = ""
-        for character in key where !"aeiouy".contains(character) {
-            if result.last != character { result.append(character) }
+        let vowels = "aeiouy"
+        let characters = Array(key)
+        var literal = "", folded = "", weakH: [Int] = []
+        for (index, character) in characters.enumerated() where !vowels.contains(character) {
+            if literal.last != character { literal.append(character) }
+            if character == "h", index > 0 {
+                let previous = characters[index - 1]
+                if vowels.contains(previous), index + 1 < characters.count, vowels.contains(characters[index + 1]) {
+                    weakH.append(folded.count)
+                    continue
+                }
+                if previous.isLetter, !vowels.contains(previous) { continue }
+            }
+            let sound: Character = "vwf".contains(character) ? "f" : character
+            if folded.last != sound { folded.append(sound) }
         }
-        return result
+        return (literal, folded, weakH)
     }
 
     guard spellingDistance <= (longest + 1) / 2 else { return false }
     let lhs = soundKey(a), rhs = soundKey(b)
-    let consonants = min(lhs.count, rhs.count)
-    return consonants >= 2 && (lhs == rhs || (lhs.first == rhs.first && distance(lhs, rhs) <= consonants / 4))
+    let literalCount = min(lhs.literal.count, rhs.literal.count)
+    if literalCount >= 2, lhs.literal.first == rhs.literal.first,
+       distance(lhs.literal, rhs.literal) <= literalCount / 4 { return true }
+
+    guard lhs.folded != lhs.literal || rhs.folded != rhs.literal else { return false }
+    let consonants = min(lhs.folded.count, rhs.folded.count)
+    let soundDistance = distance(lhs.folded, rhs.folded)
+    if consonants >= 3, lhs.folded.first == rhs.folded.first, soundDistance <= consonants / 4 { return true }
+    // A longer name may have two errors in the middle if both ends still match after folding.
+    if consonants >= 6, soundDistance <= 2, lhs.folded.hasPrefix(String(rhs.folded.prefix(2))),
+       lhs.folded.suffix(3) == rhs.folded.suffix(3) { return true }
+
+    // A labial can also be heard at a dropped intervocalic h, but only with matching sounds on both sides.
+    func matchesWeakH(_ sound: String, at offsets: [Int], with folded: String) -> Bool {
+        guard sound.count == folded.count + 1 else { return false }
+        return offsets.contains { offset in
+            guard offset > 0, offset < folded.count else { return false }
+            var key = folded
+            key.insert("f", at: key.index(key.startIndex, offsetBy: offset))
+            return sound == key
+        }
+    }
+    return matchesWeakH(lhs.folded, at: rhs.weakH, with: rhs.folded)
+        || matchesWeakH(rhs.folded, at: lhs.weakH, with: lhs.folded)
 }
 
 public struct CorrectionLearning: Codable, Equatable {

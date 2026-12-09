@@ -1,5 +1,5 @@
 // Run from the repo root:
-// swiftc -swift-version 6 WhisperMax/Core/FluidSpeechProModelPackage.swift Scripts/test-model-delivery.swift -o /tmp/test-model-delivery
+// swiftc -swift-version 6 WhisperMax/Core/SpeechModelPackage.swift Scripts/test-model-delivery.swift -o /tmp/test-model-delivery
 // /tmp/test-model-delivery
 import CryptoKit
 import Foundation
@@ -54,7 +54,7 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
 
 @main
 struct ModelDeliveryTests {
-    private typealias Pack = FluidSpeechProModelPackage
+    private typealias Pack = SpeechModelPackage
     private typealias Reply = FixtureProtocol.Reply
     private static let body = Data("abcdefgh".utf8)
     private static let tests: [(String, @Sendable (URL) async throws -> Void)] = [
@@ -63,6 +63,9 @@ struct ModelDeliveryTests {
         ("low space and unwritable staging are recoverable", storage),
         ("cancel and relaunch retain finished files and exclude competing publishers", cancellation),
         ("a verified pack reopens offline; damaged public pack is replaced", reopen),
+        ("a pack gaining a file downloads only that file", upgrade),
+        ("an interrupted download from an older revision is reused", interruptedUpgrade),
+        ("a new revision reuses verified files from its predecessor", revisionUpgrade),
     ]
 
     static func main() async throws {
@@ -80,11 +83,12 @@ struct ModelDeliveryTests {
     }
 
     private static func package(
-        _ root: URL, files: [Pack.File] = [file("Encoder.mlmodelc/weight.bin", body)], capacity: Int64 = 10_000_000
+        _ root: URL, revision: String? = nil,
+        files: [Pack.File] = [file("Encoder.mlmodelc/weight.bin", body)], capacity: Int64 = 10_000_000
     ) -> Pack {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FixtureProtocol.self]
-        return Pack(directory: root, source: URL(string: "https://fixture.invalid/")!,
+        return Pack(directory: root, revision: revision, source: URL(string: "https://fixture.invalid/")!,
                     files: files, configuration: configuration, availableBytes: { _ in capacity })
     }
 
@@ -92,6 +96,51 @@ struct ModelDeliveryTests {
         let target = root.appendingPathComponent(path)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try bytes.write(to: target)
+    }
+
+    private static func upgrade(_ root: URL) async throws {
+        let version = root.appendingPathComponent("revision")
+        let weights = file("Encoder.mlmodelc/weight.bin", body), extra = Data("tokenizer".utf8)
+        FixtureProtocol.serve([Reply(body: body)])
+        try await verifyInstall(package(version, files: [weights]), root: version)
+        // The new file alone fits; the whole pack again would not.
+        FixtureProtocol.serve([Reply(body: extra)])
+        let url = try await package(version, files: [weights, file("tokenizer.json", extra)], capacity: Int64(extra.count))
+            .install { _ in }
+        precondition(FixtureProtocol.requests.map(\.path) == ["/tokenizer.json"])
+        precondition(try! Data(contentsOf: url.appendingPathComponent("Encoder.mlmodelc/weight.bin")) == body)
+    }
+
+    private static func revisionUpgrade(_ root: URL) async throws {
+        let weights = file("weights.bin", body)
+        let vocab = Data("vocab".utf8), tokenizer = Data("tokenizer".utf8)
+        let existing = [weights, file("vocab.json", vocab)]
+        let previous = package(root, revision: "revision-a", files: existing)
+        FixtureProtocol.serve([Reply(body: body), Reply(body: vocab)])
+        let oldURL = try await previous.install { _ in }
+
+        // A same-size file in another revision must still pass its hash check.
+        try write(Data(repeating: 0, count: body.count), to: "revision-0/pack/weights.bin", under: root)
+        let current = package(root, revision: "revision-b", files: existing + [file("tokenizer.json", tokenizer)],
+                              capacity: Int64(tokenizer.count))
+        FixtureProtocol.serve([Reply(body: tokenizer)])
+        let newURL = try await current.install { _ in }
+        precondition(FixtureProtocol.requests.map(\.path) == ["/tokenizer.json"])
+        let oldVerified = try await previous.verifiedInstallation()
+        let newVerified = try await current.verifiedInstallation()
+        precondition(oldVerified == oldURL && newVerified == newURL && oldURL != newURL)
+    }
+
+    private static func interruptedUpgrade(_ root: URL) async throws {
+        // The older revision verified its weights, then lost the connection before its next file.
+        try write(body, to: "revision-a/staged-pack/weights.bin", under: root)
+        let tokenizer = Data("tokenizer".utf8)
+        let current = package(root, revision: "revision-b",
+                              files: [file("weights.bin", body), file("tokenizer.json", tokenizer)],
+                              capacity: Int64(tokenizer.count))
+        FixtureProtocol.serve([Reply(body: tokenizer)])
+        _ = try await current.install { _ in }
+        precondition(FixtureProtocol.requests.map(\.path) == ["/tokenizer.json"])
     }
 
     private static func exists(_ path: String, under root: URL) -> Bool {

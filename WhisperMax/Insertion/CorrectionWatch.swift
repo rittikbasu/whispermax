@@ -12,7 +12,6 @@ final class CorrectionWatch {
         let started: ContinuousClock.Instant
         let deadline: ContinuousClock.Instant
         let span: PastedSpan
-        let hinted: [String]
         var latest: String, applied: String
         var settleAt: ContinuousClock.Instant?, learned: CorrectionLearning.Learned?
         var details: [String: Any] = ["changes": 0, "candidates": 0]
@@ -33,7 +32,7 @@ final class CorrectionWatch {
         return defaults.object(forKey: "LearnFromCorrections") == nil || defaults.bool(forKey: "LearnFromCorrections")
     }
 
-    func start<Field: Equatable>(pasted: String, selection: NSRange?, log: LearningLog, hinted: [String] = [], observation: ((Field) -> (AXUIElement, pid_t))? = nil,
+    func start<Field: Equatable>(pasted: String, selection: NSRange?, log: LearningLog, observation: ((Field) -> (AXUIElement, pid_t))? = nil,
                focus: @escaping (AccessibilityRead) -> Field?, permits: @escaping (AccessibilityRead, Field) -> Bool,
                selected: (AccessibilityRead, Field) -> NSRange?,
                value: @escaping (AccessibilityRead, Field, ((String) -> Bool)?) -> String?, complete: @escaping Completion) {
@@ -89,7 +88,7 @@ final class CorrectionWatch {
             }
         }
         var tracked = focused, checked = focused
-        watch = Watch(started: started, deadline: deadline, span: span, hinted: hinted, latest: span.text, applied: span.text, read: { read, latest in
+        watch = Watch(started: started, deadline: deadline, span: span, latest: span.text, applied: span.text, read: { read, latest in
             guard let field = focus(read) else { return (nil, "walk") }
             if field != tracked, field != checked, permits(read, field) { checked = field }
             guard field == tracked || field == checked else { return (nil, "walk") }
@@ -138,11 +137,6 @@ final class CorrectionWatch {
         self.watch?.settleAt = nil
         if let result { self.watch?.learned = result.0 }
         self.watch?.details = ["changes": diff.changes, "candidates": diff.candidates.count]
-        // A fix to a name the hints put in is a wrong hint: the number that matters in real use.
-        let hintFixed = diff.candidates.filter { candidate in
-            watch.hinted.contains { candidate.pair.heard.localizedCaseInsensitiveContains($0) }
-        }.count
-        if !watch.hinted.isEmpty { self.watch?.details["hinted"] = watch.hinted.count; self.watch?.details["hintFixed"] = hintFixed }
         if diff.tooMuch { self.watch?.details["tooMuch"] = true }
         self.watch?.details["rejected"] = result?.1.rejected
         self.watch?.details["healed"] = result?.1.healed

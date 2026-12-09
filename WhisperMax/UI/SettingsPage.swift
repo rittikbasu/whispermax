@@ -74,7 +74,7 @@ struct SettingsPage: View {
                         .disabled(loginStatus == .notFound)
                     }
                 }
-                row("Fluid Speech Pro", modelDetail) {
+                row(controller.modelDisplayName, modelDetail) {
                     if let download = controller.modelDownload {
                         ProgressView(value: Double(download.received), total: Double(download.total))
                             .frame(width: 72)
