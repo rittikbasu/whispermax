@@ -69,7 +69,7 @@ final class GoldenTranscriptTests: XCTestCase {
                 if samples.count < 16_000 {
                     samples += Array(repeating: 0, count: 16_000 - samples.count)
                 }
-                actual = try engine.transcribe(samples, mode: mode).text
+                actual = try engine.transcribe(samples, mode: mode)
             }
             let firstDifference = zip(actual.utf8, expected.raw.utf8).prefix { $0 == $1 }.count
             try require(firstDifference == actual.utf8.count && firstDifference == expected.raw.utf8.count,

@@ -2,13 +2,13 @@ import Foundation
 import Metal
 
 /// The Metal device, the compiled kernels, and a cache of pipelines keyed by kernel name and function constants.
-public final class GPU {
-    public let device: MTLDevice
-    public let queue: MTLCommandQueue
-    let library: MTLLibrary
+final class GPU {
+    let device: MTLDevice
+    let queue: MTLCommandQueue
+    private let library: MTLLibrary
     private var pipelines: [String: MTLComputePipelineState] = [:]
 
-    public init() throws {
+    init() throws {
         // The kernels use Metal 4's tensor ops (MetalPerformancePrimitives).
         guard #available(macOS 26, *) else { throw EngineError.needsMacOS26 }
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
@@ -43,10 +43,6 @@ public final class GPU {
         let state = try device.makeComputePipelineState(function: function)
         pipelines[key] = state
         return state
-    }
-
-    func buffer(bytes count: Int) -> MTLBuffer {
-        device.makeBuffer(length: max(count, 16), options: .storageModeShared)!
     }
 
     /// A GPU allocation that can fail under memory pressure, as an error the app can recover from.

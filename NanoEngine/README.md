@@ -10,13 +10,13 @@ On an M5 Pro it transcribes LibriSpeech test-clean at **397x real time** with a 
 
 This is an unofficial port and isn't affiliated with Cohere. Cohere Labs made the model and released it under Apache 2.0.
 
-## Results
+## Upstream benchmark results
 
 LibriSpeech test-clean: 2,620 clips, 5.4 hours of read English speech. Measured on a MacBook Pro (M5 Pro, 24 GB, macOS 27.2) that was also running other apps. Each clip is timed from samples in memory to finished text, one clip at a time, with no batching.
 
 | Engine | WER | Speed (RTFx) | Per clip (median) | Per clip (p95) |
 |---|---|---|---|---|
-| **cohere-metal** (this repo, 4-bit decoder) | **1.77%** | **397x** | **16.1 ms** | **34.0 ms** |
+| **cohere-metal** (4-bit decoder) | **1.77%** | **397x** | **16.1 ms** | **34.0 ms** |
 | cohere-metal, 8-bit decoder | 1.77% | 351x | 18.1 ms | 40.2 ms |
 | Cohere's PyTorch code (transformers on the GPU via MPS, bf16) | 1.78% | 67x | 92.3 ms | 232 ms |
 | Parakeet TDT 0.6B v2 (FluidAudio's Core ML port, CPU + Neural Engine) | 2.00% | 165x | 41.7 ms | 69.0 ms |
@@ -29,45 +29,23 @@ Parakeet's model card reports 1.69% on this set, using NVIDIA's own code and nor
 
 - **WER**: word error rate, where lower is better. References and transcripts both go through Whisper's English normalizer, the one the Open ASR Leaderboard uses, here without its British-to-American spelling map.
 - **RTFx**: seconds of audio transcribed per second of compute, where higher is better.
-- **Per clip**: the median and 95th-percentile time for one clip. The median clip is 5.8 s long, and the longest is 35 s (59 ms with `cohere-metal bench`).
+- **Per clip**: the median and 95th-percentile time for one clip. The median clip is 5.8 s long, and the longest is 35 s (59 ms).
 - **Versions**: transformers 5.27.0.dev0, torch 2.15.0, FluidAudio 0.17.7.
 
 The 4-bit decoder scores exactly the same as the 8-bit one, and runs 13% faster.
 
-Run `bench/librispeech.sh --pytorch` to reproduce all of this on your own Mac.
-
-## Quick start
-
-You need macOS 26 or later on Apple Silicon, and Xcode 26 or later (it was built and tested with Xcode 27.1 and Swift 6.4). The one-time export also needs Python (tested with 3.12).
-
-```bash
-git clone https://github.com/BradleyFarquharson/cohere-metal && cd cohere-metal
-
-# 1. Export the model once (downloads about 0.9 GB from Hugging Face and writes 845 MB to ~/.cache/cohere-metal/nano)
-python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
-.venv/bin/python tools/export.py
-
-# 2. Build and transcribe
-swift build -c release
-.build/release/cohere-metal transcribe recording.m4a
-```
-
-The CLI reads anything macOS can decode, including wav, m4a, mp3, flac and aiff. Recordings longer than 35 s are split at their quietest points, the same way Cohere's own code does it. Use `--verbatim` to keep fillers and false starts, and `--timing` to see where the time goes.
-
-The first run after a build takes a few seconds longer while macOS compiles the kernels for your GPU. After that, loading takes well under a second.
+Run `bench/librispeech.sh --pytorch` in the upstream checkout to reproduce these results.
 
 ## Use it from Swift
 
-```swift
-// Package.swift
-.package(url: "https://github.com/BradleyFarquharson/cohere-metal", branch: "main")
-// target dependency: .product(name: "CohereMetal", package: "cohere-metal")
+The library needs macOS 26 or later on Apple Silicon. Use `tools/export.py` in the upstream checkout to produce a folder containing `weights.bin`, `index.json` and `vocab.json`.
 
+```swift
 import CohereMetal
 
-let engine = try Engine()                                   // loads ~/.cache/cohere-metal/nano
-let (text, timing) = try engine.transcribe(samples)         // 16 kHz mono Float samples in [-1, 1)
-let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
+let engine = try Engine(folder: modelFolder)
+let text = try engine.transcribe(samples) // 16 kHz mono Float samples in [-1, 1)
+let verbatim = try engine.transcribe(samples, mode: .verbatim)
 ```
 
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
@@ -83,15 +61,9 @@ The model has two halves: an encoder that reads the whole clip at once, and a de
 - **No copies.** The weights file is memory-mapped straight into one GPU buffer.
 - **Exact folds at export.** BatchNorm folds into the convolution before it. Q, K and V become one matrix. The cross-attention keys and values absorb the encoder-to-decoder projection. Each of these is exact up to rounding.
 
-`cohere-metal profile <audio>` shows GPU time per kernel.
-
-### Latency after idle
-
-Apple GPUs lower their clocks after a few seconds of idle. The first clip after a pause can take 47 to 180 ms instead of 15 ms (`cohere-metal idlebench`). For dictation, transcribe one second of silence every 200 ms while the person is speaking. That keeps the clocks up, so the real transcription is fast when they stop talking (19 to 24 ms in the same test).
-
 ## Checking it's the same model
 
-`tools/reference.py check <wav>` runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. The LibriSpeech table above compares the finished engine with Cohere's code on 2,620 clips.
+`tools/reference.py check <wav>` in the upstream checkout runs a plain fp32 PyTorch forward pass over the exported weights and compares its tokens with Cohere's own implementation. The LibriSpeech table above compares the finished engine with Cohere's code on 2,620 clips.
 
 ## Limits
 
@@ -104,10 +76,7 @@ Apple GPUs lower their clocks after a few seconds of idle. The first clip after 
 
 ```
 Sources/CohereMetal/    the engine: Engine.swift (the passes), ShaderSource/Kernels.metal (every GPU kernel), Model.swift (weights)
-Sources/cohere-metal/   the CLI
-tools/export.py         Hugging Face model -> weights.bin + index.json + vocab.json
-tools/reference.py      fp32 PyTorch reference over the exported weights
-bench/                  LibriSpeech download, runners and scoring
+GoldenTests/            transcript parity tests against frozen benchmark results
 ```
 
 ## License

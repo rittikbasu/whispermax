@@ -163,6 +163,6 @@ public extension Engine {
     func transcribeDictation(_ samples: [Float], nameBoost: [[Int]]) throws -> String {
         try setNameBoost(nameBoost, bonus: 6, startGap: 4, contGap: 5)
         let audio = samples.count < 16_000 ? samples + Array(repeating: 0, count: 16_000 - samples.count) : samples
-        return try transcribe(audio, mode: .clean).text
+        return try transcribe(audio, mode: .clean)
     }
 }

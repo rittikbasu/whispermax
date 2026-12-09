@@ -7,7 +7,6 @@ let package = Package(
     platforms: [.macOS("26.0")],
     products: [
         .library(name: "CohereMetal", targets: ["CohereMetal"]),
-        .executable(name: "cohere-metal", targets: ["cohere-metal"]),
     ],
     targets: [
         .target(
@@ -17,7 +16,6 @@ let package = Package(
             // Bounds checks off in the hot loops that fill GPU buffers; the kernels themselves are compiled at runtime.
             swiftSettings: [.unsafeFlags(["-Ounchecked"])]
         ),
-        .executableTarget(name: "cohere-metal", dependencies: ["CohereMetal"]),
     ],
     swiftLanguageModes: [.v5]
 )

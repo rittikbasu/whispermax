@@ -2,8 +2,8 @@ import Foundation
 import Metal
 
 /// The exported model (tools/export.py): weights mapped straight from disk into one GPU buffer, plus the config.
-public final class Model {
-    public struct Config: Decodable {
+final class Model {
+    struct Config: Decodable {
         struct Mel: Decodable {
             let n_fft, hop, win, bins: Int
             let preemphasis, log_guard, norm_eps, max_clip_s, overlap_s: Double
@@ -17,7 +17,6 @@ public final class Model {
             let layers, dim, heads, kv_heads, head_dim, ffn, vocab, max_positions: Int
             let eps, rope_theta: Double
         }
-        public let model: String
         let mel: Mel
         let encoder: Encoder
         let decoder: Decoder
@@ -37,22 +36,13 @@ public final class Model {
         let tensors: [String: Entry]
     }
 
-    public let config: Config
+    let config: Config
     let buffer: MTLBuffer
     let entries: [String: Entry]
     private let mapping: UnsafeMutableRawPointer
     private let mappedLength: Int
-    public let folder: URL
 
-    public static var defaultFolder: URL {
-        if let env = ProcessInfo.processInfo.environment["COHERE_METAL_DIR"], !env.isEmpty {
-            return URL(fileURLWithPath: env, isDirectory: true)
-        }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/cohere-metal/nano", isDirectory: true)
-    }
-
-    public init(device: MTLDevice, folder: URL = Model.defaultFolder) throws {
-        self.folder = folder
+    init(device: MTLDevice, folder: URL) throws {
         let indexURL = folder.appendingPathComponent("index.json")
         let weightsURL = folder.appendingPathComponent("weights.bin")
         guard FileManager.default.fileExists(atPath: indexURL.path) else { throw EngineError.missingModel(folder.path) }
