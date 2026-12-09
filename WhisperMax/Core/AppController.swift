@@ -133,7 +133,6 @@ final class AppController {
     @ObservationIgnored private var nameBoostPreparation: Task<Void, Never>?
     private var modelPreparationTask: Task<Void, Never>?
     private var dictationTask: Task<Void, Never>?
-    @ObservationIgnored private var recordingWarmUpTask: Task<Void, Never>?
     @ObservationIgnored private var dictationPasteDispatched = false
     @ObservationIgnored private var startQueued = false
     @ObservationIgnored private var startedAt: ContinuousClock.Instant?
@@ -393,14 +392,9 @@ final class AppController {
         statusText = "Starting…"
         let stop = StopSignal()
         stopSignal = stop
-        if let engine = transcriptionEngine {
-            recordingWarmUpTask = Task.detached(priority: .utility) { await engine.warmUp() }
-        }
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                recordingWarmUpTask?.cancel()
-                recordingWarmUpTask = nil
                 onboarding.endTrial()
                 dictationTask = nil
                 dictationPasteDispatched = false
@@ -734,7 +728,6 @@ final class AppController {
 
     func stopRecording() {
         guard let stopSignal, phase == .recording || (phase == .starting && disconnectedStop === stopSignal) else { return }
-        recordingWarmUpTask?.cancel()
         stopSignal.fire()
         statusText = "Transcribing locally…"
         phase = .transcribing
@@ -755,7 +748,6 @@ final class AppController {
     func cancelRecording() {
         startQueued = false
         guard phase.canCancelDictation else { return }
-        recordingWarmUpTask?.cancel()
         phase = .cancellingStart
         dictationTask?.cancel()
     }

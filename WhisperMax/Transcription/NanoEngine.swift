@@ -2,7 +2,6 @@ import CohereMetal
 import Dispatch
 import Engine
 import Foundation
-import Metal
 
 actor NanoEngine {
     enum Failure: Error { case notPrepared }
@@ -12,7 +11,6 @@ actor NanoEngine {
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
     private let modelURL: URL
-    private let wakeup = GPUWakeup()
     private var engine: CohereMetal.Engine?
     private var tokenizer: NameBoostTokenizer?
     private var boost: (terms: [String], spellings: [[Int]])?
@@ -31,8 +29,6 @@ actor NanoEngine {
         prepareNameBoost(terms: terms)
         engine = loaded
     }
-
-    nonisolated func warmUp() async { await wakeup.submit() }
 
     func prepareNameBoost(terms: [String]) {
         guard !Task.isCancelled, let tokenizer else { return }
@@ -72,22 +68,4 @@ actor NanoEngine {
     }
 
     private static let silence = [Float](repeating: 0, count: 16_000)
-
-    private actor GPUWakeup {
-        private var resources: (queue: any MTLCommandQueue, scratch: any MTLBuffer)?
-
-        func submit() {
-            guard !Task.isCancelled else { return }
-            if resources == nil, let device = MTLCreateSystemDefaultDevice(),
-               let queue = device.makeCommandQueue(), let scratch = device.makeBuffer(length: 4096, options: .storageModePrivate) {
-                resources = (queue, scratch)
-            }
-            // Wake the GPU with one small command on a separate queue, without using Nano's decoder buffers.
-            guard !Task.isCancelled, let (queue, scratch) = resources, let command = queue.makeCommandBuffer(),
-                  let blit = command.makeBlitCommandEncoder() else { return }
-            blit.fill(buffer: scratch, range: 0..<scratch.length, value: 0)
-            blit.endEncoding()
-            if !Task.isCancelled { command.commit() }
-        }
-    }
 }
