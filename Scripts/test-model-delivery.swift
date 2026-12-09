@@ -63,8 +63,8 @@ struct ModelDeliveryTests {
         ("low space and unwritable staging are recoverable", storage),
         ("cancel and relaunch retain finished files and exclude competing publishers", cancellation),
         ("a verified pack reopens offline; damaged public pack is replaced", reopen),
-        ("a pack file can come from a separate pinned source", separateSource),
         ("a pack gaining a file downloads only that file", upgrade),
+        ("a new revision reuses verified files from its predecessor", revisionUpgrade),
     ]
 
     static func main() async throws {
@@ -82,11 +82,12 @@ struct ModelDeliveryTests {
     }
 
     private static func package(
-        _ root: URL, files: [Pack.File] = [file("Encoder.mlmodelc/weight.bin", body)], capacity: Int64 = 10_000_000
+        _ root: URL, revision: String? = nil,
+        files: [Pack.File] = [file("Encoder.mlmodelc/weight.bin", body)], capacity: Int64 = 10_000_000
     ) -> Pack {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FixtureProtocol.self]
-        return Pack(directory: root, source: URL(string: "https://fixture.invalid/")!,
+        return Pack(directory: root, revision: revision, source: URL(string: "https://fixture.invalid/")!,
                     files: files, configuration: configuration, availableBytes: { _ in capacity })
     }
 
@@ -94,20 +95,6 @@ struct ModelDeliveryTests {
         let target = root.appendingPathComponent(path)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try bytes.write(to: target)
-    }
-
-    private static func separateSource(_ root: URL) async throws {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [FixtureProtocol.self]
-        let source = URL(string: "https://fixture.invalid/main/")!
-        let tokenizer = URL(string: "https://fixture.invalid/pinned/tokenizer.json")!
-        let pack = Pack(directory: root.appendingPathComponent("revision"), source: source,
-                        files: [file("vocab.json", body), file("tokenizer.json", body)], configuration: configuration,
-                        fileSources: ["tokenizer.json": tokenizer])
-        FixtureProtocol.serve([Reply(body: body), Reply(body: body)])
-        let url = try await pack.install { _ in }
-        precondition(FixtureProtocol.requests.map(\.path) == ["/main/vocab.json", "/pinned/tokenizer.json"])
-        precondition(try! Data(contentsOf: url.appendingPathComponent("tokenizer.json")) == body)
     }
 
     private static func upgrade(_ root: URL) async throws {
@@ -121,6 +108,26 @@ struct ModelDeliveryTests {
             .install { _ in }
         precondition(FixtureProtocol.requests.map(\.path) == ["/tokenizer.json"])
         precondition(try! Data(contentsOf: url.appendingPathComponent("Encoder.mlmodelc/weight.bin")) == body)
+    }
+
+    private static func revisionUpgrade(_ root: URL) async throws {
+        let weights = file("weights.bin", body)
+        let vocab = Data("vocab".utf8), tokenizer = Data("tokenizer".utf8)
+        let existing = [weights, file("vocab.json", vocab)]
+        let previous = package(root, revision: "revision-a", files: existing)
+        FixtureProtocol.serve([Reply(body: body), Reply(body: vocab)])
+        let oldURL = try await previous.install { _ in }
+
+        // A same-size file in another revision must still pass its hash check.
+        try write(Data(repeating: 0, count: body.count), to: "revision-0/pack/weights.bin", under: root)
+        let current = package(root, revision: "revision-b", files: existing + [file("tokenizer.json", tokenizer)],
+                              capacity: Int64(tokenizer.count))
+        FixtureProtocol.serve([Reply(body: tokenizer)])
+        let newURL = try await current.install { _ in }
+        precondition(FixtureProtocol.requests.map(\.path) == ["/tokenizer.json"])
+        let oldVerified = try await previous.verifiedInstallation()
+        let newVerified = try await current.verifiedInstallation()
+        precondition(oldVerified == oldURL && newVerified == newURL && oldURL != newURL)
     }
 
     private static func exists(_ path: String, under root: URL) -> Bool {

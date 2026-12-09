@@ -32,8 +32,8 @@ actor SpeechModelPackage {
     }
 
     private let directory: URL
+    private let revisionRoot: URL?
     private let source: URL
-    private let fileSources: [String: URL]
     private let files: [File]
     private let total: Int64
     private let configuration: URLSessionConfiguration
@@ -41,15 +41,15 @@ actor SpeechModelPackage {
     private let manager = FileManager.default
 
     init(
-        directory: URL, source: URL, files: [File],
-        configuration: URLSessionConfiguration = .ephemeral, fileSources: [String: URL] = [:],
+        directory: URL, revision: String? = nil, source: URL, files: [File],
+        configuration: URLSessionConfiguration = .ephemeral,
         availableBytes: @escaping @Sendable (URL) throws -> Int64? = {
             try $0.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity.map(Int64.init)
         }
     ) {
-        self.directory = directory
+        self.directory = revision.map { directory.appendingPathComponent($0, isDirectory: true) } ?? directory
+        self.revisionRoot = revision == nil ? nil : directory
         self.source = source
-        self.fileSources = fileSources
         self.files = files
         self.total = files.reduce(0) { $0 + $1.bytes }
         self.configuration = configuration
@@ -58,14 +58,13 @@ actor SpeechModelPackage {
 
     static func nanoPack(in deliveryDirectory: URL) throws -> SpeechModelPackage {
         try bundledPack(in: deliveryDirectory, repository: "rittikb/cohere-transcribe-nano-metal",
-                        revision: "80d3749eaf445f350cfbfba1d3a65a682eb6a618",
-                        inventory: "NanoPublicFiles", fileCount: 4, bytes: 887_853_565,
-                        fileSources: ["tokenizer.json": URL(string: "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/tokenizer.json")!])
+                        revision: "45c51eda8f0392acba1f3c0859a14983bc7a3aaf",
+                        inventory: "NanoPublicFiles", fileCount: 4, bytes: 887_853_565)
     }
 
     private static func bundledPack(
         in deliveryDirectory: URL, repository: String, revision: String, inventory name: String,
-        fileCount: Int, bytes: Int64, fileSources: [String: URL] = [:]
+        fileCount: Int, bytes: Int64
     ) throws -> SpeechModelPackage {
         guard let inventory = Bundle.main.url(forResource: name, withExtension: "json") else {
             throw Failure.inventory
@@ -78,10 +77,10 @@ actor SpeechModelPackage {
         configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
         return SpeechModelPackage(
-            directory: deliveryDirectory.appendingPathComponent(revision, isDirectory: true),
+            directory: deliveryDirectory, revision: revision,
             source: URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/")!,
             files: files,
-            configuration: configuration, fileSources: fileSources
+            configuration: configuration
         )
     }
 
@@ -168,6 +167,7 @@ actor SpeechModelPackage {
             try ensureDirectory(staging)
             _ = try checkContents(of: staging, pruning: true)
             try ensureDirectory(partials)
+            let previous = previousInstallations()
             var verifiedBytes: Int64 = 0
             var remainingBytes: Int64 = 0
             var pending: [(File, URL, URL, Int64)] = []
@@ -183,6 +183,10 @@ actor SpeechModelPackage {
                    let current = try fileURL(file, in: installation, createParents: false), try matches(file, at: current) {
                     if try itemType(at: final) != nil { try manager.removeItem(at: final) }
                     try manager.copyItem(at: current, to: final)
+                    verifiedBytes += file.bytes
+                    continue
+                }
+                if try stageFromPreviousRevision(file, at: final, previous: previous) {
                     verifiedBytes += file.bytes
                     continue
                 }
@@ -209,7 +213,7 @@ actor SpeechModelPackage {
                 try Task.checkCancellation()
                 let completed = verifiedBytes
                 let report: @Sendable (Int64) -> Void = { progress(.init(received: completed + $0, total: total)) }
-                let url = fileSources[file.path] ?? source.appendingPathComponent(file.path)
+                let url = source.appendingPathComponent(file.path)
                 do {
                     try await transfer(file, from: url, to: partial, offset: offset, progress: report)
                 } catch Failure.invalidRange where offset > 0 {
@@ -243,6 +247,37 @@ actor SpeechModelPackage {
             if error is URLError { throw Failure.interrupted }
             throw Self.isOutOfSpace(error) ? Failure.notEnoughSpace : Failure.storage
         }
+    }
+
+    private func previousInstallations() -> [URL] {
+        guard let revisionRoot, let revisions = try? manager.contentsOfDirectory(atPath: revisionRoot.path)
+        else { return [] }
+        return revisions.sorted().compactMap { name in
+            guard name != directory.lastPathComponent else { return nil }
+            let revision = revisionRoot.appendingPathComponent(name, isDirectory: true)
+            guard (try? itemType(at: revision)) == .typeDirectory else { return nil }
+            let pack = revision.appendingPathComponent("pack", isDirectory: true)
+            return (try? itemType(at: pack)) == .typeDirectory ? pack : nil
+        }
+    }
+
+    private func stageFromPreviousRevision(_ file: File, at final: URL, previous: [URL]) throws -> Bool {
+        for pack in previous {
+            try Task.checkCancellation()
+            guard let cached = try? fileURL(file, in: pack, createParents: false),
+                  (try? size(at: cached)) == file.bytes else { continue }
+            if try itemType(at: final) != nil { try manager.removeItem(at: final) }
+            do {
+                // The copy is a clone on APFS. Verify the staged bytes in case the old pack is being repaired.
+                try manager.copyItem(at: cached, to: final)
+                if try matches(file, at: final) { return true }
+            } catch {
+                try Task.checkCancellation()
+                if Self.isOutOfSpace(error) { throw error }
+            }
+            if try itemType(at: final) != nil { try manager.removeItem(at: final) }
+        }
+        return false
     }
 
     private func acquireLock() throws -> Int32 {
