@@ -179,7 +179,7 @@ final class AppController {
         let front: (pid: pid_t?, bundleID: String?)
     }
     @ObservationIgnored private var queuedStart: Trigger?
-    @ObservationIgnored private var keepWarmTask: Task<Void, Never>?
+    @ObservationIgnored private var warmUpTask: Task<Void, Never>?
     @ObservationIgnored private(set) var panelDictationID: UUID?
     @ObservationIgnored private var loggedPermissions: (MicrophonePermissionState, Bool)?
     @ObservationIgnored private var startedAt: ContinuousClock.Instant?
@@ -491,17 +491,8 @@ final class AppController {
         logTrigger(trigger, "start", "accepted")
         panelDictationID = id
         if let engine = transcriptionEngine {
-            keepWarmTask = Task { [diagnostics] in
-                var runs = 0, firstMs = 0, totalMs = 0
-                while !Task.isCancelled {
-                    let ms = await engine.warmUp()
-                    if runs == 0 { firstMs = ms }
-                    runs += 1
-                    totalMs += ms
-                    // A slow run means something else holds the GPU; back off so warming takes at most a fifth of it.
-                    try? await Task.sleep(for: .milliseconds(max(200, 4 * ms)))
-                }
-                diagnostics.record("warmUp", id: id, ["firstMs": firstMs, "runs": runs, "totalMs": totalMs])
+            warmUpTask = Task { [diagnostics] in
+                diagnostics.record("warmUp", id: id, ["firstMs": await engine.warmUp()])
             }
         }
         let trialTarget = onboarding.beginTrial(at: editor)
@@ -515,7 +506,7 @@ final class AppController {
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                keepWarmTask?.cancel()
+                warmUpTask?.cancel()
                 onboarding.endTrial()
                 dictationTask = nil
                 dictationPasteDispatched = false
@@ -544,8 +535,8 @@ final class AppController {
         let keptAtStart = historyRetention != .never
         let record = dictation.record
         dictation.record = { stop in
-            // Recording is over, so the GPU is about to transcribe; stop the silent runs that kept it ready.
-            defer { self.keepWarmTask?.cancel() }
+            // Recording is over; a warm-up that hasn't started yet would only delay the transcription.
+            defer { self.warmUpTask?.cancel() }
             let samples = try await record(stop)
             let audible = Self.hasAudibleSamples(samples)
             // Bluetooth microphones start with a moment of true silence.

@@ -40,7 +40,7 @@ actor NanoEngine {
     }
 
     /// The GPU clocks down within seconds of idle and macOS drops the weights from memory after minutes, which made
-    /// transcription several times slower. Silent runs while someone speaks keep both ready. Not a transcription.
+    /// transcription several times slower. One silent run while someone speaks brings both back. Not a transcription.
     func warmUp() -> Int {
         // A run queued behind the recording's end would only delay the real transcription.
         guard !Task.isCancelled, let engine else { return 0 }
