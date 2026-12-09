@@ -9,11 +9,6 @@ let package = Package(
         .library(name: "CohereMetal", targets: ["CohereMetal"]),
         .executable(name: "cohere-metal", targets: ["cohere-metal"]),
     ],
-    dependencies: [
-        // The golden test compares token IDs with the frozen benchmark's tokenizer.
-        .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
-        .package(path: "../Engine"),
-    ],
     targets: [
         .target(
             name: "CohereMetal",
@@ -23,11 +18,6 @@ let package = Package(
             swiftSettings: [.unsafeFlags(["-Ounchecked"])]
         ),
         .executableTarget(name: "cohere-metal", dependencies: ["CohereMetal"]),
-        .testTarget(name: "NanoEngineGoldenTests", dependencies: [
-            "CohereMetal",
-            .product(name: "Engine", package: "Engine"),
-            .product(name: "Tokenizers", package: "swift-transformers"),
-        ]),
     ],
     swiftLanguageModes: [.v5]
 )

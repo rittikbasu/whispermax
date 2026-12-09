@@ -2,7 +2,7 @@
 
 Vendored from the [original cohere-metal project](https://github.com/BradleyFarquharson/cohere-metal) at `3c0ff7c` (MIT); Cohere's model weights are licensed under Apache 2.0.
 
-Run `swift test` here to compare raw transcript bytes with the frozen Yaplab receipts. The test reads weights from `~/.cache/cohere-metal/nano/` and uses `YAPLAB_ROOT` (default `~/dev/AI/yaplab`) for receipts, audio, and tokenizer assets. It skips if those inputs are not installed. The upstream benchmark and export scripts referenced below stay in the original project.
+Run `swift test --package-path NanoEngine/GoldenTests` from the repository root to compare raw transcript bytes with the frozen benchmark receipts. The test reads weights from `~/.cache/cohere-metal/nano/` and uses `YAPLAB_ROOT` (default `~/dev/AI/yaplab`) for receipts, audio, and tokenizer assets. It skips if those inputs are not installed. The upstream benchmark and export scripts referenced below stay in the original project.
 
 [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) running on your Mac's GPU, on hand-written Metal kernels. There's no PyTorch, Core ML or MLX at runtime. It's Swift, about 1,000 lines of Metal, and one weights file.
 

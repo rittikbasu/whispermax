@@ -4,7 +4,6 @@ import CryptoKit
 import Engine
 import Foundation
 import os
-import Tokenizers
 import XCTest
 
 final class GoldenTranscriptTests: XCTestCase {
@@ -18,7 +17,7 @@ final class GoldenTranscriptTests: XCTestCase {
         }
     }
 
-    func testBoostedTranscriptsMatchFrozenReceipts() async throws {
+    func testBoostedTranscriptsMatchFrozenReceipts() throws {
         let inputs = try Inputs()
         let suite = try inputs.load(.dev)
         let dictionary = inputs.benchmark.appending(path: "data/dictionary.json")
@@ -29,21 +28,16 @@ final class GoldenTranscriptTests: XCTestCase {
         try require(try sha256(dictionary) == suite.summary.dictionary, "Frozen dictionary hash differs")
 
         let terms = try decode([String].self, from: dictionary)
-        let tokenizer = try await AutoTokenizer.from(modelFolder: tokenizerFolder)
-        let native = try NameBoostTokenizer(vocabFolder: inputs.weights, tokenizerFile: tokenizerFolder.appending(path: "tokenizer.json"))
+        let tokenizer = try NameBoostTokenizer(vocabFolder: inputs.weights, tokenizerFile: tokenizerFolder.appending(path: "tokenizer.json"))
         let extraTerms = ["Velorin", "miravex grove", "Orvex-3D", "Mélarin", "Me\u{0301}larin", "Ｎｏｖａｌｉｓ", "Velorin 🪻", "Velorin<unk> Grove"]
-        let expected = try (terms + extraTerms).flatMap { term in
-            let lower = term.lowercased()
-            let other = lower == term ? term.prefix(1).uppercased() + String(term.dropFirst()) : lower
-            let ids = [term, other].map { tokenizer.encode(text: $0, addSpecialTokens: false) }
-            let variants = Set(ids.filter { !$0.isEmpty }).sorted { $0.lexicographicallyPrecedes($1) }
-            try require(!variants.isEmpty, "Frozen dictionary has an empty token spelling")
-            return variants
-        }
-        try require(native.spellings(for: terms + extraTerms) == expected,
+        let spellings = tokenizer.spellings(for: terms + extraTerms)
+        // SHA-256 of the JSON array of 60 spellings from the frozen benchmark's reference tokenizer.
+        let reference = "c90920ada02a1cce13cc7e15d2e755781eb2a4ef2f5acbfc6ff0c1475d1de926"
+        let digest = hex(SHA256.hash(data: try JSONEncoder().encode(spellings)))
+        try require(digest == reference,
                     "Production tokenizer differs from the reference token IDs")
 
-        try check(suite.clips, in: suite, arm: "dictionary", weights: inputs.weights, spellings: native.spellings(for: terms))
+        try check(suite.clips, in: suite, arm: "dictionary", weights: inputs.weights, spellings: tokenizer.spellings(for: terms))
     }
 
     private func check(
