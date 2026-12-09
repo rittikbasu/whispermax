@@ -42,7 +42,8 @@ actor NanoEngine {
     /// The GPU clocks down within seconds of idle and macOS drops the weights from memory after minutes, which made
     /// transcription several times slower. Silent runs while someone speaks keep both ready. Not a transcription.
     func warmUp() -> Int {
-        guard let engine else { return 0 }
+        // A run queued behind the recording's end would only delay the real transcription.
+        guard !Task.isCancelled, let engine else { return 0 }
         let start = ContinuousClock.now
         _ = try? engine.transcribe(Self.silence)
         return Int(start.duration(to: .now) / .milliseconds(1))

@@ -498,7 +498,8 @@ final class AppController {
                     if runs == 0 { firstMs = ms }
                     runs += 1
                     totalMs += ms
-                    try? await Task.sleep(for: .milliseconds(200))
+                    // A slow run means something else holds the GPU; back off so warming takes at most a fifth of it.
+                    try? await Task.sleep(for: .milliseconds(max(200, 4 * ms)))
                 }
                 diagnostics.record("warmUp", id: id, ["firstMs": firstMs, "runs": runs, "totalMs": totalMs])
             }
