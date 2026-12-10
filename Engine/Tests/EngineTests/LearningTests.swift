@@ -308,3 +308,25 @@ func protectsAndHealsDictionarySpellings(manual: Bool) throws {
     }
     #expect(blocked == nil)
 }
+
+@Test(arguments: [
+    ("Can I send it today?", "Can Zappt send it today?"),
+    ("He’ll call after lunch.", "She’ll call after lunch."),
+    ("He'll call after lunch.", "She'll call after lunch."),
+    ("We don’t need it.", "We didn’t need it."),
+])
+func neverLearnsOrdinaryPronounsOrContractions(pasted: String, edited: String) {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Zappt", createdAt: .distantPast)
+    var learning = CorrectionLearning(), dictionary = [entry]
+    #expect(learning.observe(corrections(from: pasted, to: edited), at: .now, dictionary: &dictionary) == nil)
+    #expect(dictionary == [entry])
+}
+
+@Test
+func revertingAPossessiveSoundSwapBlocksTheBareName() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Qlappt", createdAt: .distantPast)
+    var learning = CorrectionLearning(), dictionary = [entry]
+    #expect(polish("Read Qlapt’s plan.", dictionary: dictionary) == "Read Qlappt’s plan.")
+    _ = learning.observe(corrections(from: "Read Qlappt’s plan.", to: "Read Qlapt’s plan."), at: .now, dictionary: &dictionary)
+    #expect(polish("Read Qlapt’s plan and Qlapt.", dictionary: dictionary, learning: learning) == "Read Qlapt’s plan and Qlapt.")
+}

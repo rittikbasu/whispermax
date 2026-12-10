@@ -244,19 +244,23 @@ public struct CorrectionLearning: Codable, Equatable {
         let split = unambiguousCorrections(candidates.flatMap { splitCorrection($0, dictionary: dictionary) })
         let changes: [(Correction, UUID, WordDictionaryEntry?)] = split.compactMap { candidate in
             let pair = candidate.pair, heard = pair.heard, preferred = pair.preferred
-            if let index = dictionary.firstIndex(where: { sameSpelling($0.text, heard) }) {
-                let term = dictionary[index].text
-                guard collapseWhitespace(in: term) != preferred else { reject(.ownSpelling); return nil }
-                if dictionary[index].heardAs?.contains(where: { sameHeardForm($0, preferred) }) != true {
+            // "Qlappt's" back to "Qlapt's" reverts the bare name.
+            func base(_ text: String) -> String {
+                ["'s", "’s"].contains(where: heard.hasSuffix) && ["'s", "’s"].contains(where: preferred.hasSuffix) ? String(text.dropLast(2)) : text
+            }
+            if let index = dictionary.firstIndex(where: { sameSpelling($0.text, base(heard)) }) {
+                let term = dictionary[index].text, reverted = base(preferred)
+                guard collapseWhitespace(in: term) != reverted else { reject(.ownSpelling); return nil }
+                if dictionary[index].heardAs?.contains(where: { sameHeardForm($0, reverted) }) != true {
                     // Use the sound pass's eligibility and ambiguity rules to recognize a reversed swap.
                     let terms = dictionary.map { collapseWhitespace(in: $0.text) }.filter { !$0.isEmpty }
-                    let swapped = replaceSoundAlikes(in: preferred, terms: terms, marking: replacementMark)
-                    guard swapped != preferred,
+                    let swapped = replaceSoundAlikes(in: reverted, terms: terms, marking: replacementMark)
+                    guard swapped != reverted,
                           sameSpelling(swapped.replacingOccurrences(of: String(replacementMark), with: ""), term)
                     else { reject(.ownSpelling); return nil }
                 }
-                setBlocked(true, heard: preferred, preferred: term)
-                dictionary[index].heardAs?.removeAll { sameHeardForm($0, preferred) }
+                setBlocked(true, heard: reverted, preferred: term)
+                dictionary[index].heardAs?.removeAll { sameHeardForm($0, reverted) }
                 if dictionary[index].wasLearned, dictionary[index].heardAs?.isEmpty == true { dictionary.remove(at: index) }
                 counts.healed += 1
                 return nil
