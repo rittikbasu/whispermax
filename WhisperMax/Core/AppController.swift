@@ -179,6 +179,7 @@ final class AppController {
         let front: (pid: pid_t?, bundleID: String?)
     }
     @ObservationIgnored private var queuedStart: Trigger?
+    @ObservationIgnored private var warmUpTask: Task<Void, Never>?
     @ObservationIgnored private(set) var panelDictationID: UUID?
     @ObservationIgnored private var loggedPermissions: (MicrophonePermissionState, Bool)?
     @ObservationIgnored private var startedAt: ContinuousClock.Instant?
@@ -489,6 +490,11 @@ final class AppController {
         guard permissions.microphoneGranted else { reject("microphonePermissionRequired", issue: .microphonePermissionRequired); return }
         logTrigger(trigger, "start", "accepted")
         panelDictationID = id
+        if let engine = transcriptionEngine {
+            warmUpTask = Task { [diagnostics] in
+                if let ms = await engine.warmUp() { diagnostics.record("warmUp", id: id, ["firstMs": ms]) }
+            }
+        }
         let trialTarget = onboarding.beginTrial(at: editor)
         if canUndoLearnedCorrection { setLearnedNotice() }
         startedAt = .now
@@ -500,6 +506,7 @@ final class AppController {
         dictationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                warmUpTask?.cancel()
                 onboarding.endTrial()
                 dictationTask = nil
                 dictationPasteDispatched = false
@@ -528,6 +535,8 @@ final class AppController {
         let keptAtStart = historyRetention != .never
         let record = dictation.record
         dictation.record = { stop in
+            // Covers stops that don't come through Stop or Cancel; a warm-up that hasn't started would only delay transcription.
+            defer { self.warmUpTask?.cancel() }
             let samples = try await record(stop)
             let audible = Self.hasAudibleSamples(samples)
             // Bluetooth microphones start with a moment of true silence.
@@ -863,6 +872,7 @@ final class AppController {
 
     func stopRecording(source: String = "app") {
         guard let stopSignal, phase == .recording || (phase == .starting && disconnectedStop === stopSignal) else { return }
+        warmUpTask?.cancel()
         stopSignal.fire()
         logStopOrCancel("stop", source: source)
         statusText = "Transcribing locally…"
@@ -894,6 +904,7 @@ final class AppController {
         guard phase.canCancelDictation else { return }
         logStopOrCancel("cancel", source: source)
         phase = .cancellingStart
+        warmUpTask?.cancel()
         dictationTask?.cancel()
     }
 

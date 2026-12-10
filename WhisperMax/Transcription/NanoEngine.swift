@@ -39,6 +39,17 @@ actor NanoEngine {
         boost = (terms, tokenizer.spellings(for: terms))
     }
 
+    /// The GPU clocks down within seconds of idle and macOS drops the weights from memory after minutes, which made
+    /// transcription several times slower. One silent run while someone speaks brings both back. Not a transcription.
+    /// Nil when skipped.
+    func warmUp() -> Int? {
+        // A run queued behind the recording's end would only delay the real transcription.
+        guard !Task.isCancelled, let engine else { return nil }
+        let start = ContinuousClock.now
+        _ = try? engine.transcribe(Self.silence)
+        return Int(start.duration(to: .now) / .milliseconds(1))
+    }
+
     func transcribe(samples: [Float], terms: [String], diagnostics: Diagnostics,
                     id: UUID, source: String, modelWaitMs: Int) throws -> String {
         try Task.checkCancellation()
@@ -73,6 +84,7 @@ actor NanoEngine {
         }
         diagnostics.record("transcribed", id: id, [
             "transcriptionMs": Int(start.duration(to: .now) / .milliseconds(1)), "usedRetry": usedRetry,
+            "footprintMB": Diagnostics.footprintMB, "systemSwapMB": Diagnostics.systemSwapMB,
         ])
         return text
     }
