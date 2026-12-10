@@ -228,6 +228,7 @@ func existingUserEntryLearnsUnrelatedHeardFormAndHonorsUndo() throws {
     ("Midsumer", "Midsummer", true),
     ("recieve", "receive", true),
     ("Zofoklees", "Zophocles", true),
+    ("Dusila", "Dacela", true),
     ("the pea", "theatre", false),
     ("ferry", "forge", false),
     ("pippin", "thunder", false),

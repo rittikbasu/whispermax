@@ -1652,7 +1652,7 @@ final class AppController {
     }
 
     private func polishAndLog(_ raw: String, id: UUID) -> String {
-        let text = polish(raw, dictionary: wordDictionary)
+        let text = polish(raw, dictionary: wordDictionary, learning: correctionLearning)
         diagnostics.record("polished", id: id, [
             "wordsIn": raw.split(whereSeparator: \.isWhitespace).count,
             "wordsOut": text.split(whereSeparator: \.isWhitespace).count,

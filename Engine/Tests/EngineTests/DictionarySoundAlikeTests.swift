@@ -21,6 +21,9 @@ import Testing
     ("Use GPU and API.", "Qlappt", "Use GPU and API."),
     ("Show ZPTP.", "ZepatoPa", "Show ZepatoPa."),
     ("Show ZPT.", "Zuopeety", "Show ZPT."),
+    ("Use Dusila, docile, and Dakela.", "Dacela", "Use Dacela, docile, and Dakela."),
+    ("Use Dusela.", "Dacila", "Use Dacila."),
+    ("Use Dusila.", "Dacyla", "Use Dacyla."),
 ])
 func matchesSoundWithoutTouchingOrdinarySpeech(input: String, term: String, expected: String) {
     let entry = WordDictionaryEntry(id: UUID(), text: term, createdAt: .distantPast)
@@ -43,6 +46,32 @@ func keepsExplicitHeardAsFixesAheadOfSoundMatches() {
         WordDictionaryEntry(id: UUID(), text: "Team Qlapt", createdAt: .distantPast, heardAs: ["Zornn"]),
     ]
     #expect(polish("Use Zornn.", dictionary: dictionary) == "Use Team Qlapt.")
+}
+
+@Test
+func revertingASoundSwapBlocksOnlyThatForm() throws {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Qlappt", createdAt: .distantPast)
+    var dictionary = [entry], learning = CorrectionLearning()
+    let raw = "Try Qlapt and Qlaapt today."
+    let pasted = polish(raw, dictionary: dictionary)
+    #expect(pasted == "Try Qlappt and Qlappt today.")
+
+    let learned = learning.observe(corrections(from: pasted, to: "Try Qlapt and Qlappt today."),
+                                   at: .now, dictionary: &dictionary) {
+        #expect($0.healed == 1 && $0.rejected == 0)
+    }
+    #expect(learned == nil && dictionary == [entry])
+    learning = try JSONDecoder().decode(CorrectionLearning.self, from: JSONEncoder().encode(learning))
+    #expect(polish(raw, dictionary: dictionary, learning: learning) == "Try Qlapt and Qlappt today.")
+    #expect(polish("Try \"qlapt's\" plan.", dictionary: dictionary, learning: learning) == "Try \"qlapt's\" plan.")
+
+    learning.setBlocked(false, heard: "Qlapt", preferred: "Qlappt")
+    #expect(polish(raw, dictionary: dictionary, learning: learning) == pasted)
+
+    let added = try #require(learning.observe(corrections(from: "Try Qlapt today.", to: "Try Qlappt today."),
+                                              at: .now, dictionary: &dictionary))
+    learning.undo(added, dictionary: &dictionary)
+    #expect(polish(raw, dictionary: dictionary, learning: learning) == "Try Qlapt and Qlappt today.")
 }
 
 @Test

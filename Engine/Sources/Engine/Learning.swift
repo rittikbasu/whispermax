@@ -245,10 +245,17 @@ public struct CorrectionLearning: Codable, Equatable {
         let changes: [(Correction, UUID, WordDictionaryEntry?)] = split.compactMap { candidate in
             let pair = candidate.pair, heard = pair.heard, preferred = pair.preferred
             if let index = dictionary.firstIndex(where: { sameSpelling($0.text, heard) }) {
-                guard collapseWhitespace(in: dictionary[index].text) != preferred,
-                      dictionary[index].heardAs?.contains(where: { sameHeardForm($0, preferred) }) == true
-                else { reject(.ownSpelling); return nil }
-                setBlocked(true, heard: preferred, preferred: dictionary[index].text)
+                let term = dictionary[index].text
+                guard collapseWhitespace(in: term) != preferred else { reject(.ownSpelling); return nil }
+                if dictionary[index].heardAs?.contains(where: { sameHeardForm($0, preferred) }) != true {
+                    // Use the sound pass's eligibility and ambiguity rules to recognize a reversed swap.
+                    let terms = dictionary.map { collapseWhitespace(in: $0.text) }.filter { !$0.isEmpty }
+                    let swapped = replaceSoundAlikes(in: preferred, terms: terms, marking: replacementMark)
+                    guard swapped != preferred,
+                          sameSpelling(swapped.replacingOccurrences(of: String(replacementMark), with: ""), term)
+                    else { reject(.ownSpelling); return nil }
+                }
+                setBlocked(true, heard: preferred, preferred: term)
                 dictionary[index].heardAs?.removeAll { sameHeardForm($0, preferred) }
                 if dictionary[index].wasLearned, dictionary[index].heardAs?.isEmpty == true { dictionary.remove(at: index) }
                 counts.healed += 1
@@ -276,7 +283,7 @@ public struct CorrectionLearning: Codable, Equatable {
             if previous == nil, includesDictionaryTerm(preferred, dictionary: dictionary) {
                 reject(.notName); return nil
             }
-            guard !blocked.contains(where: { $0.matches(pair) }) else { reject(.blocked); return nil }
+            guard !isBlocked(heard: heard, preferred: preferred) else { reject(.blocked); return nil }
             guard !dictionary.contains(where: { $0.heardAs?.contains { sameHeardForm($0, heard) } == true })
             else { reject(.known); return nil }
             let entry = WordDictionaryEntry(id: previous?.id ?? UUID(), text: previous?.text ?? pair.preferred,
@@ -308,6 +315,11 @@ public struct CorrectionLearning: Codable, Equatable {
         let pair = Correction(heard: collapseWhitespace(in: heard), preferred: preferred)
         blocked.removeAll { $0.matches(pair) }
         if shouldBlock { blocked.append(pair) }
+    }
+
+    func isBlocked(heard: String, preferred: String) -> Bool {
+        let pair = Correction(heard: heard, preferred: preferred)
+        return blocked.contains { $0.matches(pair) }
     }
 }
 

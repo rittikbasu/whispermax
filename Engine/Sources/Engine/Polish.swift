@@ -41,7 +41,7 @@ public func recordCorrection(
     }
 }
 
-public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String {
+public func polish(_ text: String, dictionary: [WordDictionaryEntry], learning: CorrectionLearning = .init()) -> String {
     // Captions go first, so a dictionary term that looks like one survives.
     let withoutCaptions = collapseWhitespace(in: collapseWhitespace(in: text).replacingOccurrences(
         of: #"\*[^*\n]{1,48}\*"#, with: " ", options: .regularExpression
@@ -50,7 +50,7 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
     let replaced = replaceVariants(in: withoutCaptions, dictionary: dictionary, marking: replacementMark)
     let joined = joinSpelledWords(in: replaced, dictionary: dictionary)
     let terms = dictionary.map { (text: collapseWhitespace(in: $0.text), learned: $0.wasLearned) }.filter { !$0.text.isEmpty }
-    var result = replaceSoundAlikes(in: joined, terms: terms.map(\.text), marking: replacementMark)
+    var result = replaceSoundAlikes(in: joined, terms: terms.map(\.text), marking: replacementMark, learning: learning)
 
     // Learned names do not recase exact matches, so "Mint" never recases "fresh mint".
     for term in terms.filter({ !$0.learned }).map(\.text).sorted(by: { $0.count > $1.count }) {
@@ -66,7 +66,7 @@ public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String 
 }
 
 /// Brackets text a dictionary replacement wrote, for the length of one polish.
-private let replacementMark: Character = "\u{E000}"
+let replacementMark: Character = "\u{E000}"
 
 let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#)
 

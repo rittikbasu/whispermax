@@ -1,6 +1,6 @@
 import Foundation
 
-func replaceSoundAlikes(in text: String, terms: [String], marking mark: Character) -> String {
+func replaceSoundAlikes(in text: String, terms: [String], marking mark: Character, learning: CorrectionLearning = .init()) -> String {
     guard !terms.isEmpty, !text.isEmpty else { return text }
     let spellings = Set(terms.map { $0.lowercased() })
     let markScalar = mark.unicodeScalars.first!
@@ -49,6 +49,7 @@ func replaceSoundAlikes(in text: String, terms: [String], marking mark: Characte
             let body = length == 2 ? "\(first) \(second)" : String(first)
             let start = words[i].startIndex, end = words[last].endIndex
             guard let term = uniqueTerms[soundKey(body).folded], spellingDistance(body, term) <= 0.5,
+                  !learning.isBlocked(heard: body, preferred: term),
                   let replacement = formatSoundAlike(text[start..<end], as: term,
                       sentenceStart: sentenceStart, marking: mark)
             else { continue }
@@ -123,6 +124,7 @@ func soundKey(_ raw: String) -> (literal: String, folded: String, weakH: [Int]) 
         case ("q", "u"): characters.append(contentsOf: ["k", "w"]); i += 1
         case ("c", "k"): characters.append("k"); i += 1
         case ("c", "h"): characters.append(contentsOf: ["s", "h"]); i += 1
+        case ("c", "e"), ("c", "i"), ("c", "y"): characters.append("s")
         case ("c", _), ("q", _): characters.append("k")
         case ("x", _): characters.append(contentsOf: ["k", "s"])
         case ("z", _): characters.append("s")
