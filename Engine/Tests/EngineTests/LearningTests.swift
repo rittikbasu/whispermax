@@ -157,6 +157,42 @@ func learnsOddCasingOfEnglishWordsExactly(heard: String) throws {
 }
 
 @Test
+func learnsAnExistingTermSeparatelyFromAnAdjacentJoin() throws {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Zappt", createdAt: .distantPast)
+    var learning = CorrectionLearning(), dictionary = [entry]
+    let candidates = corrections(from: "Can you go through the ZAP code base", to: "Can you go through the Zappt codebase")
+    let learned = try #require(learning.observe(candidates, at: .now, dictionary: &dictionary))
+    #expect(learned.pairs.map(\.heard) == ["ZAP", "code base"])
+    #expect(learned.pairs.map(\.preferred) == ["Zappt", "codebase"])
+    #expect(dictionary.map(\.text) == ["Zappt", "codebase"])
+    #expect(dictionary.first?.id == entry.id)
+    #expect(dictionary.first?.heardAs == ["ZAP"])
+    #expect(polish("Try ZAP, zap or Zap.", dictionary: dictionary) == "Try Zappt, zap or Zap.")
+}
+
+@Test(arguments: [false, true])
+func learnsANewTwoWordNameTogetherUnlessOneWordIsAlreadyKnown(known: Bool) throws {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Brynlow", createdAt: .distantPast)
+    var learning = CorrectionLearning(), dictionary = known ? [entry] : []
+    let candidates = corrections(from: "Can you send this over to Kworra Brinlow sometime today?",
+                                 to: "Can you send this over to Quorra Brynlow sometime today?")
+    let learned = try #require(learning.observe(candidates, at: .now, dictionary: &dictionary))
+    #expect(learned.pairs.map(\.heard) == (known ? ["Kworra", "Brinlow"] : ["Kworra Brinlow"]))
+    #expect(learned.pairs.map(\.preferred) == (known ? ["Quorra", "Brynlow"] : ["Quorra Brynlow"]))
+    #expect(dictionary.map(\.text) == (known ? ["Brynlow", "Quorra"] : ["Quorra Brynlow"]))
+}
+
+@Test
+func doesNotLearnAnExpansionOfAnExistingTermWhenItCannotSplit() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Zappt", createdAt: .distantPast)
+    var learning = CorrectionLearning(), dictionary = [entry]
+    let candidates = corrections(from: "Can you go through the Zapptcodebase", to: "Can you go through the Zappt codebase")
+    #expect(candidates.map(\.pair.preferred) == ["Zappt codebase"])
+    #expect(learning.observe(candidates, at: .now, dictionary: &dictionary) == nil)
+    #expect(dictionary == [entry])
+}
+
+@Test
 func existingUserEntryLearnsUnrelatedHeardFormAndHonorsUndo() throws {
     let now = Date.now
     let entry = WordDictionaryEntry(id: UUID(), text: "Zappt", createdAt: now)

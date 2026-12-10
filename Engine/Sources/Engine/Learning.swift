@@ -46,9 +46,18 @@ public struct Correction: Codable, Equatable {
 public struct CorrectionCandidate: Equatable {
     public let pair: Correction
     fileprivate let isSimilar: Bool
+
+    fileprivate init(heard: String, preferred: String) {
+        pair = Correction(heard: heard, preferred: preferred)
+        isSimilar = similarityKey(heard) == similarityKey(preferred) || correctionsSoundSimilar(heard, preferred)
+    }
 }
 func wordRanges(_ text: String) -> [Range<String.Index>] {
     wordPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text) }
+}
+
+private func phrase(_ text: String, _ ranges: ArraySlice<Range<String.Index>>) -> String {
+    collapseWhitespace(in: String(text[ranges.first!.lowerBound..<ranges.last!.upperBound]))
 }
 
 public func corrections(from pasted: String, to edited: String) -> [CorrectionCandidate] {
@@ -75,34 +84,77 @@ public func correctionDiff(from pasted: String, to edited: String) -> (candidate
     guard replacements.reduce(0, { $0 + $1.0.count }) <= old.count / 2, hunks.count <= 3 else {
         return ([], groups.count, true)
     }
-    func phrase(_ text: String, _ ranges: ArraySlice<Range<String.Index>>) -> String {
-        collapseWhitespace(in: String(text[ranges.first!.lowerBound..<ranges.last!.upperBound]))
-    }
-    var result: [CorrectionCandidate] = [], conflicts = Set<String>()
+    var result: [CorrectionCandidate] = []
     for (before, after) in hunks {
         let heard = phrase(pasted, old[before]), preferred = phrase(edited, new[after])
-        let sameLetters = similarityKey(heard) == similarityKey(preferred)
-        let isSimilar = sameLetters || correctionsSoundSimilar(heard, preferred)
-        if isSimilar, !sameLetters, before.count != after.count {
+        let candidate = CorrectionCandidate(heard: heard, preferred: preferred)
+        if candidate.isSimilar, before.count != after.count, similarityKey(heard) != similarityKey(preferred) {
             let (text, ranges, other) = before.count > after.count ? (pasted, old[before], preferred) : (edited, new[after], heard)
             if (1..<ranges.count).contains(where: {
                 correctionsSoundSimilar(phrase(text, ranges.prefix($0)), other)
                     || correctionsSoundSimilar(phrase(text, ranges.suffix($0)), other)
             }) { continue }
         }
-        if let existing = result.first(where: { sameHeardForm($0.pair.heard, heard) }) {
-            if existing.pair.preferred != preferred { conflicts.insert(existing.pair.heard) }
-            continue
-        }
-        result.append(CorrectionCandidate(pair: Correction(heard: heard, preferred: preferred), isSimilar: isSimilar))
+        result.append(candidate)
     }
-    let candidates = result.filter { !conflicts.contains($0.pair.heard) }
+    let candidates = unambiguousCorrections(result)
     // Without a fix, losing most words is a rewrite too: a sent message can leave a placeholder sharing a word.
     let lost = groups.reduce(0) { $0 + $1.0.count }
     if !candidates.contains(where: \.isSimilar), hunks.count < replacements.count || lost > old.count / 2 {
         return ([], groups.count, true)
     }
     return (candidates, groups.count, false)
+}
+
+private func unambiguousCorrections(_ candidates: [CorrectionCandidate]) -> [CorrectionCandidate] {
+    var result: [CorrectionCandidate] = [], conflicts = Set<String>()
+    for candidate in candidates {
+        let heard = candidate.pair.heard, preferred = candidate.pair.preferred
+        if let existing = result.first(where: { sameHeardForm($0.pair.heard, heard) }) {
+            if existing.pair.preferred != preferred { conflicts.insert(existing.pair.heard) }
+            continue
+        }
+        result.append(candidate)
+    }
+    return result.filter { !conflicts.contains($0.pair.heard) }
+}
+
+private func splitCorrection(_ candidate: CorrectionCandidate, dictionary: [WordDictionaryEntry]) -> [CorrectionCandidate] {
+    let heard = candidate.pair.heard, preferred = candidate.pair.preferred
+    let old = wordRanges(heard), new = wordRanges(preferred)
+    guard old.count > 1, new.count > 1, !dictionary.contains(where: { sameSpelling($0.text, preferred) }) else {
+        return [candidate]
+    }
+
+    // Hunks have at most three words per side. Prefer existing terms over joins, and keep a
+    // plausible whole name when the pieces have no such evidence or the alignment is tied.
+    var best: [CorrectionCandidate]?
+    var bestScore = (terms: 0, joins: candidate.isSimilar ? 0 : -1)
+    func align(_ i: Int, _ j: Int, parts: [CorrectionCandidate], score: (terms: Int, joins: Int)) {
+        for a in (i + 1)...old.count {
+            for b in (j + 1)...new.count where (a == old.count) == (b == new.count) {
+                if parts.isEmpty, a == old.count { continue }
+                let from = phrase(heard, old[i..<a]), to = phrase(preferred, new[j..<b])
+                guard from != to else { continue }
+                let piece = CorrectionCandidate(heard: from, preferred: to)
+                let existing = dictionary.first { sameSpelling($0.text, to) }
+                guard piece.isSimilar || existing?.wasLearned == false else { continue }
+                let joined = a - i > 1 && b - j == 1 && similarityKey(from) == similarityKey(to)
+                let nextScore = (score.terms + (existing != nil ? 1 : 0), score.joins + (joined ? 1 : 0))
+                let next = parts + [piece]
+                if a < old.count {
+                    align(a, b, parts: next, score: nextScore)
+                } else if nextScore > bestScore {
+                    best = next
+                    bestScore = nextScore
+                } else if nextScore == bestScore {
+                    best = nil
+                }
+            }
+        }
+    }
+    align(0, 0, parts: [], score: (0, 0))
+    return best ?? [candidate]
 }
 
 private func similarityKey(_ form: String) -> String {
@@ -189,7 +241,8 @@ public struct CorrectionLearning: Codable, Equatable {
         var counts = Counts()
         func reject(_ reason: Counts.Rejection) { counts.rejections[reason, default: 0] += 1 }
         let dictionaryWords = Set(dictionary.flatMap { entry in wordRanges(entry.text).map { entry.text[$0].lowercased() } })
-        let changes: [(Correction, UUID, WordDictionaryEntry?)] = candidates.compactMap { candidate in
+        let split = unambiguousCorrections(candidates.flatMap { splitCorrection($0, dictionary: dictionary) })
+        let changes: [(Correction, UUID, WordDictionaryEntry?)] = split.compactMap { candidate in
             let pair = candidate.pair, heard = pair.heard, preferred = pair.preferred
             if let index = dictionary.firstIndex(where: { sameSpelling($0.text, heard) }) {
                 guard collapseWhitespace(in: dictionary[index].text) != preferred,
@@ -220,6 +273,9 @@ public struct CorrectionLearning: Codable, Equatable {
                 return !calendarNames.contains(lower) && word.contains(where: \.isLetter)
                     && (word.contains(where: \.isUppercase) || !isEnglishWord(lower))
             }) else { reject(.notName); return nil }
+            if previous == nil, includesDictionaryTerm(preferred, dictionary: dictionary) {
+                reject(.notName); return nil
+            }
             guard !blocked.contains(where: { $0.matches(pair) }) else { reject(.blocked); return nil }
             guard !dictionary.contains(where: { $0.heardAs?.contains { sameHeardForm($0, heard) } == true })
             else { reject(.known); return nil }
@@ -256,6 +312,23 @@ public struct CorrectionLearning: Codable, Equatable {
 }
 
 private func sameSpelling(_ a: String, _ b: String) -> Bool { collapseWhitespace(in: a).caseInsensitiveCompare(collapseWhitespace(in: b)) == .orderedSame }
+
+private func includesDictionaryTerm(_ preferred: String, dictionary: [WordDictionaryEntry]) -> Bool {
+    let words = wordRanges(preferred)
+    guard words.count > 1 else { return false }
+    return dictionary.contains { entry in
+        let term = collapseWhitespace(in: entry.text)
+        guard !term.isEmpty else { return false }
+        var start = preferred.startIndex
+        while let match = preferred.range(of: term, options: .caseInsensitive, range: start..<preferred.endIndex) {
+            let covered = words.filter { $0.overlaps(match) }
+            if !covered.isEmpty, covered.count < words.count,
+               covered.allSatisfy({ match.lowerBound <= $0.lowerBound && $0.upperBound <= match.upperBound }) { return true }
+            start = preferred.index(after: match.lowerBound)
+        }
+        return false
+    }
+}
 
 private let calendarNames: Set<String> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
     "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
