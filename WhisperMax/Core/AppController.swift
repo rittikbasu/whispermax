@@ -492,7 +492,7 @@ final class AppController {
         panelDictationID = id
         if let engine = transcriptionEngine {
             warmUpTask = Task { [diagnostics] in
-                diagnostics.record("warmUp", id: id, ["firstMs": await engine.warmUp()])
+                if let ms = await engine.warmUp() { diagnostics.record("warmUp", id: id, ["firstMs": ms]) }
             }
         }
         let trialTarget = onboarding.beginTrial(at: editor)
@@ -535,7 +535,7 @@ final class AppController {
         let keptAtStart = historyRetention != .never
         let record = dictation.record
         dictation.record = { stop in
-            // Recording is over; a warm-up that hasn't started yet would only delay the transcription.
+            // Covers stops that don't come through Stop or Cancel; a warm-up that hasn't started would only delay transcription.
             defer { self.warmUpTask?.cancel() }
             let samples = try await record(stop)
             let audible = Self.hasAudibleSamples(samples)
@@ -872,6 +872,7 @@ final class AppController {
 
     func stopRecording(source: String = "app") {
         guard let stopSignal, phase == .recording || (phase == .starting && disconnectedStop === stopSignal) else { return }
+        warmUpTask?.cancel()
         stopSignal.fire()
         logStopOrCancel("stop", source: source)
         statusText = "Transcribing locally…"
@@ -903,6 +904,7 @@ final class AppController {
         guard phase.canCancelDictation else { return }
         logStopOrCancel("cancel", source: source)
         phase = .cancellingStart
+        warmUpTask?.cancel()
         dictationTask?.cancel()
     }
 

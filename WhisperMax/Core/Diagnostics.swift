@@ -16,7 +16,7 @@ final class Diagnostics: Sendable {
         return result == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : nil
     }
 
-    /// Swap in use across the Mac. High values mean macOS is evicting memory, including the model, so slowness may not be ours.
+    /// System-wide swap currently in use: context for slow runs, not proof of their cause.
     static var systemSwapMB: Int? {
         var swap = xsw_usage()
         var size = MemoryLayout<xsw_usage>.size
