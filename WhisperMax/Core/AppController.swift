@@ -769,10 +769,7 @@ final class AppController {
         var learning = correctionLearning, entries = wordDictionary
         var counts: CorrectionLearning.Counts?
         if let previous { learning.undo(previous, dictionary: &entries, block: false) }
-        let learned = learning.observe(candidates, at: .now, isKnown: { word in
-            NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en_US", wrap: false,
-                                                inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
-        }, dictionary: &entries, report: { counts = $0 })
+        let learned = learning.observe(candidates, at: .now, dictionary: &entries, report: { counts = $0 })
         if previous != nil || learned != nil || (counts?.healed ?? 0) > 0 {
             guard saveDictionary(entries, learning: learning) else { return nil }
             if previous != nil || learned != nil { setLearnedNotice(learned) }

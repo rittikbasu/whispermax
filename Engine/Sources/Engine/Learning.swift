@@ -40,13 +40,14 @@ public struct Correction: Codable, Equatable {
     public let heard: String
     public let preferred: String
 
-    fileprivate func matches(_ other: Correction) -> Bool { sameSpelling(heard, other.heard) && sameSpelling(preferred, other.preferred) }
+    fileprivate func matches(_ other: Correction) -> Bool { sameHeardForm(heard, other.heard) && sameSpelling(preferred, other.preferred) }
 }
 
 public struct CorrectionCandidate: Equatable {
     public let pair: Correction
+    fileprivate let isSimilar: Bool
 }
-private func wordRanges(_ text: String) -> [Range<String.Index>] {
+func wordRanges(_ text: String) -> [Range<String.Index>] {
     wordPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text) }
 }
 
@@ -80,24 +81,28 @@ public func correctionDiff(from pasted: String, to edited: String) -> (candidate
     var result: [CorrectionCandidate] = [], conflicts = Set<String>()
     for (before, after) in hunks {
         let heard = phrase(pasted, old[before]), preferred = phrase(edited, new[after])
-        if similarityKey(heard) != similarityKey(preferred) {
-            guard correctionsSoundSimilar(heard, preferred) else { continue }
+        let sameLetters = similarityKey(heard) == similarityKey(preferred)
+        let isSimilar = sameLetters || correctionsSoundSimilar(heard, preferred)
+        if isSimilar, !sameLetters, before.count != after.count {
             let (text, ranges, other) = before.count > after.count ? (pasted, old[before], preferred) : (edited, new[after], heard)
-            if before.count != after.count, (1..<ranges.count).contains(where: {
+            if (1..<ranges.count).contains(where: {
                 correctionsSoundSimilar(phrase(text, ranges.prefix($0)), other)
                     || correctionsSoundSimilar(phrase(text, ranges.suffix($0)), other)
             }) { continue }
         }
-        if let existing = result.first(where: { $0.pair.heard.caseInsensitiveCompare(heard) == .orderedSame }) {
+        if let existing = result.first(where: { sameHeardForm($0.pair.heard, heard) }) {
             if existing.pair.preferred != preferred { conflicts.insert(existing.pair.heard) }
             continue
         }
-        result.append(CorrectionCandidate(pair: Correction(heard: heard, preferred: preferred)))
+        result.append(CorrectionCandidate(pair: Correction(heard: heard, preferred: preferred), isSimilar: isSimilar))
     }
     let candidates = result.filter { !conflicts.contains($0.pair.heard) }
     // Without a fix, losing most words is a rewrite too: a sent message can leave a placeholder sharing a word.
     let lost = groups.reduce(0) { $0 + $1.0.count }
-    return (candidates, groups.count, candidates.isEmpty && (hunks.count < replacements.count || lost > old.count / 2))
+    if !candidates.contains(where: \.isSimilar), hunks.count < replacements.count || lost > old.count / 2 {
+        return ([], groups.count, true)
+    }
+    return (candidates, groups.count, false)
 }
 
 private func similarityKey(_ form: String) -> String {
@@ -132,30 +137,6 @@ public func correctionsSoundSimilar(_ heard: String, _ preferred: String) -> Boo
 
     let spellingDistance = distance(a, b)
     if spellingDistance <= longest / 3 { return true }
-
-    func soundKey(_ text: String) -> (literal: String, folded: String, weakH: [Int]) {
-        var key = text
-        for (old, new) in [("ph", "f"), ("qu", "kw"), ("ck", "k"), ("ch", "sh"), ("c", "k"), ("q", "k"), ("x", "ks"), ("z", "s")] {
-            key = key.replacingOccurrences(of: old, with: new)
-        }
-        let vowels = "aeiouy"
-        let characters = Array(key)
-        var literal = "", folded = "", weakH: [Int] = []
-        for (index, character) in characters.enumerated() where !vowels.contains(character) {
-            if literal.last != character { literal.append(character) }
-            if character == "h", index > 0 {
-                let previous = characters[index - 1]
-                if vowels.contains(previous), index + 1 < characters.count, vowels.contains(characters[index + 1]) {
-                    weakH.append(folded.count)
-                    continue
-                }
-                if previous.isLetter, !vowels.contains(previous) { continue }
-            }
-            let sound: Character = "vwf".contains(character) ? "f" : character
-            if folded.last != sound { folded.append(sound) }
-        }
-        return (literal, folded, weakH)
-    }
 
     guard spellingDistance <= (longest + 1) / 2 else { return false }
     let lhs = soundKey(a), rhs = soundKey(b)
@@ -193,7 +174,7 @@ public struct CorrectionLearning: Codable, Equatable {
     }
 
     public struct Counts {
-        public enum Rejection: String { case notName, realWord, blocked, known, ownSpelling }
+        public enum Rejection: String { case notName, realWord, notSimilar, blocked, known, ownSpelling }
         public fileprivate(set) var healed = 0
         public fileprivate(set) var rejections: [Rejection: Int] = [:]
         public var rejected: Int { rejections.values.reduce(0, +) }
@@ -202,7 +183,7 @@ public struct CorrectionLearning: Codable, Equatable {
     public init() {}
 
     public mutating func observe(
-        _ candidates: [CorrectionCandidate], at date: Date, isKnown: (String) -> Bool,
+        _ candidates: [CorrectionCandidate], at date: Date,
         dictionary: inout [WordDictionaryEntry], report: (Counts) -> Void = { _ in }
     ) -> Learned? {
         var counts = Counts()
@@ -212,33 +193,36 @@ public struct CorrectionLearning: Codable, Equatable {
             let pair = candidate.pair, heard = pair.heard, preferred = pair.preferred
             if let index = dictionary.firstIndex(where: { sameSpelling($0.text, heard) }) {
                 guard collapseWhitespace(in: dictionary[index].text) != preferred,
-                      dictionary[index].heardAs?.contains(where: { sameSpelling($0, preferred) }) == true
+                      dictionary[index].heardAs?.contains(where: { sameHeardForm($0, preferred) }) == true
                 else { reject(.ownSpelling); return nil }
                 setBlocked(true, heard: preferred, preferred: dictionary[index].text)
-                dictionary[index].heardAs?.removeAll { sameSpelling($0, preferred) }
+                dictionary[index].heardAs?.removeAll { sameHeardForm($0, preferred) }
                 if dictionary[index].wasLearned, dictionary[index].heardAs?.isEmpty == true { dictionary.remove(at: index) }
                 counts.healed += 1
                 return nil
             }
-            // The spell checker skips words with digits, so "T3" would pass as English.
-            let ordinary = wordRanges(heard).map { String(heard[$0]) }.allSatisfy {
-                !$0.contains(where: \.isNumber) && (isKnown($0) || isKnown($0.lowercased()) || dictionaryWords.contains($0.lowercased()))
+            let index = dictionary.firstIndex { sameSpelling($0.text, preferred) }
+            let previous = index.map { dictionary[$0] }
+            let userAdded = previous?.wasLearned == false
+            guard candidate.isSimilar || userAdded else { reject(.notSimilar); return nil }
+            let heardWords = wordRanges(heard).map { String(heard[$0]) }
+            let ordinary = heardWords.allSatisfy {
+                !isAllCaps($0) && !$0.dropFirst().contains(where: \.isUppercase)
+                    && !$0.contains(where: \.isNumber) && (isEnglishWord($0) || dictionaryWords.contains($0.lowercased()))
             }
             // Joining real words into one name ("Rail One" -> "RailOne", "sun bloom" -> "sunbloom") is still safe.
-            let joined = wordRanges(heard).count > 1 && !preferred.contains(where: \.isWhitespace)
+            let joined = heardWords.count > 1 && !preferred.contains(where: \.isWhitespace)
                 && similarityKey(heard) == similarityKey(preferred)
-                && (preferred.dropFirst().contains(where: \.isUppercase) || !isKnown(preferred.lowercased()))
+                && (preferred.dropFirst().contains(where: \.isUppercase) || !isEnglishWord(preferred))
             guard !ordinary || joined else { reject(.realWord); return nil }
-            // The spell checker also knows many names, so a capital is enough when what was heard is not a word.
-            guard wordRanges(preferred).contains(where: {
+            guard userAdded || wordRanges(preferred).contains(where: {
                 let word = preferred[$0], lower = word.lowercased()
-                return !calendarNames.contains(lower) && (word.contains(where: \.isUppercase) || !isKnown(lower))
+                return !calendarNames.contains(lower) && word.contains(where: \.isLetter)
+                    && (word.contains(where: \.isUppercase) || !isEnglishWord(lower))
             }) else { reject(.notName); return nil }
             guard !blocked.contains(where: { $0.matches(pair) }) else { reject(.blocked); return nil }
-            guard !dictionary.contains(where: { $0.heardAs?.contains { sameSpelling($0, heard) } == true })
+            guard !dictionary.contains(where: { $0.heardAs?.contains { sameHeardForm($0, heard) } == true })
             else { reject(.known); return nil }
-            let index = dictionary.firstIndex { $0.text.caseInsensitiveCompare(pair.preferred) == .orderedSame }
-            let previous = index.map { dictionary[$0] }
             let entry = WordDictionaryEntry(id: previous?.id ?? UUID(), text: previous?.text ?? pair.preferred,
                 createdAt: previous?.createdAt ?? date, heardAs: (previous?.heardAs ?? []) + [pair.heard],
                 learnedAt: date, automaticallyAdded: previous?.wasLearned ?? true)
@@ -253,10 +237,11 @@ public struct CorrectionLearning: Codable, Equatable {
         for (pair, id, previous) in learned.changes.reversed() {
             if block { setBlocked(true, heard: pair.heard, preferred: pair.preferred) }
             guard let index = dictionary.firstIndex(where: { $0.id == id }) else { continue }
-            dictionary[index].heardAs?.removeAll { $0.caseInsensitiveCompare(pair.heard) == .orderedSame }
+            dictionary[index].heardAs?.removeAll { sameHeardForm($0, pair.heard) }
             if previous == nil, dictionary[index].wasLearned, dictionary[index].heardAs?.isEmpty != false, dictionary[index].text == pair.preferred {
                 dictionary.remove(at: index)
             } else {
+                if previous?.heardAs == nil, dictionary[index].heardAs?.isEmpty == true { dictionary[index].heardAs = nil }
                 dictionary[index].learnedAt = previous?.learnedAt
                 if dictionary[index].text == pair.preferred { dictionary[index].automaticallyAdded = previous?.automaticallyAdded }
             }
