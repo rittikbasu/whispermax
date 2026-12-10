@@ -14,10 +14,10 @@ func replacesHeardAsVariants() {
 }
 
 @Test
-func matchesHeardAsVariantsRegardlessOfCaseAndKeepsPunctuation() {
-    let entry = WordDictionaryEntry(id: UUID(), text: "Kubernetes", createdAt: Date(), heardAs: ["cube and eighties"])
+func matchesNonEnglishHeardAsVariantsRegardlessOfCaseAndKeepsPunctuation() {
+    let entry = WordDictionaryEntry(id: UUID(), text: "Vernoket", createdAt: Date(), heardAs: ["vernok eighties"])
 
-    #expect(polish("Cube And Eighties, please.", dictionary: [entry]) == "Kubernetes, please.")
+    #expect(polish("Vernok Eighties, please.", dictionary: [entry]) == "Vernoket, please.")
 }
 
 @Test
@@ -138,19 +138,20 @@ func manualCorrectionsReusePreferredWordsAndKeepOnlyOneMeaningPerVariant() {
     let learned = Date(timeIntervalSince1970: 2)
     let existing = UUID()
     var dictionary = [
-        WordDictionaryEntry(id: existing, text: "claude code", createdAt: created, heardAs: ["clawed code"]),
+        WordDictionaryEntry(id: existing, text: "kloud kode", createdAt: created, heardAs: ["clawed code"]),
         WordDictionaryEntry(id: UUID(), text: "Cloud", createdAt: created, heardAs: ["Cloud Code", "c loud"])
     ]
-    recordCorrection(" Claude Code ", for: "cloud  code", in: &dictionary, at: learned)
-    recordCorrection("Claude Code", for: "CLOUD CODE", in: &dictionary, at: Date())
+    recordCorrection(" Kloud Kode ", for: "cloud  code", in: &dictionary, at: learned)
+    recordCorrection("Kloud Kode", for: "CLOUD CODE", in: &dictionary, at: Date())
+    recordCorrection("Kloud Kode", for: "Cloud Code", in: &dictionary, at: Date())
 
     #expect(dictionary.count == 2)
     #expect(dictionary[0].id == existing)
     #expect(dictionary[0].createdAt == created)
     #expect(dictionary[0].learnedAt == learned)
-    #expect(dictionary[0].heardAs?.map { $0.lowercased() } == ["clawed code", "cloud code"])
+    #expect(dictionary[0].heardAs == ["clawed code", "cloud code", "CLOUD CODE", "Cloud Code"])
     #expect(dictionary[1].heardAs == ["c loud"])
-    #expect(polish("Try cloud code and c loud", dictionary: dictionary) == "Try Claude Code and Cloud")
+    #expect(polish("Try cloud code and c loud", dictionary: dictionary) == "Try Kloud Kode and Cloud")
 }
 
 @Test
@@ -168,7 +169,7 @@ func manualAccentCorrectionAppliesWithoutChangingOtherWords() {
     var dictionary: [WordDictionaryEntry] = []
     recordCorrection("résumé", for: "resume", in: &dictionary, at: .now)
     #expect(dictionary.first?.heardAs == ["resume"])
-    #expect(polish("RESUME, resumed, résumé", dictionary: dictionary) == "résumé, resumed, résumé")
+    #expect(polish("RESUME, resumed, résumé", dictionary: dictionary) == "RESUME, resumed, résumé")
     recordCorrection("résumé", for: "resumé", in: &dictionary, at: .now)
     #expect(dictionary.first?.heardAs == ["resume", "resumé"])
     let saved = dictionary

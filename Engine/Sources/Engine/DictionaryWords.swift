@@ -6,8 +6,31 @@ private let englishWords: Set<Substring> = {
     return Set(words.split(separator: "\n"))
 }()
 
-/// An ordinary English word. The list already carries endings ("makes", "spaced").
-func isEnglishWord(_ word: String) -> Bool { englishWords.contains(word.lowercased()[...]) }
+/// An ordinary English word. The list already carries endings ("makes", "spaced") but not contractions ("he'll").
+func isEnglishWord(_ word: String) -> Bool {
+    let lower = word.lowercased().replacingOccurrences(of: "’", with: "'")
+    if englishWords.contains(lower[...]) { return true }
+    if lower.hasSuffix("n't") { return ["ca", "wo", "sha"].contains(String(lower.dropLast(3))) || isEnglishWord(String(lower.dropLast(3))) }
+    for ending in ["'s", "'ll", "'re", "'ve", "'d", "'m"] where lower.hasSuffix(ending) && lower.count > ending.count {
+        return lower == "i'm" || englishWords.contains(lower.dropLast(ending.count))
+    }
+    return false
+}
+
+/// Shouted or acronym-like. "I" and "A" are ordinary words, not capitals.
+func isAllCaps<S: StringProtocol>(_ word: S) -> Bool {
+    word.count > 1 && word.contains(where: \.isUppercase) && !word.contains(where: \.isLowercase)
+}
+
+func heardAsIsCaseSensitive(_ phrase: String) -> Bool {
+    let words = wordRanges(phrase)
+    return !words.isEmpty && words.allSatisfy { isEnglishWord(String(phrase[$0])) }
+}
+
+func sameHeardForm(_ original: String, _ other: String) -> Bool {
+    let a = collapseWhitespace(in: original), b = collapseWhitespace(in: other)
+    return heardAsIsCaseSensitive(a) ? a == b : a.caseInsensitiveCompare(b) == .orderedSame
+}
 
 /// How a name with digits is said, so it can be matched when the speech model writes the number out:
 /// "T3Code" -> "T three Code", "GPT-4o" -> "GPT four o". Nil without digits, or for numbers past 99,

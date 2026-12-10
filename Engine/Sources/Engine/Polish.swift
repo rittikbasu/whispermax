@@ -27,7 +27,7 @@ public func recordCorrection(
     guard !word.isEmpty, !variant.isEmpty else { return }
     let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
     for index in dictionary.indices {
-        dictionary[index].heardAs?.removeAll { collapseWhitespace(in: $0).compare(variant, options: .caseInsensitive) == .orderedSame }
+        dictionary[index].heardAs?.removeAll { sameHeardForm($0, variant) }
     }
     let forms = variant.compare(word, options: .caseInsensitive) == .orderedSame ? [] : [variant]
     if let index = dictionary.firstIndex(where: { $0.text.compare(word, options: options) == .orderedSame }) {
@@ -41,32 +41,32 @@ public func recordCorrection(
     }
 }
 
-public func polish(_ text: String, dictionary: [WordDictionaryEntry]) -> String {
+public func polish(_ text: String, dictionary: [WordDictionaryEntry], learning: CorrectionLearning = .init()) -> String {
     // Captions go first, so a dictionary term that looks like one survives.
     let withoutCaptions = collapseWhitespace(in: collapseWhitespace(in: text).replacingOccurrences(
         of: #"\*[^*\n]{1,48}\*"#, with: " ", options: .regularExpression
     ))
-    // Explicit heard-as fixes win; the words they produce are marked so no inferred join reaches them.
+    // Explicit heard-as fixes win; the words they produce are marked so no inferred fix reaches them.
     let replaced = replaceVariants(in: withoutCaptions, dictionary: dictionary, marking: replacementMark)
     let joined = joinSpelledWords(in: replaced, dictionary: dictionary)
-    // Drop the marks scalar by scalar; a mark can share a character with an accent that follows it.
-    let mark = replacementMark.unicodeScalars.first!
-    var result = collapseWhitespace(in: String(String.UnicodeScalarView(joined.unicodeScalars.filter { $0 != mark })))
+    let terms = dictionary.map { (text: collapseWhitespace(in: $0.text), learned: $0.wasLearned) }.filter { !$0.text.isEmpty }
+    var result = replaceSoundAlikes(in: joined, terms: terms.map(\.text), marking: replacementMark, learning: learning)
 
-    // Learned names are fixed through their heard forms only, so "Mint" never recases "fresh mint".
-    for term in dictionary.filter({ !$0.wasLearned }).map({ collapseWhitespace(in: $0.text) })
-        .filter({ !$0.isEmpty }).sorted(by: { $0.count > $1.count }) {
+    // Learned names do not recase exact matches, so "Mint" never recases "fresh mint".
+    for term in terms.filter({ !$0.learned }).map(\.text).sorted(by: { $0.count > $1.count }) {
         result = result.replacingOccurrences(
             of: wholeWordPattern(NSRegularExpression.escapedPattern(for: term)),
             with: NSRegularExpression.escapedTemplate(for: term),
             options: [.regularExpression, .caseInsensitive]
         )
     }
-    return result
+    // Drop the marks scalar by scalar; a mark can share a character with an accent that follows it.
+    let mark = replacementMark.unicodeScalars.first!
+    return collapseWhitespace(in: String(String.UnicodeScalarView(result.unicodeScalars.filter { $0 != mark })))
 }
 
-/// Brackets text a heard-as fix wrote, for the length of one polish.
-private let replacementMark: Character = "\u{E000}"
+/// Brackets text a dictionary replacement wrote, for the length of one polish.
+let replacementMark: Character = "\u{E000}"
 
 let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*"#)
 
@@ -104,7 +104,8 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry],
         // A number can come out as a word ("T three code"); match that too.
         let heard = entry.heardAs ?? []
         let spoken = ([entry.text] + heard).compactMap(distinctSpokenDigitsForm)
-        return (heard + spoken).map { (phrase: collapseWhitespace(in: $0), term: entry.text) }
+        return heard.map { (phrase: collapseWhitespace(in: $0), term: entry.text, exactCase: heardAsIsCaseSensitive($0)) }
+            + spoken.map { (phrase: $0, term: entry.text, exactCase: false) }
     }.filter { !$0.phrase.isEmpty }.sorted { $0.phrase.count > $1.phrase.count }
     guard !variants.isEmpty else { return text }
 
@@ -112,12 +113,12 @@ private func replaceVariants(in text: String, dictionary: [WordDictionaryEntry],
     var occupied = IndexSet()
     var replacements: [(range: NSRange, term: String)] = []
 
-    for (phrase, term) in variants {
+    for (phrase, term, exactCase) in variants {
         let escaped = phrase.split(separator: " ")
             .map { NSRegularExpression.escapedPattern(for: String($0)) }
             .joined(separator: #"\s+"#)
         let expression = try! NSRegularExpression(
-            pattern: "(?=(\(wholeWordPattern(escaped))))", options: .caseInsensitive
+            pattern: "(?=(\(wholeWordPattern(escaped))))", options: exactCase ? [] : .caseInsensitive
         )
         for match in expression.matches(in: text, range: fullRange) {
             let range = match.range(at: 1)
@@ -194,7 +195,7 @@ func joinSpelledWords(in text: String, dictionary: [WordDictionaryEntry]) -> Str
 }
 
 private func wholeWordPattern(_ escaped: String) -> String {
-    #"(?<![\p{L}\p{M}\p{N}])\#(escaped)(?![\p{L}\p{M}\p{N}])"#
+    #"(?<![\p{L}\p{M}\p{N}\uE000])\#(escaped)(?![\p{L}\p{M}\p{N}\uE000])"#
 }
 
 func collapseWhitespace(in text: String) -> String {
